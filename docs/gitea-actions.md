@@ -1112,7 +1112,7 @@ it is declared in. One below protocol 11 is not handed a job that uses
 `actions/upload-artifact` followed by later steps, any `actions/upload-artifact`
 in a workflow that also uses `actions/download-artifact`,
 `if-no-files-found: error|ignore`, `retention-days` (other than `0`),
-`overwrite: true`, `include-hidden-files: false`, `if: always()` / `failure()`
+`overwrite: true`, `include-hidden-files: true`, `if: always()` / `failure()`
 on an upload, a runtime-evaluated or non-legacy artifact name, or reads
 `steps.<id>.outputs.artifact-id` (including in `environment.url`); a job whose
 only `actions/upload-artifact` is a simple trailing step in a workflow with no
@@ -1602,16 +1602,16 @@ compression-level
   retention policy).
 - `overwrite` takes `true` or `false` (default `false`). **Difference from
   GitHub:** Plombir Git keeps uploaded artifacts append-only and downloads pick
-  the latest non-expired upload. When `overwrite` is `false` and another job in
-  the same pipeline already uploaded the same name, Plombir Git logs a warning
-  naming that job instead of failing (re-uploads by the same job do not warn);
-  `overwrite: true` suppresses the warning without deleting the earlier row, so
-  if a newer upload has a shorter `retention-days` and expires first, an older
-  still-live upload with the same name becomes visible again.
-- `include-hidden-files` takes `true` or `false`. **Difference from GitHub:**
-  Plombir Git defaults to `true` (keeping existing behavior where hidden files
-  are included), whereas GitHub defaults to `false`; set `include-hidden-files:
-  false` to exclude files and directories starting with `.`.
+  the latest non-expired upload. When `overwrite` is `false` and the same name
+  was already uploaded in the pipeline (by another job or by an earlier step in
+  the same job), Plombir Git logs a warning naming the earlier job instead of
+  failing; `overwrite: true` suppresses the warning without deleting the earlier
+  row, so if a newer upload has a shorter `retention-days` and expires first, an
+  older still-live upload with the same name becomes visible again.
+- `include-hidden-files` takes `true` or `false` (default `false`, matching
+  GitHub Actions: files and directories whose names start with `.`, including
+  `.git/` and `.env`, are excluded unless `include-hidden-files: true` is set;
+  native `.plombir-git-ci.yml` `artifacts:` keeps including hidden files).
 - `compression-level` takes `0`–`9` (accepted as a no-op; archives stay `tar`).
 - A job may have multiple `actions/upload-artifact` steps (up to 128 artifacts
   per job) and may use `if: always()` or `if: failure()` to publish reports
@@ -1645,7 +1645,11 @@ merge-multiple
   (matching `actions/download-artifact` v8.0.2); multiple artifacts with
   `merge-multiple: false` unpack into `path/<artifact-name>`. On Windows runners,
   reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`)
-  and trailing dots are refused for destination subdirectories.
+  and trailing dots are refused for destination subdirectories and `path`
+  components. On case-insensitive filesystems (macOS APFS, Windows NTFS), two
+  artifacts whose names differ only in letter case (for example `dist` and
+  `Dist`) map to the same `path/<artifact-name>` directory when
+  `merge-multiple: false`, and later downloads overwrite colliding files.
 - Unpacking treats archives as untrusted: SHA-256 digests are verified, symlinks
   pointing outside the destination or to absolute paths fail the step naming the
   symlink (normal relative symlinks inside the tree pass), hard links may target

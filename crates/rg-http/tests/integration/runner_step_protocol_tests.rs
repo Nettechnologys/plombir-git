@@ -6062,6 +6062,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: kept
+          include-hidden-files: true
           path: |
             out/**/*.txt
             ~/.report/*.xml
@@ -6984,7 +6985,6 @@ jobs:
           path: dist/
           retention-days: 5
           compression-level: 6
-          include-hidden-files: false
       - uses: actions/upload-artifact@v4
         with:
           name: SARIF file
@@ -6993,6 +6993,7 @@ jobs:
         with:
           name: symlinks-and-hidden
           path: out/
+          include-hidden-files: true
       - uses: actions/upload-artifact@v4
         with:
           name: empty-warn
@@ -7221,8 +7222,9 @@ jobs:
         assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
         let first_log = ran.log("first_owner");
         assert!(
-            !first_log.contains("already uploaded by job"),
-            "{runner}: same job re-upload must not warn:\n{first_log}"
+            first_log
+                .contains("artifact 'shared-name' was already uploaded by job 'ci/first_owner'"),
+            "{runner}: Round 2 6a: same-job duplicate upload with overwrite=false must warn:\n{first_log}"
         );
         let second_log = ran.log("second_owner");
         assert!(
@@ -8778,6 +8780,544 @@ async fn external_runner_single_actions_upload_fails_on_storage_error_while_nati
         assert!(
             log.contains("was not published"),
             "{config_path}: expected publish refusal in log:\n{log}"
+        );
+    }
+}
+
+/// Round 2 6e: in-step `BuiltIn::Upload` fails when exceeding `[limits].repo_quota_mb`
+/// on both embedded and external runners and leaves no artifact row behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_step_upload_past_repo_quota_fails_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p small large
+          echo ok > small/a.txt
+          head -c 1000000 /dev/zero > large/big.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: small
+          path: small/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: large
+          path: large/
+      - run: echo "should-not-run"
+"#;
+    let limits = rg_core::storage_quota::StorageLimits {
+        repo_quota_bytes: Some(512 * 1024),
+        ..Default::default()
+    };
+    for runner in RUNNERS {
+        let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+        assert_eq!(ran.jobs["build"].status, "failed", "{runner}");
+        let log = ran.log("build");
+        assert!(
+            log.contains("quota") && !log.contains("should-not-run"),
+            "{runner}: expected quota failure stopping subsequent step:\n{log}"
+        );
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{runner}: only the small artifact should remain: {rows:?}"
+        );
+        assert_eq!(rows[0].name, "small");
+    }
+}
+
+/// Round 2 6c + 6e: `GET /runners/{id}/jobs/{job_id}/artifacts*` enforces:
+/// - missing `x-plombir-git-job-attempt` header → 400
+/// - stale attempt → 404
+/// - foreign runner → 404
+/// - renamed repository → 200 (lookup by `repo_id`)
+/// - deleted repository → 404
+/// - canceled/settled job → 409
+#[tokio::test]
+async fn runner_artifact_routes_enforce_attempt_ownership_cancellation_and_repo_lifecycle() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "route-acl").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+
+    // Seed one live artifact on this pipeline.
+    let producer = job(&db, seeded.stage_id, "build", &["echo ok"]).await;
+    rg_db::ops::pipeline_ops::update_job_result(
+        &db,
+        producer,
+        "success",
+        Some(0),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("ok.tar");
+    std::fs::write(&archive, b"artifact-payload").unwrap();
+    let art = rg_core::artifact::publish_from_file(
+        &db,
+        &storage,
+        repo_id,
+        producer,
+        "bundle",
+        &archive,
+        16,
+        None,
+        Some(chrono::Utc::now() + chrono::Duration::days(5)),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    // Register a second (foreign) runner on the same repo.
+    let (other_runner, other_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "foreign-runner",
+        r#"["ubuntu-latest"]"#,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Poll and start the consumer job on the primary runner.
+    let consumer = job(&db, seeded.stage_id, "consume", &["echo c"]).await;
+    let polled = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    let polled = polled.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(polled["job_id"], consumer);
+    let attempt = polled["attempt"].as_i64().unwrap();
+    let client = reqwest::Client::new();
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+
+    let list_url = format!(
+        "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts",
+        seeded.runner_id
+    );
+    let dl_url = format!("{list_url}/{}", art.id);
+
+    // 1. Missing x-plombir-git-job-attempt header → 400 on both routes.
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "missing attempt header must return 400 on {url}"
+        );
+    }
+
+    // 2. Stale attempt → 404 on both routes.
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, (attempt + 99).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "stale attempt must return 404 on {url}"
+        );
+    }
+
+    // 3. Foreign runner → 404 on both routes.
+    for url in [
+        format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts",
+            other_runner.id
+        ),
+        format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts/{}",
+            other_runner.id, art.id
+        ),
+    ] {
+        let resp = client
+            .get(&url)
+            .bearer_auth(&other_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "foreign runner must return 404 on {url}"
+        );
+    }
+
+    // 4. Renamed repository → still 200 on both routes (scoped by repo_id).
+    let repo_row = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.name = Set("route-acl-renamed".to_string());
+    let repo_row = active_repo.update(&db).await.unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "renamed repo must keep returning 200 on {url}"
+        );
+    }
+
+    // 5. Soft-deleted repository → 404 on both routes.
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.deleted_at = Set(Some(chrono::Utc::now()));
+    let repo_row = active_repo.update(&db).await.unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "deleted repo must return 404 on {url}"
+        );
+    }
+
+    // Restore repo, then cancel the consumer job → 409 on both routes.
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.deleted_at = Set(None);
+    active_repo.update(&db).await.unwrap();
+    rg_db::ops::pipeline_ops::update_job_result(
+        &db,
+        consumer,
+        "canceled",
+        Some(-1),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "canceled job must return 409 on {url}"
+        );
+    }
+}
+
+/// Round 2 6b + 6d + 6e:
+/// - Unicode artifact name (`сборка 1.0`) end-to-end: upload → DB → download-artifact
+///   → public HTTP download `Content-Disposition` (RFC 5987)
+/// - `!` negation in `path:` (including `! ${{ github.workspace }}/...`)
+/// - Actions default `include-hidden-files: false` excludes `.env` and `.git/` on
+///   both single trailing uploads and protocol-11 uploads, while explicit
+///   `include-hidden-files: true` includes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unicode_name_negated_path_and_default_hidden_exclusion_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  single_default:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p box .hidden_dir
+          echo visible > box/ok.txt
+          echo secret > box/.env
+          echo h2 > .hidden_dir/secret
+      - uses: actions/upload-artifact@v4
+        with:
+          name: single-no-hidden
+          path: .
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out
+          echo keep-body > out/keep.txt
+          echo skip-body > out/skip.txt
+          echo ws-skip > out/ws-skip.txt
+          echo hidden-body > out/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: сборка 1.0
+          path: |
+            out/**
+            !out/skip.txt
+            ! ${{ github.workspace }}/out/ws-skip.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: with-hidden
+          path: out/
+          include-hidden-files: true
+
+  verify:
+    needs: [single_default, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: сборка 1.0
+          path: uni
+      - uses: actions/download-artifact@v4
+        with:
+          name: single-no-hidden
+          path: single
+      - uses: actions/download-artifact@v4
+        with:
+          name: with-hidden
+          path: hid
+      - run: |
+          echo "uni-keep [$(cat uni/keep.txt)]"
+          test ! -e uni/skip.txt
+          test ! -e uni/ws-skip.txt
+          test ! -e uni/.env
+          echo "single-ok [$(cat single/box/ok.txt)]"
+          test ! -e single/box/.env
+          test ! -e single/.hidden_dir
+          test ! -e single/.git
+          echo "hid-env [$(cat hid/.env)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let log = ran.log("verify");
+        for expected in [
+            "uni-keep [keep-body]",
+            "single-ok [visible]",
+            "hid-env [hidden-body]",
+        ] {
+            assert!(
+                log.contains(expected),
+                "{runner}: missing `{expected}` in:\n{log}"
+            );
+        }
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let uni = rows
+            .iter()
+            .find(|row| row.name == "сборка 1.0")
+            .expect("unicode artifact row");
+        let resp = reqwest::Client::new()
+            .get(format!("{}/api/v1/artifacts/{}/download", ran.base, uni.id))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{runner}");
+        let disp = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            disp.contains("filename*=UTF-8''")
+                && disp.contains("%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0%201.0"),
+            "{runner}: expected RFC 5987 UTF-8 Content-Disposition, got: {disp}"
+        );
+    }
+}
+
+/// Round 2 6b: native `.plombir-git-ci.yml` `artifacts:` continues to include
+/// hidden files unchanged (only Actions `upload-artifact` defaults to `false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_ci_artifacts_continue_to_include_hidden_files() {
+    let (db, dir) = setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let state = build_test_state_with_overrides(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            allow_host_runner: true,
+            ..StateOverrides::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (token, _) = register_full(&base, "nathid", "nathid@example.com").await;
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "ci" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let native_yml = "build:\n  script:\n    - mkdir -p out && echo hi > out/.env && echo ok > out/a.txt\n  artifacts:\n    name: native-out\n    paths:\n      - out\n";
+    let pushed = client
+        .post(format!(
+            "{base}/api/v1/repos/nathid/ci/contents/.plombir-git-ci.yml"
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "branch": "main",
+            "content": native_yml,
+            "message": "native ci",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(pushed.status().is_success());
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pipeline = loop {
+        let (pipelines, _) =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
+                .await
+                .unwrap();
+        if let Some(p) = pipelines.first() {
+            if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&p.status) {
+                break p.clone();
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(pipeline.status, "success");
+    let rows = rg_db::ops::artifact_ops::list_by_pipeline(&db, pipeline.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let dl = client
+        .get(format!("{base}/api/v1/artifacts/{}/download", rows[0].id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    let bytes = dl.bytes().await.unwrap();
+    let mut ar = tar::Archive::new(std::io::Cursor::new(bytes));
+    let paths: Vec<String> = ar
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p == "out/.env"),
+        "native CI artifact must still include hidden files: {paths:?}"
+    );
+}
+
+/// Round 2 #3 end-to-end: a cross-artifact symlink chain (`pivot -> ../../..`
+/// + `escape -> pivot/../../../..`) fails both `merge-multiple: true` and two
+/// sequential `download-artifact` steps on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_artifact_symlink_chain_fails_download_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p d1/a/b/c d2/a/b/c
+          ln -s ../../.. d1/a/b/c/pivot
+          ln -s pivot/../../../.. d2/a/b/c/escape
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-1
+          path: d1/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-2
+          path: d2/
+
+  merge_step:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: art-*
+          path: .
+          merge-multiple: true
+
+  two_steps:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-1
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-2
+          path: .
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.jobs["make"].status, "success", "{runner}");
+        assert_eq!(ran.jobs["merge_step"].status, "failed", "{runner}");
+        assert_eq!(ran.jobs["two_steps"].status, "failed", "{runner}");
+        assert!(
+            ran.log("merge_step").contains("escape"),
+            "{runner}: {}",
+            ran.log("merge_step")
+        );
+        assert!(
+            ran.log("two_steps").contains("escape"),
+            "{runner}: {}",
+            ran.log("two_steps")
         );
     }
 }
