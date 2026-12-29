@@ -814,7 +814,7 @@ async fn every_row(db: &rg_db::DatabaseConnection) -> Vec<String> {
     use rg_db::sea_orm::{ConnectionTrait, Statement};
 
     let strings = |sql: String| async move {
-        db.query_all(Statement::from_string(db.get_database_backend(), sql))
+        db.query_all_raw(Statement::from_string(db.get_database_backend(), sql))
             .await
             .unwrap()
             .iter()

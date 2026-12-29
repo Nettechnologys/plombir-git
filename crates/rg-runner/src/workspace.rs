@@ -15,6 +15,7 @@ const RUNNER_DIRECTORY: &str = "plombir-git-runner";
 const JOBS_DIRECTORY: &str = "jobs";
 const WORKSPACE_DOWNLOAD_SUFFIX: &str = ".workspace.download.tar";
 const ARTIFACT_SUFFIX: &str = ".artifact.tar";
+const ARTIFACT_DOWNLOAD_SUFFIX: &str = ".artifact.download.tar";
 const CACHE_DOWNLOAD_SUFFIX: &str = ".cache.download.tar";
 const CACHE_ARCHIVE_SUFFIX: &str = ".cache.tar";
 /// See [`crate::job_mark`] for these three.
@@ -24,9 +25,10 @@ const PROCESSES_SUFFIX: &str = ".processes.lock";
 /// Every file name a job writes beside its workspace, and so every one the
 /// startup sweep has to recognise. A cache transfer is up to a gigabyte; one
 /// left by a `SIGKILL` mid-transfer that no sweep knows stays in `TMPDIR`.
-const OWNED_FILE_SUFFIXES: [&str; 7] = [
+const OWNED_FILE_SUFFIXES: [&str; 8] = [
     WORKSPACE_DOWNLOAD_SUFFIX,
     ARTIFACT_SUFFIX,
+    ARTIFACT_DOWNLOAD_SUFFIX,
     CACHE_DOWNLOAD_SUFFIX,
     CACHE_ARCHIVE_SUFFIX,
     MARK_SUFFIX,
@@ -187,6 +189,10 @@ pub(crate) fn job_artifact_path(workspace: &Path) -> PathBuf {
     workspace.with_extension(ARTIFACT_SUFFIX.trim_start_matches('.'))
 }
 
+pub(crate) fn artifact_download_spool_path(workspace: &Path) -> PathBuf {
+    workspace.with_extension(ARTIFACT_DOWNLOAD_SUFFIX.trim_start_matches('.'))
+}
+
 pub(crate) fn cache_download_spool_path(workspace: &Path) -> PathBuf {
     workspace.with_extension(CACHE_DOWNLOAD_SUFFIX.trim_start_matches('.'))
 }
@@ -208,10 +214,11 @@ pub(crate) fn job_processes_path(workspace: &Path) -> PathBuf {
 }
 
 /// The archives a job may have beside its `workspace`.
-pub(crate) fn job_files(workspace: &Path) -> [PathBuf; 4] {
+pub(crate) fn job_files(workspace: &Path) -> [PathBuf; 5] {
     [
         workspace_download_spool_path(workspace),
         job_artifact_path(workspace),
+        artifact_download_spool_path(workspace),
         cache_download_spool_path(workspace),
         cache_archive_path(workspace),
     ]

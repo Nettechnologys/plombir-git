@@ -166,7 +166,7 @@ pub async fn summaries(
     let mut found: HashMap<i64, Vec<Summary>> = HashMap::new();
     for ids in comment_ids.chunks(COMMENTS_PER_QUERY) {
         for row in db
-            .query_all(
+            .query_all_raw(
                 db.get_database_backend()
                     .build(&summary_rows(kind, ids, reader)),
             )

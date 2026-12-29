@@ -312,6 +312,29 @@ const FOREIGN: &[Occupied] = &[
         by: &["CREATE INDEX idx_oci_upload_account_id ON oci_upload (id)"],
         named: "idx_oci_upload_account_id",
     },
+    Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &[
+            "CREATE TABLE agent_run_questions (id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, body TEXT NOT NULL)",
+        ],
+        named: "agent_run_questions",
+    },
+    Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &["ALTER TABLE agent_runs ADD COLUMN answer_comment_id VARCHAR(20) NULL"],
+        named: "answer_comment_id",
+    },
+    Occupied {
+        migration: "m20261229_000074_ci_cache_scope_and_key",
+        by: &["ALTER TABLE ci_cache_entries ADD COLUMN scope_hash BIGINT NULL"],
+        named: "scope_hash",
+    },
+    Occupied {
+        migration: "m20261229_000074_ci_cache_scope_and_key",
+        by: &["CREATE INDEX idx_ci_cache_entries_prefix_lookup ON ci_cache_entries (id)"],
+        named: "idx_ci_cache_entries_prefix_lookup",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.
@@ -569,14 +592,14 @@ async fn add_everything_twice(db: &DatabaseConnection) {
                     .col(Alias::new("repo"))
                     .to_owned(),
             ),
-            // MySQL has no partial index and makes a plain one.
-            (
-                "probe_partial",
-                Index::create()
-                    .col(Alias::new("id"))
-                    .and_where(Expr::col(Alias::new("seen_at")).is_not_null())
-                    .to_owned(),
-            ),
+            // MySQL has no partial index: a migration has to ask it for a plain one.
+            ("probe_partial", {
+                let mut index = Index::create().col(Alias::new("id")).to_owned();
+                if db.get_database_backend() != DatabaseBackend::MySql {
+                    index.and_where(Expr::col(Alias::new("seen_at")).is_not_null());
+                }
+                index
+            }),
         ]
     };
     for time in ["first", "second"] {
@@ -641,7 +664,7 @@ async fn waiting_for_a_table(db: &DatabaseConnection) -> i64 {
         }
         _ => "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation'",
     };
-    db.query_one(Statement::from_string(backend, query))
+    db.query_one_raw(Statement::from_string(backend, query))
         .await
         .expect("ask who waits")
         .expect("a count is one row")
@@ -752,7 +775,7 @@ async fn a_server_database_keeps_a_tag_saved_while_the_tags_move() {
     }
 
     let kept = watching
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             watching.get_database_backend(),
             "SELECT oci_manifest_id FROM oci_tag \
              WHERE oci_repository_id = 1 AND tag = 'saved-late'",
@@ -766,4 +789,47 @@ async fn a_server_database_keeps_a_tag_saved_while_the_tags_move() {
         Some(90),
         "the push was told its tag is saved, and the migration dropped it"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL"]
+async fn cache_migration_replays_and_rejects_conflicting_columns() {
+    let db = open(&std::env::var("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL").unwrap()).await;
+    assert!(tables(&db).await.is_empty());
+    let manager = SchemaManager::new(&db);
+    db.execute_unprepared(
+        "CREATE TABLE ci_cache_entries (id BIGINT PRIMARY KEY,repo_id BIGINT NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let migration = super::m20261229_000074_ci_cache_scope_and_key::Migration;
+    for _ in 0..2 {
+        migration.up(&manager).await.unwrap();
+        migration.up(&manager).await.unwrap();
+        migration.down(&manager).await.unwrap();
+        assert!(!manager
+            .has_column("ci_cache_entries", "scope_hash")
+            .await
+            .unwrap());
+    }
+    let column = if db.get_database_backend() == DatabaseBackend::Postgres {
+        "cache_key VARCHAR(512) COLLATE \"default\" NULL"
+    } else {
+        "cache_key_exact VARBINARY(2048) NULL"
+    };
+    db.execute_unprepared(&format!("ALTER TABLE ci_cache_entries ADD COLUMN {column}"))
+        .await
+        .unwrap();
+    let why = migration.up(&manager).await.unwrap_err().to_string();
+    assert!(
+        why.contains(column.split_whitespace().next().unwrap()),
+        "{why}"
+    );
+    assert!(!manager
+        .has_column("ci_cache_entries", "scope_hash")
+        .await
+        .unwrap());
+    db.execute_unprepared("DROP TABLE ci_cache_entries")
+        .await
+        .unwrap();
 }

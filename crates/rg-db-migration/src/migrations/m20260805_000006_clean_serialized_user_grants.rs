@@ -66,7 +66,7 @@ mod tests {
             ("ci_environments", "allowed_approver_ids", "[]"),
         ] {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     db.get_database_backend(),
                     format!("SELECT {column} FROM {table} WHERE id = 1"),
                 ))
@@ -104,7 +104,7 @@ mod tests {
             .expect_err("invalid stored grants must block the migration");
         assert!(format!("{error:#}").contains("allowed_user_ids"));
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT allowed_push_user_ids FROM protected_branches WHERE id = 1".to_string(),
             ))

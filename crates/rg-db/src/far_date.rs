@@ -125,7 +125,7 @@ impl TryGetable for FarDate {
 }
 
 fn unread(error: sqlx::Error) -> TryGetError {
-    TryGetError::DbErr(DbErr::Query(RuntimeErr::SqlxError(error)))
+    TryGetError::DbErr(DbErr::Query(RuntimeErr::SqlxError(error.into())))
 }
 
 #[cfg(test)]

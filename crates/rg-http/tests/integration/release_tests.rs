@@ -452,7 +452,7 @@ async fn release_asset_downloads_keep_parallel_counts_and_type_delete_races() {
     // As with attestation signing, run the competing DELETE inside the actual
     // counter UPDATE, after both repository scoping and the service read. This
     // proves the download path reports absence instead of RecordNotUpdated.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_release_asset_before_download_increment \
@@ -937,4 +937,502 @@ async fn release_mutations_record_who_made_them() {
         serde_json::json!([{ "filename": "app-1.0.zip", "sha256": kept["sha256"] }]),
         "the row lists what the tag stopped serving: {release_delete}"
     );
+}
+
+/// card_6192557f2471: `on: release` triggers exactly once on publication
+/// (direct publish and draft -> published), ignores drafts, repeated edits,
+/// and imported releases, enforces tag protection even on existing tags, and
+/// emits two separate events (`push` + `release`) when publishing creates a new
+/// tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_publication_triggers_ci_once_and_honours_draft_prerelease_tag_protection_and_two_events(
+) {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: std::sync::Arc<dyn rg_core::ci::CiTrigger> =
+        std::sync::Arc::new(rg_ci::CiEngine::new());
+    let mut state = crate::common::build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    crate::common::wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, user_id) = crate::common::register_full(&base, "relci", "relci@example.com").await;
+    let repo_id = crate::common::create_repo(&base, &jwt, "rel-ci-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/relci/rel-ci-repo");
+    let client = reqwest::Client::new();
+
+    // Workflow 1: listens to `push` on tags AND `release` (`types: [published]`).
+    let wf_publish = "on:\n  push:\n    tags: ['v*']\n  release:\n    types: [published]\njobs:\n  pub:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo published\n";
+    // Workflow 2: listens only to `release` (`types: [released]`) — must skip pre-releases.
+    let wf_released = "on:\n  release:\n    types: [released]\njobs:\n  stable:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo stable\n";
+    for (path, content) in [
+        (".github/workflows/publish.yml", wf_publish),
+        (".github/workflows/stable.yml", wf_released),
+    ] {
+        let resp = client
+            .post(format!("{repo_url}/contents/{path}"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "content": content,
+                "message": format!("add {path}"),
+                "branch": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    }
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "seed workflows").await;
+
+    let pipelines_by_trigger = |trigger: &'static str| {
+        let db = db.clone();
+        async move {
+            rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq(trigger))
+                .all(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Direct publish with a brand-new tag v1.0.0 -> TWO separate events (`push` on tag + `release`).
+    let push_before = pipelines_by_trigger("push").await.len();
+    let r1 = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v1.0.0",
+            "title": "v1.0.0",
+            "is_draft": false,
+            "is_prerelease": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 201, "{}", r1.text().await.unwrap());
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "direct release v1.0.0").await;
+    assert_eq!(
+        pipelines_by_trigger("push").await.len(),
+        push_before + 1,
+        "creating a tag during release publication must emit a separate push event"
+    );
+    let rel_pipelines = pipelines_by_trigger("release").await;
+    assert_eq!(
+        rel_pipelines.len(),
+        1,
+        "direct publish must trigger exactly one release pipeline"
+    );
+    assert_eq!(rel_pipelines[0].ref_name, "refs/tags/v1.0.0");
+
+    // 2. Saving a draft emits ZERO release pipelines.
+    let draft_resp = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v2.0.0",
+            "title": "Draft v2",
+            "is_draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        draft_resp.status(),
+        201,
+        "{}",
+        draft_resp.text().await.unwrap()
+    );
+    let draft_id = draft_resp.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "draft release v2.0.0").await;
+    assert_eq!(
+        pipelines_by_trigger("release").await.len(),
+        1,
+        "saving a draft must not trigger release CI"
+    );
+
+    // 3. Transition draft -> published triggers exactly ONE release pipeline.
+    let pub_resp = client
+        .patch(format!("{repo_url}/releases/{draft_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "is_draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status(), 200, "{}", pub_resp.text().await.unwrap());
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "publish draft v2.0.0").await;
+    assert_eq!(pipelines_by_trigger("release").await.len(), 2);
+
+    // 4. Repeated save / edit of an already-published release triggers ZERO extra pipelines.
+    let edit_resp = client
+        .patch(format!("{repo_url}/releases/{draft_id}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "is_draft": false, "title": "Edited v2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        edit_resp.status(),
+        200,
+        "{}",
+        edit_resp.text().await.unwrap()
+    );
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "edit published v2.0.0").await;
+    assert_eq!(
+        pipelines_by_trigger("release").await.len(),
+        2,
+        "repeated save of an already-published release must not re-trigger CI"
+    );
+
+    // 5. Pre-release triggers `types: [published]` (publish/pub) and skips `types: [released]` (stable/stable).
+    let pre_resp = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v3.0.0-rc1",
+            "title": "RC1",
+            "is_draft": false,
+            "is_prerelease": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_resp.status(), 201, "{}", pre_resp.text().await.unwrap());
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "prerelease v3.0.0-rc1").await;
+    let rel_pipelines = pipelines_by_trigger("release").await;
+    assert_eq!(rel_pipelines.len(), 3);
+    let pre_pipeline = rel_pipelines
+        .iter()
+        .find(|p| p.ref_name == "refs/tags/v3.0.0-rc1")
+        .expect("prerelease pipeline");
+    let pre_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pre_pipeline.id)
+        .await
+        .unwrap();
+    let job_names: Vec<&str> = pre_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert!(
+        job_names.contains(&"publish/pub"),
+        "prerelease must run types: [published]: {job_names:?}"
+    );
+    assert!(
+        !job_names.contains(&"stable/stable"),
+        "prerelease must NOT run types: [released]: {job_names:?}"
+    );
+
+    // 6. Import path (`rg_core::release::service::create_release`) triggers ZERO release pipelines.
+    let bare = repo_dir.path().join("relci/rel-ci-repo.git");
+    rg_core::release::service::create_release(
+        &db,
+        repo_id,
+        user_id,
+        "v0.1.0-imported",
+        "Imported",
+        None,
+        "main",
+        false,
+        false,
+        &bare,
+    )
+    .await
+    .unwrap();
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "imported release").await;
+    assert_eq!(
+        pipelines_by_trigger("release").await.len(),
+        3,
+        "importing a release must not trigger release CI"
+    );
+
+    // 7. Existing protected tag: create tag v9.0.0 first, then protect `v9*` with
+    //    empty allow-list -> publishing a release on the EXISTING tag v9.0.0 is
+    //    refused (409) and triggers ZERO CI.
+    let tag_out = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(&["tag", "v9.0.0", "refs/heads/main"], Some(&bare))
+        .unwrap();
+    assert!(tag_out.success(), "{}", tag_out.stderr_str());
+    let prot = client
+        .post(format!("{repo_url}/tags/protection"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "pattern": "v9*" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prot.status(), 201, "{}", prot.text().await.unwrap());
+    let blocked = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v9.0.0",
+            "title": "Guarded existing tag",
+            "is_draft": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.status(),
+        409,
+        "publishing a release on an existing protected tag must be refused: {}",
+        blocked.text().await.unwrap()
+    );
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "blocked protected release")
+        .await;
+    assert_eq!(pipelines_by_trigger("release").await.len(), 3);
+
+    server.abort();
+}
+
+/// card_6192557f2471: `on: release` runs on both the embedded runner and an
+/// external runner, receiving the peeled tag commit SHA (`GITHUB_SHA`),
+/// `refs/tags/<tag>` (`GITHUB_REF`), `release` (`GITHUB_EVENT_NAME`), and
+/// repository CI secrets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_workflow_runs_on_both_embedded_and_external_runners_with_peeled_tag_commit_and_secrets(
+) {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let mut state = crate::common::build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = std::sync::Arc::new(rg_ci::CiEngine::new());
+    state.allow_host_runner = true;
+    state.external_runners = false;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    crate::common::wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, user_id) = crate::common::register_full(&base, "relrun", "relrun@example.com").await;
+    // Promote user so they can register an external runner in part B.
+    rg_db::ops::user_ops::update_by_id(&db, user_id, None, None, Some(true), None)
+        .await
+        .unwrap();
+    let repo_id = crate::common::create_repo(&base, &jwt, "rel-run-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/relrun/rel-run-repo");
+    let client = reqwest::Client::new();
+
+    // Add a repository secret.
+    let sec = client
+        .put(format!("{repo_url}/actions/secrets/RELEASE_TOKEN"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "value": "s3cr3t-release-val",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(sec.status().is_success(), "{}", sec.text().await.unwrap());
+
+    // Commit workflow on main.
+    let wf = r#"
+on:
+  release:
+    types: [published]
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print release env
+        env:
+          TOK: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          echo "SHA=$GITHUB_SHA"
+          echo "REF=$GITHUB_REF"
+          echo "EVENT=$GITHUB_EVENT_NAME"
+          echo "TOK_LEN=${#TOK}"
+"#;
+    let commit = client
+        .post(format!("{repo_url}/contents/.github/workflows/release.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf,
+            "message": "add release workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        commit.status().is_success(),
+        "{}",
+        commit.text().await.unwrap()
+    );
+    let commit_sha = commit.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "seed commit").await;
+
+    // Create an ANNOTATED tag v1.2.3 so tag object SHA != commit SHA!
+    let bare = repo_dir.path().join("relrun/rel-run-repo.git");
+    let tag_out = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(
+            &[
+                "-c",
+                "user.name=Rel",
+                "-c",
+                "user.email=rel@example.com",
+                "tag",
+                "-a",
+                "v1.2.3",
+                "-m",
+                "Annotated release tag",
+                &commit_sha,
+            ],
+            Some(&bare),
+        )
+        .unwrap();
+    assert!(tag_out.success(), "{}", tag_out.stderr_str());
+    let tag_obj_sha = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(&["rev-parse", "refs/tags/v1.2.3"], Some(&bare))
+        .unwrap()
+        .stdout_str()
+        .trim()
+        .to_string();
+    assert_ne!(tag_obj_sha, commit_sha, "must be an annotated tag object");
+
+    // Part A: Embedded runner executes the release workflow on annotated tag v1.2.3.
+    let rel1 = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v1.2.3",
+            "title": "Release 1.2.3",
+            "is_draft": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel1.status(), 201, "{}", rel1.text().await.unwrap());
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "embedded release CI").await;
+
+    // Wait for the embedded pipeline to settle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let embedded_pipeline = loop {
+        let rows = rg_db::entities::pipeline::Entity::find()
+            .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+            .filter(rg_db::entities::pipeline::Column::TriggerType.eq("release"))
+            .all(&db)
+            .await
+            .unwrap();
+        if let Some(p) = rows.into_iter().find(|p| p.status == "success") {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "embedded release pipeline did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(embedded_pipeline.commit_sha, commit_sha);
+    assert_eq!(embedded_pipeline.ref_name, "refs/tags/v1.2.3");
+    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, embedded_pipeline.id)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let log = jobs[0].log.as_deref().unwrap_or("");
+    assert!(log.contains(&format!("SHA={commit_sha}")), "{log}");
+    assert!(log.contains("REF=refs/tags/v1.2.3"), "{log}");
+    assert!(log.contains("EVENT=release"), "{log}");
+    assert!(log.contains("TOK_LEN=18"), "{log}");
+    assert!(!log.contains("s3cr3t-release-val"), "secret leaked: {log}");
+    server.abort();
+
+    // Part B: External runner polls and receives the exact same release job context.
+    let mut ext_state =
+        crate::common::build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    ext_state.ci_engine = std::sync::Arc::new(rg_ci::CiEngine::new());
+    ext_state.allow_host_runner = false;
+    ext_state.external_runners = true;
+    let ext_tracker = ext_state.delivery_tracker.clone();
+    let ext_app = rg_http::create_router_for_test(ext_state);
+    let ext_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_addr = ext_listener.local_addr().unwrap();
+    let ext_base = format!("http://{ext_addr}");
+    let ext_server = tokio::spawn(async move {
+        axum::serve(ext_listener, ext_app).await.unwrap();
+    });
+    crate::common::wait_for_listener(&ext_addr.to_string()).await;
+
+    let reg = client
+        .post(format!("{ext_base}/api/v1/runners/register"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "repository": "relrun/rel-run-repo",
+            "name": "ext-release-runner",
+            "labels": ["ubuntu-latest"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201, "{}", reg.text().await.unwrap());
+    let reg_json: serde_json::Value = reg.json().await.unwrap();
+    let runner_id = reg_json["id"].as_i64().unwrap();
+    let runner_token = reg_json["token"].as_str().unwrap().to_string();
+
+    let rel2 = client
+        .post(format!(
+            "{ext_base}/api/v1/repos/relrun/rel-run-repo/releases"
+        ))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v1.2.4",
+            "title": "Release 1.2.4",
+            "is_draft": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel2.status(), 201, "{}", rel2.text().await.unwrap());
+    crate::pull_request_ci_tests::drain_delivery_tracker(&ext_tracker, "external release CI").await;
+
+    let poll = client
+        .get(format!(
+            "{ext_base}/api/v1/runners/{runner_id}/jobs/poll?timeout=5"
+        ))
+        .bearer_auth(&runner_token)
+        .header(
+            rg_core::ci::RUNNER_PROTOCOL_HEADER,
+            rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL.to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), 200, "{}", poll.text().await.unwrap());
+    let polled: serde_json::Value = poll.json().await.unwrap();
+    let vars = polled["variables"].as_object().expect("variables map");
+    assert_eq!(vars["CI_SHA"].as_str(), Some(commit_sha.as_str()));
+    assert_eq!(vars["CI_REF"].as_str(), Some("refs/tags/v1.2.4"));
+    assert_eq!(vars["CI_REF_NAME"].as_str(), Some("v1.2.4"));
+    assert_eq!(vars["CI_EVENT"].as_str(), Some("release"));
+    assert_eq!(
+        vars["RELEASE_TOKEN"].as_str(),
+        Some("s3cr3t-release-val"),
+        "external runner must receive the same repository secrets"
+    );
+
+    ext_server.abort();
 }

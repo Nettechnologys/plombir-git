@@ -54,7 +54,7 @@ async fn setup(directory: &std::path::Path) -> (sea_orm::DatabaseConnection, i64
 }
 
 async fn mirror_rows(db: &sea_orm::DatabaseConnection, repo_id: i64) -> i64 {
-    db.query_one(sea_orm::Statement::from_string(
+    db.query_one_raw(sea_orm::Statement::from_string(
         sea_orm::DatabaseBackend::Sqlite,
         format!("SELECT COUNT(*) AS n FROM mirrors WHERE repo_id = {repo_id}"),
     ))

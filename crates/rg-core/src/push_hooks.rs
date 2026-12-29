@@ -450,13 +450,26 @@ impl PostPushContext {
         pr: rg_db::entities::pull_request::Model,
         actor_id: Option<i64>,
     ) {
+        self.spawn_pull_request_ci_for_action(db, pr, None, actor_id);
+    }
+
+    /// [`Self::spawn_pull_request_ci`] carrying the specific `pull_request`
+    /// activity type (`opened`, `synchronize`, `reopened`).
+    pub fn spawn_pull_request_ci_for_action(
+        &self,
+        db: &DatabaseConnection,
+        pr: rg_db::entities::pull_request::Model,
+        action: Option<&'static str>,
+        actor_id: Option<i64>,
+    ) {
         let context = self.clone();
         let db = db.clone();
         self.delivery_tracker.spawn(async move {
-            crate::pull_request::trigger_pull_request_ci_best_effort(
+            crate::pull_request::ci::trigger_pull_request_ci_for_action_best_effort(
                 &db,
                 &context.repo_root,
                 &pr,
+                action,
                 actor_id,
                 &context.pipeline_ci(),
             )
@@ -1981,6 +1994,7 @@ async fn synchronize_pull_requests(
                             params.db,
                             params.repo_root,
                             pr,
+                            Some(crate::pull_request::ci::PR_ACTION_SYNCHRONIZE),
                             params.started_by(sender_id),
                             &params.pipeline_ci(),
                             within.as_deref_mut(),
@@ -2127,6 +2141,7 @@ async fn leave_out_of_push(
             repo_path: &target.path,
             commit_sha: &update.new_sha,
             event: "push",
+            event_action: None,
             ref_name: &update.refname,
             base_branch: None,
             previous_sha: Some(&update.old_sha),
@@ -2243,6 +2258,7 @@ async fn start_push_pipeline(
             commit_sha: &update.new_sha,
             ref_name: &update.refname,
             trigger_type: "push",
+            event_action: None,
             // A push targets no branch other than the one it moves.
             base_branch: None,
             head_branch: None,
@@ -2516,6 +2532,11 @@ async fn cancel_deleted_ref_pipelines(
 
     for pipeline in active {
         cancel_deleted_ref_pipeline(db, repo_id, pipeline.id, ref_name, ref_kind).await;
+    }
+    let scope = crate::ci_cache::scope_digest(ref_name);
+    if let Err(error) = rg_db::ops::ci_retention_ops::expire_cache_scope(db, repo_id, &scope).await
+    {
+        tracing::warn!(repo_id,ref_name,%error,"could not expire CI caches of the deleted ref");
     }
 }
 
@@ -3924,6 +3945,102 @@ mod tests {
     /// A deleted branch or tag has ended the reason its ref-addressed `push`
     /// work existed. Both decisions are explicit here: neither kind of ref may
     /// leave schedulable jobs behind (card_c7a79e67b001).
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_scope_uses_the_pipeline_ref_for_schedule_and_dispatch() {
+        let (db, _sandbox, target) = deletion_target("cache-events").await;
+        let repo = rg_db::ops::repo_ops::find_by_id(&db, target.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let main = format!("refs/heads/{}", repo.default_branch);
+        for (event, reference) in [
+            ("schedule", main.as_str()),
+            ("workflow_dispatch", "refs/heads/topic"),
+            ("workflow_dispatch", "refs/tags/v1"),
+        ] {
+            let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                &db,
+                target.repo_id,
+                &"1".repeat(40),
+                reference,
+                event,
+                None,
+            )
+            .await
+            .unwrap();
+            let scope = crate::ci_cache::scope_of_pipeline(&db, pipeline.id)
+                .await
+                .unwrap();
+            let expected = if reference == main {
+                vec![reference]
+            } else {
+                vec![reference, main.as_str()]
+            };
+            assert_eq!(scope.read_scopes(), expected, "{event}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_deletion_invalidates_only_that_ref_and_late_reads_cannot_revive_it() {
+        use crate::ci_cache::{self, CacheScope};
+        use rg_db::ops::ci_retention_ops::{self as cache, CacheKeyMeta};
+        let (db, _sandbox, target) = deletion_target("cache-scope").await;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = target.repo_id;
+        let dir = ci_cache::archive_dir(temp.path(), repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        let version = "9".repeat(64);
+        let mut rows = Vec::new();
+        for reference in ["refs/heads/main", "refs/heads/feature", "refs/tags/feature"] {
+            let scope = CacheScope::for_pipeline(reference, "main");
+            let hash = scope.save_versioned_hash(&version, "key");
+            let row = cache::replace_cache_entry_with_meta(
+                &db,
+                repo,
+                &hash,
+                None,
+                &hash,
+                4096,
+                None,
+                7,
+                Some(CacheKeyMeta {
+                    scope_hash: &scope.own_scope_hash(),
+                    version_hash: &version,
+                    cache_key: "key",
+                }),
+            )
+            .await
+            .unwrap();
+            if reference != "refs/heads/feature" {
+                std::fs::write(dir.join(&hash), "data").unwrap();
+            }
+            rows.push((scope, row));
+        }
+        let lookup = |scope| {
+            ci_cache::find_versioned_cache_entry(
+                temp.path(),
+                &db,
+                repo,
+                scope,
+                &version,
+                "key",
+                &[],
+            )
+        };
+        assert_eq!(
+            lookup(&rows[1].0).await.unwrap().unwrap().entry.id,
+            rows[0].1.id
+        );
+        for (scope, row) in &rows[1..] {
+            std::fs::write(dir.join(&row.key_hash), "data").unwrap();
+            assert_eq!(lookup(scope).await.unwrap().unwrap().entry.id, row.id);
+            run_ref_deletion(&db, &target, scope.own_scope()).await;
+            assert!(!cache::refresh_cache_entry(&db, row, 7).await.unwrap());
+            assert_eq!(lookup(scope).await.unwrap().unwrap().entry.id, rows[0].1.id);
+        }
+        assert_eq!(cache::list_expired_cache(&db).await.unwrap().len(), 2);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn deleting_a_branch_or_tag_cancels_its_active_pipeline_graph() {
         let (db, _sandbox, target) = deletion_target("active").await;

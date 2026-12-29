@@ -260,7 +260,7 @@ pub async fn usage(db: &DatabaseConnection, repo_id: i64) -> Result<(u64, i64)> 
         .await
         .context("db: sum the LFS objects of a repository")?;
     Ok(usage.map_or((0, 0), |usage| {
-        (usage.count.max(0) as u64, usage.bytes.unwrap_or(0))
+        (Ord::max(usage.count, 0) as u64, usage.bytes.unwrap_or(0))
     }))
 }
 
@@ -401,7 +401,7 @@ mod unused_object_tests {
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 1, 'assets', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         ] {
-            db.execute(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
                 .await
                 .unwrap();
         }

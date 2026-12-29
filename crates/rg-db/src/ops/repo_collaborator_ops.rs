@@ -17,14 +17,11 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<RepoC
 }
 
 /// Find a collaborator by repo and user.
-pub async fn find_by_repo_and_user<C>(
-    db: &C,
+pub async fn find_by_repo_and_user(
+    db: &impl ConnectionTrait,
     repo_id: i64,
     user_id: i64,
-) -> Result<Option<RepoCollaborator>>
-where
-    C: ConnectionTrait,
-{
+) -> Result<Option<RepoCollaborator>> {
     CollabEntity::find()
         .filter(repo_collaborator::Column::RepoId.eq(repo_id))
         .filter(repo_collaborator::Column::UserId.eq(user_id))
@@ -122,10 +119,11 @@ pub async fn collaborators_among(
 
 /// Get the effective permission of a user on a repo.
 /// Returns: "admin" | "write" | "read" | None
-pub async fn get_permission<C>(db: &C, repo_id: i64, user_id: i64) -> Result<Option<String>>
-where
-    C: ConnectionTrait,
-{
+pub async fn get_permission(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    user_id: i64,
+) -> Result<Option<String>> {
     let collab = find_by_repo_and_user(db, repo_id, user_id).await?;
     Ok(collab.map(|c| c.permission))
 }

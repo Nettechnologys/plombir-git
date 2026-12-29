@@ -29,9 +29,10 @@ pub const MAX_TIMEOUT_SECS: i64 = 4 * 60 * 60;
 pub const DEFAULT_MAX_RUNS_PER_DAY: i64 = 20;
 /// The most runs a day a profile may allow.
 pub const MAX_RUNS_PER_DAY: i64 = 500;
-/// Review iterations on one pull request when the profile does not say.
+/// Review iterations on one pull request, and runs that answers start on one issue, each
+/// counted for itself, when the profile does not say.
 pub const DEFAULT_MAX_ITERATIONS: i64 = 5;
-/// The most iterations on one pull request a profile may allow.
+/// The most of either a profile may allow.
 pub const MAX_ITERATIONS: i64 = 50;
 /// Repositories one profile may list — the ceiling a narrowed token has.
 pub const MAX_REPOSITORIES: usize = 100;
@@ -192,7 +193,7 @@ fn split_tags(stored: Option<&str>) -> Vec<String> {
 }
 
 /// The profile of `bot`, if it has one.
-pub async fn get(db: &DatabaseConnection, bot: &User) -> Result<Option<SavedProfile>> {
+pub async fn get(db: &impl sea_orm::ConnectionTrait, bot: &User) -> Result<Option<SavedProfile>> {
     let Some(profile) = agent_profile_ops::find_by_bot(db, bot.id).await? else {
         return Ok(None);
     };

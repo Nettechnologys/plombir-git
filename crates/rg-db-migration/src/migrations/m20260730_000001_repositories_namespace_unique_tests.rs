@@ -98,7 +98,7 @@ async fn fixture(label: &str) -> (DatabaseConnection, TempDb) {
 }
 
 async fn rows(db: &DatabaseConnection, sql: &str) -> Vec<(i64, String, String)> {
-    db.query_all(Statement::from_string(
+    db.query_all_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_string(),
     ))
@@ -135,7 +135,7 @@ async fn fts_rows(db: &DatabaseConnection) -> Vec<(i64, String, String)> {
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -146,7 +146,7 @@ async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
 }
 
 async fn table_sql(db: &DatabaseConnection) -> String {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'repositories'",
     ))

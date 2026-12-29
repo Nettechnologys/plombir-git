@@ -153,7 +153,7 @@ async fn seed_closed(path: &Path, marker: &str) {
 async fn marker(path: &Path) -> String {
     let db = open(path).await;
     let value = db
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT value FROM marker",
         ))
@@ -188,7 +188,7 @@ const MIGRATION_TABLE: &str = "CREATE TABLE seaql_migrations \
 async fn applied_migrations(path: &Path) -> Vec<String> {
     let db = open(path).await;
     let versions = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT version FROM seaql_migrations",
         ))

@@ -262,11 +262,11 @@ async fn update_settings_once(
     // PATCH answering 500 for something unrelated. Writing the row first takes
     // the writer lock under `busy_timeout`, so the read below cannot be
     // overtaken. The self-assignment changes nothing, and fires no trigger.
-    if txn.get_database_backend() == DatabaseBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(&txn) == DatabaseBackend::Sqlite {
         Entity::update_many()
             .col_expr(
                 sso_provider::Column::UpdatedAt,
-                Expr::col(sso_provider::Column::UpdatedAt).into(),
+                Expr::col(sso_provider::Column::UpdatedAt),
             )
             .filter(sso_provider::Column::Id.eq(id))
             .exec(&txn)
@@ -311,7 +311,7 @@ async fn update_settings_once(
         // refusal and not a repair.
         let held = oauth_account::Entity::find()
             .filter(exact::eq(
-                txn.get_database_backend(),
+                ConnectionTrait::get_database_backend(&txn),
                 oauth_account::Column::Provider,
                 input.slug,
             ))
@@ -328,7 +328,7 @@ async fn update_settings_once(
         let carried = oauth_account::Entity::update_many()
             .col_expr(oauth_account::Column::Provider, Expr::value(input.slug))
             .filter(exact::eq(
-                txn.get_database_backend(),
+                ConnectionTrait::get_database_backend(&txn),
                 oauth_account::Column::Provider,
                 &previous_slug,
             ))

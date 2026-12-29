@@ -19,6 +19,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => sqlite_stmts(),
             DatabaseBackend::Postgres => postgres_stmts(),
             DatabaseBackend::MySql => mysql_stmts(),
+            _ => unreachable!("no other database is supported"),
         };
         if backend == DatabaseBackend::Sqlite {
             return fts_safety::sqlite_fts_maintenance(manager, &stmts).await;
@@ -74,6 +75,7 @@ impl MigrationTrait for Migration {
                 "DROP TABLE IF EXISTS issues_fts".into(),
                 "DROP TABLE IF EXISTS wiki_pages_fts".into(),
             ],
+            _ => unreachable!("no other database is supported"),
         };
         if backend == DatabaseBackend::Sqlite {
             return fts_safety::sqlite_fts_maintenance(manager, &stmts).await;

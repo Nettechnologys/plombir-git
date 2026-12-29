@@ -13,6 +13,15 @@ pub struct Model {
     /// which digests the cache key). Nullable: legacy entries predate digest
     /// tracking and are served without an integrity guard.
     pub sha256: Option<String>,
+    /// Hex-encoded SHA-256 of the qualified ref scope (`refs/heads/main`, etc.).
+    /// `None` for legacy pre-protocol-12 unversioned entries.
+    pub scope_hash: Option<String>,
+    /// Hex-encoded SHA-256 of the normalized cache `paths` list. `None` for
+    /// legacy pre-protocol-12 unversioned entries.
+    pub version_hash: Option<String>,
+    /// Literal UTF-8 cache key stored for indexed `restore-keys` prefix search.
+    /// `None` for legacy pre-protocol-12 unversioned entries.
+    pub cache_key: Option<String>,
     pub created_at: DateTimeUtc,
     pub expires_at: crate::far_date::FarDate,
 }

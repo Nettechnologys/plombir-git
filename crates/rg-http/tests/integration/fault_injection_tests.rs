@@ -941,7 +941,7 @@ async fn a_failed_manifest_tag_lookup_never_falls_through_to_insert() {
     );
 
     let probe = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT COUNT(*) AS count FROM manifest_tag_lookup_probe".to_owned(),
         ))
@@ -2894,6 +2894,11 @@ async fn create_assigned_job(db: &rg_db::DatabaseConnection, repo_id: i64, runne
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner_id)
         .await
         .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(db, job.id, None)
+            .await
+            .unwrap()
+    );
     job.id
 }
 

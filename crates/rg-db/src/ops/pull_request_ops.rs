@@ -153,7 +153,7 @@ where
         crate::ops::repo_number_floor_ops::NumberSpace::PullRequest,
     )
     .await?;
-    Ok(max.map_or(0, |m| m.number).max(retired) + 1)
+    Ok(Ord::max(max.map_or(0, |m| m.number), retired) + 1)
 }
 
 /// Create a new PR.
@@ -341,8 +341,8 @@ pub async fn disable_auto_merge_for_queue(
 fn head_repository_condition(source_repo_id: i64) -> Condition {
     use pull_request::Column::{HeadRepoId, RepoId};
     let head = Func::coalesce([
-        Expr::col((PrEntity, HeadRepoId)).into(),
-        Expr::col((PrEntity, RepoId)).into(),
+        Expr::col((PrEntity, HeadRepoId)),
+        Expr::col((PrEntity, RepoId)),
     ]);
     Condition::all()
         .add(head_or_base_repository_condition(source_repo_id))

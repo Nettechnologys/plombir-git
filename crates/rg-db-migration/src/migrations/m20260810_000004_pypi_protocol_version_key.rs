@@ -31,7 +31,7 @@ struct PyPIVersionRow {
 async fn pypi_version_rows(manager: &SchemaManager<'_>) -> Result<Vec<PyPIVersionRow>, DbErr> {
     let db = manager.get_connection();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT pv.id, pv.package_id, pv.version \
              FROM package_versions pv \
@@ -89,7 +89,7 @@ async fn backfill_keys(manager: &SchemaManager<'_>, rows: &[PyPIVersionRow]) -> 
         let Some(key) = row.protocol_version_key.as_deref() else {
             continue;
         };
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,
@@ -170,7 +170,7 @@ mod tests {
         Migration.up(&manager).await.unwrap();
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT id, protocol_version_key FROM package_versions ORDER BY id".to_string(),
             ))
@@ -218,7 +218,7 @@ mod tests {
         assert!(message.contains("id 8 version \"v1.0.0\""), "{message}");
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT id, protocol_version_key FROM package_versions ORDER BY id".to_string(),
             ))

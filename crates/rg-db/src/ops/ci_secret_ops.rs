@@ -186,7 +186,7 @@ pub async fn update_existing(
     Entity::update_many()
         .col_expr(
             ci_secret::Column::UpdatedAt,
-            Expr::col(ci_secret::Column::UpdatedAt).into(),
+            Expr::col(ci_secret::Column::UpdatedAt),
         )
         .filter(ci_secret::Column::Id.eq(id))
         .filter(ci_secret::Column::RepoId.eq(repo_id))

@@ -12,16 +12,17 @@ use rg_process::packing::{Deadline, OutOfTime};
 
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
-    job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
-    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
-    AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
+    job_liveness, poll_job, publish_artifact_with_options, register_runner, report_end,
+    report_end_before_exit, report_step, restore_cache, save_cache, save_cache_versioned,
+    send_heartbeat, stage_artifact, upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd,
+    JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
     resolve_runner, save_config, ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
-    artifact_of, job_container_name, job_variables, pack_artifact, resolved_artifacts,
+    job_container_name, job_variables, pack_artifact_with_hidden, resolved_artifacts,
     resolved_cache, run_job_docker, run_job_local,
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
@@ -424,7 +425,7 @@ async fn publish_job_artifact(
     limits: PackingLimits,
 ) -> Option<Unpublished> {
     let artifact = match &taken {
-        Some((name, paths)) => artifact_of(name, paths).map(Some),
+        Some((name, paths)) => crate::executor::actions_artifact_of(name, paths).map(Some),
         None => resolved_artifacts(job),
     };
     let (name, paths) = match artifact {
@@ -447,16 +448,17 @@ async fn publish_job_artifact(
     // into the very tree it is packing races the walk that is reading it.
     let archive = job_artifact_path(workspace);
     let pack_workspace = workspace.to_path_buf();
+    let include_hidden = job.steps.is_none();
     let about = (client, server, runner_id, job.claimed(), token);
     let packed = limits.pack(about, &archive, move |archive, most, stop| {
-        pack_artifact(&pack_workspace, &paths, archive, most, stop)
+        pack_artifact_with_hidden(&pack_workspace, &paths, archive, most, stop, include_hidden)
     });
 
     let outcome = match packed.await {
         Ok(()) => {
             match stage_artifact(client, server, runner_id, job.claimed(), token, &archive).await {
                 Ok(staged) => {
-                    publish_artifact(
+                    publish_artifact_with_options(
                         client,
                         server,
                         runner_id,
@@ -464,6 +466,8 @@ async fn publish_job_artifact(
                         token,
                         &name,
                         &staged,
+                        None,
+                        false,
                     )
                     .await
                 }
@@ -483,17 +487,38 @@ async fn publish_job_artifact(
         }
     }
 
+    let is_actions_job = job.steps.is_some();
     match outcome {
-        Ok(()) => None,
+        Ok(published) => published.warning.map(|warning| Unpublished {
+            said: format!("warning: {warning}"),
+            fails_the_job: false,
+        }),
         Err(error) => {
-            let fails_the_job = match rg_process::archive_limit::refusal(&error) {
-                Some(refusal) => Some(format!("the archive of its artifact '{name}' {refusal}")),
-                None if error.is::<AnsweredTooLarge>() => Some(format!(
-                    "its artifact '{name}' was not published: {error:#}"
-                )),
-                None if error.is::<OutOfTime>() => Some(format!("its artifact '{name}' {error}")),
-                None if error.is::<Canceled>() => Some(error.to_string()),
-                None => None,
+            let fails_the_job = if error
+                .chain()
+                .any(|cause| cause.is::<crate::executor::NoArtifactFiles>())
+            {
+                None
+            } else {
+                match rg_process::archive_limit::refusal(&error) {
+                    Some(refusal) => {
+                        Some(format!("the archive of its artifact '{name}' {refusal}"))
+                    }
+                    None if error.is::<AnsweredTooLarge>() => Some(format!(
+                        "its artifact '{name}' was not published: {error:#}"
+                    )),
+                    None if error.is::<OutOfTime>() => {
+                        Some(format!("its artifact '{name}' {error}"))
+                    }
+                    None if error.is::<Canceled>() => Some(error.to_string()),
+                    // M6: for Actions jobs, archive write/staging/HTTP errors fail
+                    // the job consistently regardless of upload count. Native CI
+                    // keeps its non-fatal warning policy.
+                    None if is_actions_job => Some(format!(
+                        "its artifact '{name}' was not published: {error:#}"
+                    )),
+                    None => None,
+                }
             };
             if let Some(why) = fails_the_job {
                 tracing::info!(
@@ -530,6 +555,12 @@ async fn publish_job_artifact(
 /// build that keeps recompiling from scratch is reading the pipeline, not this
 /// process's stderr. Only a job that was canceled meanwhile has not succeeded.
 fn unsaved_cache(job_id: i64, key: &str, error: &anyhow::Error) -> Unpublished {
+    if error.is::<crate::api::CachePresent>() {
+        return Unpublished {
+            said: format!("CI cache '{key}' already present; kept the first archive"),
+            fails_the_job: false,
+        };
+    }
     if error.is::<Canceled>() {
         tracing::info!(job_id, cache_key = %key, "the cache was given up: {error}");
         return Unpublished {
@@ -810,6 +841,10 @@ struct HttpStepReporter<'a> {
     job: ClaimedJob,
     token: &'a str,
     held: &'a HeldJob,
+    /// When `true`, an end-of-job artifact still has to be published after
+    /// `run_job_steps` returns, so a zero exit code must not mark the job
+    /// `Ended(success)` ahead of publication.
+    defer_success: bool,
 }
 
 impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
@@ -846,6 +881,9 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
     }
 
     fn job_ended(&mut self, exit_code: i32, outputs: &std::collections::BTreeMap<String, String>) {
+        if self.defer_success && exit_code == 0 {
+            return;
+        }
         self.held.ended(&JobEnd::of(exit_code, outputs.clone()));
     }
 }
@@ -1335,12 +1373,31 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         kept.into_iter().flatten().flatten(),
                     );
                     let mut cache_was_there = false;
-                    if let Some((key, _)) = &cache {
-                        match restore_cache(
-                            client, server, runner_id, claimed, token, key, &workspace,
-                        )
-                        .await
-                        {
+                    if let Some((key, paths)) = &cache {
+                        let restored = if job.steps.is_some() {
+                            let version = rg_process::kept_files::cache_paths_version(paths);
+                            crate::api::restore_cache_versioned(
+                                client,
+                                server,
+                                runner_id,
+                                claimed,
+                                token,
+                                key,
+                                &[],
+                                &version,
+                                false,
+                                &workspace,
+                                job.archive_most(),
+                            )
+                            .await
+                            .map(|hit| hit.is_some())
+                        } else {
+                            restore_cache(
+                                client, server, runner_id, claimed, token, key, &workspace,
+                            )
+                            .await
+                        };
+                        match restored {
                             Ok(found) => cache_was_there = found,
                             Err(error) => tracing::warn!(
                                 job_id = job.job_id,
@@ -1393,6 +1450,13 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         token,
                         receiver.job(),
                     );
+                    let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
+                    // What the job keeps is packed in the same time.
+                    let packing = PackingLimits {
+                        most: job.archive_most(),
+                        deadline: Deadline::of_a_job(timeout_seconds),
+                        liveness_interval,
+                    };
                     // What runs the job is on the heap: it is large, and the
                     // futures around it would each hold it on the stack of the
                     // thread that polls them.
@@ -1409,6 +1473,13 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     .to_string(),
                             )
                         } else if let Some(steps) = &job.steps {
+                            let defer_success = job.artifact_name.is_some()
+                                || job.actions.iter().any(|action| {
+                                    matches!(
+                                        action.does,
+                                        rg_process::ci_steps::BuiltIn::Artifact { .. }
+                                    )
+                                });
                             let mut reporter = HttpStepReporter {
                                 client,
                                 server,
@@ -1416,6 +1487,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job: claimed,
                                 token,
                                 held,
+                                defer_success,
                             };
                             let archives = crate::api::HttpActionArchives {
                                 client,
@@ -1431,6 +1503,16 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job: claimed,
                                 token,
                                 workspace: &workspace,
+                                packing,
+                            };
+                            let artifacts = crate::api::HttpArtifacts {
+                                client,
+                                server,
+                                runner_id,
+                                job: claimed,
+                                token,
+                                workspace: &workspace,
+                                archive_max_bytes: job.archive_most(),
                             };
                             let tool_cache = crate::workspace::tool_cache_of(
                                 server,
@@ -1472,7 +1554,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     actions: Some(&archives),
                                     built_in: &job.actions,
                                     caches: Some(&caches),
+                                    artifacts: Some(&artifacts),
                                     cache_was_there,
+                                    event: job.event.as_ref(),
                                     tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                                     live: Some(&live),
                                     // The server masks with the secrets among
@@ -1512,19 +1596,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             (exit_code, log)
                         }
                     };
-                    let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
-                        .scope(rg_process::with_file_held_by_children(
-                            processes,
-                            // On the heap: the whole cycle is one future.
-                            Box::pin(run),
-                        ));
-                    let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
-                    // What the job keeps is packed in the same time.
-                    let packing = PackingLimits {
-                        most: job.archive_most(),
-                        deadline: Deadline::of_a_job(timeout_seconds),
-                        liveness_interval,
-                    };
+                    let work = rg_process::work_lock::WorkLock::new(processes.clone(), ());
+                    let execution = work.clone().scope(rg_process::with_file_held_by_children(
+                        processes,
+                        // On the heap: the whole cycle is one future.
+                        Box::pin(run),
+                    ));
                     let bounded = async {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(timeout_seconds),
@@ -1573,13 +1650,20 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         job_liveness(client, server, runner_id, claimed, token)
                     })
                     .await;
+                    work.drain().await;
 
-                    // It has run, whatever becomes of its cache and its artifact.
+                    // It has run, whatever becomes of its cache. When an
+                    // end-of-job artifact still has to be published, defer
+                    // marking success until publication finishes so a graceful
+                    // stop mid-upload cannot report success without the artifact.
+                    let has_end_artifact = job.artifact_name.is_some() || taken.artifact.is_some();
                     let end = owned
                         .as_ref()
                         .map(|(exit_code, _)| JobEnd::of(*exit_code, job_outputs));
                     if let Some(end) = &end {
-                        held.ended(end);
+                        if !(end.exit_code == 0 && has_end_artifact) {
+                            held.ended(end);
+                        }
                     }
 
                     // A finished script is asked once more before anything it
@@ -1598,8 +1682,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         },
                         None => cache,
                     };
-                    let declares_output =
-                        cache.is_some() || job.artifact_name.is_some() || taken.artifact.is_some();
+                    let declares_output = cache.is_some()
+                        || !taken.caches.is_empty()
+                        || job.artifact_name.is_some()
+                        || taken.artifact.is_some();
                     let owned = match owned {
                         Some((0, _))
                             if declares_output
@@ -1645,6 +1731,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Some(said) => format!("[plombir-git-runner] {said}\n{log}"),
                         None => log,
                     };
+                    if cache.is_some() || !taken.caches.is_empty() {
+                        log.push_str("\nWARNING: CI cache excludes the workspace .git directory on save and restore.\n");
+                    }
                     if exit_code == 0 {
                         if let Some(problem) = &cache_problem {
                             if !log.is_empty() {
@@ -1679,17 +1768,28 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             log.push_str(&unpublished.said);
                             if unpublished.fails_the_job {
                                 end = JobEnd::of(1, end.outputs);
-                                held.ended(&end);
                             }
+                        }
+                        if has_end_artifact {
+                            held.ended(&end);
                         }
                         // A failed job saves no cache.
                         if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
-                            if let Err(error) = save_cache(
-                                client, server, runner_id, claimed, token, key, paths, &workspace,
-                                packing,
-                            )
-                            .await
-                            {
+                            let saved = if job.steps.is_some() {
+                                let version = rg_process::kept_files::cache_paths_version(paths);
+                                save_cache_versioned(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &version, &workspace, packing,
+                                )
+                                .await
+                            } else {
+                                save_cache(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &workspace, packing,
+                                )
+                                .await
+                            };
+                            if let Err(error) = saved {
                                 let unsaved = unsaved_cache(job.job_id, key, &error);
                                 if !log.is_empty() {
                                     log.push('\n');
@@ -1698,6 +1798,29 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 if unsaved.fails_the_job {
                                     end = JobEnd::of(1, end.outputs);
                                     held.ended(&end);
+                                }
+                            }
+                        }
+                        if end.exit_code == 0 && !taken.caches.is_empty() {
+                            let http = crate::api::HttpCaches {
+                                client,
+                                server,
+                                runner_id,
+                                job: claimed,
+                                token,
+                                workspace: &workspace,
+                                packing,
+                            };
+                            for (key, error) in http.save_pending(&taken.caches).await {
+                                let unsaved = unsaved_cache(job.job_id, key, &error);
+                                if !log.is_empty() {
+                                    log.push('\n');
+                                }
+                                log.push_str(&unsaved.said);
+                                if unsaved.fails_the_job {
+                                    end = JobEnd::of(1, end.outputs);
+                                    held.ended(&end);
+                                    break;
                                 }
                             }
                         }

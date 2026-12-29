@@ -151,7 +151,7 @@ async fn legacy_labels_column_capacity(
     match backend {
         DbBackend::MySql => {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     backend,
                     "SELECT CAST(CHARACTER_MAXIMUM_LENGTH AS SIGNED) AS max_chars, \
                             CAST(CHARACTER_OCTET_LENGTH AS SIGNED) AS max_bytes \
@@ -180,7 +180,7 @@ async fn legacy_labels_column_capacity(
         }
         DbBackend::Postgres => {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     backend,
                     "SELECT CAST(character_maximum_length AS BIGINT) AS max_chars, \
                             CAST(character_octet_length AS BIGINT) AS max_bytes \
@@ -209,7 +209,7 @@ async fn legacy_labels_column_capacity(
         }
         DbBackend::Sqlite => {
             let rows = db
-                .query_all(Statement::from_string(
+                .query_all_raw(Statement::from_string(
                     backend,
                     "PRAGMA table_info(pull_requests)".to_string(),
                 ))
@@ -226,6 +226,7 @@ async fn legacy_labels_column_capacity(
             }
             Ok(LegacyColumnCapacity::default())
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -235,7 +236,7 @@ async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbE
     let capacity = legacy_labels_column_capacity(db, backend).await?;
 
     let link_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT pl.pr_id, l.name \
              FROM pr_labels pl \
@@ -252,7 +253,7 @@ async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbE
     }
 
     let pr_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, labels FROM pull_requests ORDER BY id ASC".to_string(),
         ))
@@ -308,7 +309,7 @@ async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbE
         _ => "UPDATE pull_requests SET labels = ? WHERE id = ?",
     };
     for (pr_id, desired) in updates {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             update_sql,
             [desired.into(), pr_id.into()],
@@ -334,7 +335,7 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     // Load all existing repository labels in Rust so `(repo_id, name)` lookup
     // is exact (case-sensitive) on every database backend.
     let label_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, repo_id, name FROM labels".to_string(),
         ))
@@ -350,7 +351,7 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     // Load already-migrated links so re-running after a mid-migration stop
     // inserts only what is still missing.
     let existing_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT pr_id, label_id FROM pr_labels".to_string(),
         ))
@@ -364,7 +365,7 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     }
 
     let pr_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, repo_id, labels FROM pull_requests WHERE labels IS NOT NULL ORDER BY id ASC"
                 .to_string(),
@@ -420,7 +421,7 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
             };
 
             if existing.insert((pr_id, label_id)) {
-                db.execute(Statement::from_sql_and_values(
+                db.execute_raw(Statement::from_sql_and_values(
                     backend,
                     match backend {
                         DbBackend::Postgres => {
@@ -447,7 +448,7 @@ async fn find_label_id_by_db_equality(
     name: &str,
 ) -> Result<Option<i64>, DbErr> {
     let row = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             match backend {
                 DbBackend::Postgres => {
@@ -468,7 +469,7 @@ async fn insert_missing_label(
     name: &str,
     now: chrono::DateTime<Utc>,
 ) -> Result<i64, DbErr> {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         match backend {
             DbBackend::Postgres => {

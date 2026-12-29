@@ -116,9 +116,11 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
     }
 }
 
-/// The caches of a job's own actions, read from this server's store.
+/// The caches of a job's own actions, read from and saved to this server's store.
 struct ServerCaches<'a> {
+    attempt: i64,
     runner: &'a PipelineRunner,
+    job_id: i64,
 }
 
 impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
@@ -126,13 +128,77 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
         &'a self,
         key: &'a str,
         paths: &'a [String],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
-    {
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
         Box::pin(async move {
             let (key, _) =
                 cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
             self.runner
-                .restore_cache(&key)
+                .restore_versioned_cache(&key, &[], paths, false)
+                .await
+                .map(|hit| hit.is_some())
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn restore_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        restore_keys: &'a [String],
+        paths: &'a [String],
+        lookup_only: bool,
+    ) -> rg_process::ci_steps::CacheAnswer<'a, Option<rg_process::ci_steps::CacheRestoreOutcome>>
+    {
+        Box::pin(async move {
+            self.runner
+                .restore_versioned_cache(key, restore_keys, paths, lookup_only)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn save_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
+        Box::pin(async move {
+            self.runner
+                .save_versioned_cache_in_step(self.job_id, self.attempt, key, paths)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
+/// The artifacts of a job's own `actions/upload-artifact` and
+/// `actions/download-artifact` steps, backed directly by this server's DB and
+/// blob storage.
+struct ServerArtifacts<'a> {
+    runner: &'a PipelineRunner,
+    job_id: i64,
+    attempt: i64,
+}
+
+impl rg_process::ci_steps::BuiltInArtifacts for ServerArtifacts<'_> {
+    fn publish<'a>(
+        &'a self,
+        request: rg_process::ci_steps::UploadRequest<'a>,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, rg_process::ci_steps::Uploaded> {
+        Box::pin(async move {
+            self.runner
+                .publish_step_artifact(self.job_id, self.attempt, request)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        wanted: &'a rg_process::artifact_files::Wanted,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, Vec<String>> {
+        Box::pin(async move {
+            self.runner
+                .download_step_artifacts(wanted)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -919,11 +985,14 @@ impl PipelineRunner {
             return;
         }
         match pipeline_ops::hand_back_active_job(&self.db_write, job.id).await {
-            Ok(HandBack::Queued) => tracing::info!(
-                job_id = job.id,
-                pipeline_id = self.pipeline_id,
-                "server is stopping — interrupted CI job handed back as pending"
-            ),
+            Ok(HandBack::Queued) => {
+                self.purge_expired_artifacts(job.id).await;
+                tracing::info!(
+                    job_id = job.id,
+                    pipeline_id = self.pipeline_id,
+                    "server is stopping — interrupted CI job handed back as pending"
+                );
+            }
             Ok(HandBack::Ended(ended)) => {
                 tracing::info!(
                     job_id = job.id,
@@ -1091,7 +1160,9 @@ impl PipelineRunner {
             self.fail_before_the_first_job(&log).await;
             return Err(error);
         }
-        let result = self.run_pipeline().await;
+        // On the heap, and so is every layer under it down to the job: a future holds
+        // those it awaits, and the thread that polls it has a frame for each of them.
+        let result = Box::pin(self.run_pipeline()).await;
         let left = match self.unless_stopping(self.stop_recorded_containers()).await {
             Some(Ok(_)) => None,
             Some(Err(error)) => Some(format!("{error:#}")),
@@ -1305,7 +1376,7 @@ impl PipelineRunner {
             &self.notification_pools(),
             self.pipeline_id,
         );
-        if let Err(error) = self.evaluate_waiting_merges().await {
+        if let Err(error) = Box::pin(self.evaluate_waiting_merges()).await {
             tracing::warn!(pipeline_id = self.pipeline_id, error = %format!("{error:#}"), "the merge queue was not told of a failed pipeline");
         }
     }
@@ -1353,6 +1424,7 @@ impl PipelineRunner {
                 match handed_back {
                     // How this attempt ended. The job is to have another one.
                     HandBack::Queued => {
+                        self.purge_expired_artifacts(job.id).await;
                         rg_core::metrics_hook::record_ci_job_finished("timeout", None);
                     }
                     HandBack::Ended(ended) => self.announce_ended_job(&ended).await,
@@ -1535,8 +1607,8 @@ impl PipelineRunner {
                 return Ok(());
             }
 
-            match self.run_stage(stage, outcome != Outcome::Success).await? {
-                StageOutcome::Paused => return self.evaluate_waiting_merges().await,
+            match Box::pin(self.run_stage(stage, outcome != Outcome::Success)).await? {
+                StageOutcome::Paused => return Box::pin(self.evaluate_waiting_merges()).await,
                 StageOutcome::Settled | StageOutcome::Interrupted => return Ok(()),
                 StageOutcome::Completed(of_stage) => outcome = outcome.max(of_stage),
             }
@@ -1601,7 +1673,7 @@ impl PipelineRunner {
             );
         }
 
-        self.evaluate_waiting_merges().await?;
+        Box::pin(self.evaluate_waiting_merges()).await?;
 
         tracing::info!(
             pipeline_id = self.pipeline_id,
@@ -1701,10 +1773,11 @@ impl PipelineRunner {
 
         let mut turns = TurnsOfJobs::default();
         let outcome = loop {
-            let (outcome, gate) = match self.walk_stage(stage, after_failure, &mut turns).await? {
-                Walk::Stopped(stopped) => return Ok(stopped),
-                Walk::Through { outcome, gate } => (outcome, gate),
-            };
+            let (outcome, gate) =
+                match Box::pin(self.walk_stage(stage, after_failure, &mut turns)).await? {
+                    Walk::Stopped(stopped) => return Ok(stopped),
+                    Walk::Through { outcome, gate } => (outcome, gate),
+                };
             let Some(gate) = gate else {
                 break outcome;
             };
@@ -1873,7 +1946,7 @@ impl PipelineRunner {
                         // more. The merge queue then cancels the pipeline.
                         let failed = after_failure || outcome == Outcome::Failed;
                         if failed && gate == Some("waiting_approval") && !told_the_queue {
-                            told_the_queue = self.give_up_a_lost_group().await?;
+                            told_the_queue = Box::pin(self.give_up_a_lost_group()).await?;
                         }
                         tokio::select! {
                             () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
@@ -1914,7 +1987,7 @@ impl PipelineRunner {
                     self.hand_job_back(job).await;
                     return Ok(Walk::Stopped(StageOutcome::Interrupted));
                 }
-                of_job = self.run_and_record_job(job) => match of_job? {
+                of_job = Box::pin(self.run_and_record_job(job)) => match of_job? {
                     Some(of_job) => of_job,
                     // Canceled alone, or with the pipeline: the job is looked at
                     // again, and then the pipeline.
@@ -2046,22 +2119,21 @@ impl PipelineRunner {
             .await
             .with_context(|| format!("failed to keep the earlier log of CI job {}", job.id))?;
         let execution_started = std::time::Instant::now();
-        let job_result = self
-            .run_job(
-                job.id,
-                job.environment_id,
-                &job.script,
-                job.image.as_deref(),
-                job.variables.as_deref(),
-                job.cache_key.as_deref(),
-                job.cache_paths.as_deref(),
-                job.artifacts.as_deref(),
-                job.timeout_seconds,
-                job.tags.as_deref(),
-                job.steps.as_deref(),
-                job.job_context.as_deref(),
-            )
-            .await;
+        let job_result = Box::pin(self.run_job(
+            job.id,
+            job.environment_id,
+            &job.script,
+            job.image.as_deref(),
+            job.variables.as_deref(),
+            job.cache_key.as_deref(),
+            job.cache_paths.as_deref(),
+            job.artifacts.as_deref(),
+            job.timeout_seconds,
+            job.tags.as_deref(),
+            job.steps.as_deref(),
+            job.job_context.as_deref(),
+        ))
+        .await;
 
         let (status, exit_code, log) = match job_result {
             Ok(None) => {
@@ -2364,12 +2436,13 @@ impl PipelineRunner {
             None
         };
         let (job_environment, secret_values, ignored_variables, egress) = self
-            .job_environment(
+            .job_environment_with_event(
                 ci_job_token.as_deref(),
                 variables,
                 environment_id,
                 job_context.secrets.as_ref(),
                 token_scopes,
+                job_context.event.as_ref(),
             )
             .await?;
         // The row says what a runner takes that decides no action itself.
@@ -2387,12 +2460,29 @@ impl PipelineRunner {
             Some((key, paths, artifact)) => (key.as_deref(), paths.as_deref(), artifact.as_deref()),
             None => (cache_key, cache_paths, artifacts),
         };
-        let cache = cache_spec(cache_key, cache_paths, &job_environment)?;
+        let actions_cache = steps.is_some();
+        let cache = if job_context.actions.iter().any(|a| {
+            matches!(
+                a.does,
+                rg_process::ci_steps::BuiltIn::CacheRestore { .. }
+                    | rg_process::ci_steps::BuiltIn::CacheSave { .. }
+            )
+        }) {
+            None
+        } else {
+            cache_spec(cache_key, cache_paths, &job_environment)?
+        };
         // A cache failure never fails the job, so the server log is the only
         // place it would otherwise appear — and the person who has to act on it
         // is reading the job log, not the server's. Collected here and appended
         // to the job output below.
         let mut cache_notices: Vec<String> = Vec::new();
+        if cache.is_some() {
+            cache_notices.push(
+                "WARNING: CI cache excludes the workspace .git directory on save and restore."
+                    .to_owned(),
+            );
+        }
         // The same goes for a variable the job set and does not get. Refusing
         // the pipeline over `env: CI: true` or `LANG` would break files that are
         // common in the wild (card_a79579f79c29), so the variable is dropped and
@@ -2410,8 +2500,15 @@ impl PipelineRunner {
             ));
         }
         let mut cache_was_there = false;
-        if let Some((key, _)) = &cache {
-            match self.restore_cache(key).await {
+        if let Some((key, paths)) = &cache {
+            let restored = if actions_cache {
+                self.restore_versioned_cache(key, &[], paths, false)
+                    .await
+                    .map(|hit| hit.is_some())
+            } else {
+                self.restore_cache(key).await
+            };
+            match restored {
                 Ok(found) => cache_was_there = found,
                 Err(error) => {
                     tracing::warn!(
@@ -2499,19 +2596,25 @@ impl PipelineRunner {
         let (live, receiver) = rg_process::live_log::LiveOutput::channel();
         let printed = live.printed();
         let live_mask = rg_core::auth::log_mask::LogMask::new(&secret_values);
+        let job_attempt = pipeline_ops::attempt_of_job(&self.db_write, job_id).await?;
         let mut live_log = EmbeddedLiveLog {
             db: &self.db_write,
             job_id,
-            attempt: pipeline_ops::attempt_of_job(&self.db_write, job_id).await?,
+            attempt: job_attempt,
             next: 0,
             notifier: self.notifications.notifier.as_deref(),
         };
+        // Round 3 M4: retire any expired artifacts from an earlier interrupted
+        // attempt of this job immediately so `[limits].repo_quota_mb` is freed
+        // before steps start; failures only warn and never block startup.
+        self.purge_expired_artifacts(job_id).await;
         // Each of them on the heap: they are large, and the futures around them
         // would each hold one on the stack of the thread that polls them.
         let run = async {
             if let Some(steps) = &steps {
                 Box::pin(self.run_job_steps(
                     job_id,
+                    job_attempt,
                     steps,
                     &job_context,
                     image,
@@ -2582,7 +2685,7 @@ impl PipelineRunner {
                 exec_future.await
             }
         };
-        let result = self.while_job_runs(job_id, execution).await;
+        let result = self.while_job_runs(job_id, Box::pin(execution)).await;
         let Some(result) = result else {
             // Dropping the execution killed a local job's process tree; a
             // container is daemon-owned and has to be removed by name.
@@ -2607,7 +2710,12 @@ impl PipelineRunner {
             },
             None => cache,
         };
-        if publish && (cache.is_some() || artifacts.is_some() || taken.artifact.is_some()) {
+        if publish
+            && (cache.is_some()
+                || !taken.caches.is_empty()
+                || artifacts.is_some()
+                || taken.artifact.is_some())
+        {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2645,7 +2753,7 @@ impl PipelineRunner {
                     name: Some(name),
                     paths,
                 };
-                let spec = crate::artifact_spec("", &declared);
+                let spec = crate::actions_artifact_spec("", &declared);
                 Some(spec.map_err(|error| anyhow::anyhow!(error)))
             }
             (true, None) => artifact_spec(artifacts).transpose(),
@@ -2658,51 +2766,75 @@ impl PipelineRunner {
         // artifact nobody can find is the *point* of the job, so the notice has
         // to reach the person reading the log rather than only the server's.
         let mut refused = false;
+        let is_actions_job = steps.is_some();
         match artifact {
             Some(Ok((name, paths))) => {
-                let packing = deadline.within(self.pack_artifact(job_id, &name, &paths));
-                let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                let packing =
+                    deadline.within(self.pack_artifact(job_id, &name, &paths, !is_actions_job));
+                let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                     return Ok(None);
                 };
                 let published = match packed {
-                    Ok(Ok(packed)) => self.store_artifact(job_id, &name, &packed.0).await,
+                    Ok(Ok(packed)) => {
+                        self.store_artifact(job_id, Some(job_attempt), &name, &packed.0)
+                            .await
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(late) => Err(late.into()),
                 };
-                if let Err(error) = published {
-                    let fails_the_job = match archive_limit::refusal(&error) {
-                        Some(refusal) => {
-                            Some(format!("the archive of its artifact '{name}' {refusal}"))
+                match published {
+                    Ok(Some(warning)) => {
+                        cache_notices.push(format!("warning: {warning}"));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let fails_the_job = if error
+                            .chain()
+                            .any(|cause| cause.is::<NoArtifactFiles>())
+                        {
+                            None
+                        } else {
+                            match archive_limit::refusal(&error) {
+                                Some(refusal) => {
+                                    Some(format!("the archive of its artifact '{name}' {refusal}"))
+                                }
+                                // What a route would answer an external runner with 413.
+                                None if error.is::<rg_core::error::PayloadTooLarge>() => Some(
+                                    format!("its artifact '{name}' was not published: {error:#}"),
+                                ),
+                                None if error.is::<OutOfTime>() => {
+                                    Some(format!("its artifact '{name}' {error}"))
+                                }
+                                // M6: for Actions jobs, archive write/storage errors fail
+                                // the job consistently regardless of upload count. Native
+                                // `.plombir-git-ci.yml` keeps its non-fatal warning policy.
+                                None if is_actions_job => Some(format!(
+                                    "its artifact '{name}' was not published: {error:#}"
+                                )),
+                                None => None,
+                            }
+                        };
+                        if let Some(why) = fails_the_job {
+                            tracing::info!(
+                                job_id,
+                                artifact = %name,
+                                error = %format!("{error:#}"),
+                                "the CI artifact was given up; the job failed"
+                            );
+                            cache_notices.push(format!("The job failed: {why}"));
+                            refused = true;
+                        } else {
+                            tracing::warn!(
+                                job_id,
+                                artifact = %name,
+                                error = %format!("{error:#}"),
+                                "CI artifact publication failed; job remains successful"
+                            );
+                            cache_notices.push(format!(
+                                "CI artifact '{name}' was not published; job remains \
+                                 successful: {error:#}"
+                            ));
                         }
-                        // What a route would answer an external runner with 413.
-                        None if error.is::<rg_core::error::PayloadTooLarge>() => Some(format!(
-                            "its artifact '{name}' was not published: {error:#}"
-                        )),
-                        None if error.is::<OutOfTime>() => {
-                            Some(format!("its artifact '{name}' {error}"))
-                        }
-                        None => None,
-                    };
-                    if let Some(why) = fails_the_job {
-                        tracing::info!(
-                            job_id,
-                            artifact = %name,
-                            error = %format!("{error:#}"),
-                            "the CI artifact was given up; the job failed"
-                        );
-                        cache_notices.push(format!("The job failed: {why}"));
-                        refused = true;
-                    } else {
-                        tracing::warn!(
-                            job_id,
-                            artifact = %name,
-                            error = %format!("{error:#}"),
-                            "CI artifact publication failed; job remains successful"
-                        );
-                        cache_notices.push(format!(
-                            "CI artifact '{name}' was not published; job remains \
-                             successful: {error:#}"
-                        ));
                     }
                 }
             }
@@ -2723,11 +2855,27 @@ impl PipelineRunner {
         // any other reason, is a line in the log.
         if let Some((key, paths)) = cache.filter(|_| publish && !refused) {
             let packing = deadline.within(self.pack_cache(&paths));
-            let Some(packed) = self.while_job_runs(job_id, packing).await else {
+            let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                 return Ok(None);
             };
             let saved = match packed {
-                Ok(Ok(packed)) => self.publish_cache(&key, packed).await,
+                Ok(Ok(packed)) => {
+                    if actions_cache {
+                        let version = rg_process::kept_files::cache_paths_version(&paths);
+                        self.publish_versioned_cache(&key, &version, packed, (job_id, job_attempt))
+                            .await
+                            .map(|saved| {
+                                if !saved {
+                                    cache_notices.push(format!(
+                                        "CI cache '{key}' already present; kept the first archive"
+                                    ));
+                                }
+                            })
+                    } else {
+                        self.publish_cache(&key, packed, Some((job_id, job_attempt)))
+                            .await
+                    }
+                }
                 Ok(Err(error)) => Err(error),
                 Err(late) => Err(late.into()),
             };
@@ -2741,6 +2889,48 @@ impl PipelineRunner {
                 cache_notices.push(format!(
                     "CI cache '{key}' was not saved; job remains successful: {why}"
                 ));
+            }
+        }
+        // Protocol-12 multi-cache post-job saves (in reverse declaration order,
+        // matching GitHub post-steps, deduplicating `(key, version_hash)`).
+        if publish && !refused && !taken.caches.is_empty() {
+            let mut seen_saves = std::collections::HashSet::new();
+            for (key, paths) in taken.caches.into_iter().rev() {
+                let version = rg_process::kept_files::cache_paths_version(&paths);
+                if !seen_saves.insert((key.clone(), version.clone())) {
+                    continue;
+                }
+                let packing = deadline.within(self.pack_cache(&paths));
+                let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
+                    return Ok(None);
+                };
+                let saved = match packed {
+                    Ok(Ok(packed)) => {
+                        match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
+                            Ok(true) => self.publish_versioned_cache(&key,&version,packed,(job_id,job_attempt)).await.map(|saved|if !saved {cache_notices.push(format!("CI cache '{key}' already present; kept the first archive"));}),
+                            Ok(false) => return Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(late) => Err(late.into()),
+                };
+                if let Err(error) = saved {
+                    tracing::warn!(
+                        job_id,
+                        cache_key = %key,
+                        error = %format!("{error:#}"),
+                        "versioned CI cache save failed; job remains successful"
+                    );
+                    let why = match archive_limit::refusal(&error) {
+                        Some(refusal) => format!("its archive {refusal}"),
+                        None if error.is::<OutOfTime>() => format!("its archive {error}"),
+                        None => format!("{error:#}"),
+                    };
+                    cache_notices.push(format!(
+                        "CI cache '{key}' was not saved; job remains successful: {why}"
+                    ));
+                }
             }
         }
         // Whatever became of the container, the image is not one the job names.
@@ -2767,7 +2957,7 @@ impl PipelineRunner {
     async fn while_job_runs<T>(
         &self,
         job_id: i64,
-        work: impl std::future::Future<Output = T>,
+        work: std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
     ) -> Option<T> {
         with_job_heartbeat(work, self.job_heartbeat_interval, || async {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
@@ -2805,6 +2995,7 @@ impl PipelineRunner {
     async fn run_job_steps(
         &self,
         job_id: i64,
+        attempt: i64,
         steps: &[rg_process::ci_steps::StepSpec],
         job_context: &rg_process::ci_steps::JobContext,
         image: Option<&str>,
@@ -2834,6 +3025,7 @@ impl PipelineRunner {
                 "failed to reset the job's steps; the job page may show the previous run's"
             );
         }
+        self.purge_expired_artifacts(job_id).await;
         let container_name = self.job_container_name(job_id);
         let image = image.map(|image| rg_process::ci_steps::StepsImage {
             program: self.docker_program.as_os_str(),
@@ -2862,7 +3054,16 @@ impl PipelineRunner {
                 .storage_root()
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
-        let caches = ServerCaches { runner: self };
+        let caches = ServerCaches {
+            attempt,
+            runner: self,
+            job_id,
+        };
+        let artifacts = ServerArtifacts {
+            runner: self,
+            job_id,
+            attempt,
+        };
         let tool_cache = rg_core::ci::tool_caches::of_pipeline(
             &self.db,
             self.storage_root(),
@@ -2898,11 +3099,13 @@ impl PipelineRunner {
                 actions: Some(&archives),
                 built_in: &job_context.actions,
                 caches: Some(&caches),
+                artifacts: Some(&artifacts),
                 cache_was_there,
                 tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                 live: Some(&live),
                 uncut: Some(&uncut),
                 home,
+                event: job_context.event.as_ref(),
             },
             &mut reporter,
         );
@@ -3180,6 +3383,7 @@ impl PipelineRunner {
         Ok((exit_code, log))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn job_environment(
         &self,
         ci_job_token: Option<&str>,
@@ -3187,6 +3391,26 @@ impl PipelineRunner {
         environment_id: Option<i64>,
         secret_scope: Option<&std::collections::BTreeSet<String>>,
         token_scopes: &str,
+    ) -> Result<JobEnvironment> {
+        self.job_environment_with_event(
+            ci_job_token,
+            variables,
+            environment_id,
+            secret_scope,
+            token_scopes,
+            None,
+        )
+        .await
+    }
+
+    async fn job_environment_with_event(
+        &self,
+        ci_job_token: Option<&str>,
+        variables: Option<&str>,
+        environment_id: Option<i64>,
+        secret_scope: Option<&std::collections::BTreeSet<String>>,
+        token_scopes: &str,
+        event: Option<&serde_json::Value>,
     ) -> Result<JobEnvironment> {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
@@ -3259,6 +3483,9 @@ impl PipelineRunner {
         );
         env.insert("CI_HEAD_REF".into(), head_ref.to_string());
         env.insert("CI_BASE_REF".into(), base_ref.to_string());
+        for (name, value) in rg_process::event_context::env_vars_from_event(event) {
+            env.insert(name.to_string(), value);
+        }
         let (repository_owner, repository_name) =
             rg_core::repo::service::repository_identity(&self.db, pipeline.repo_id).await?;
         env.insert(
@@ -3383,6 +3610,7 @@ impl PipelineRunner {
     }
 
     async fn prepare_workspace(&self) -> Result<()> {
+        rg_process::work_lock::WorkLock::drain_current().await;
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing workspace")?;
@@ -3442,6 +3670,7 @@ impl PipelineRunner {
     }
 
     async fn cleanup_workspace(&self) -> Result<()> {
+        rg_process::work_lock::WorkLock::drain_current().await;
         // The repository may be gone, and its pipelines leave a workspace all the same.
         let directory = self.directory().await.ok();
         let workspace = self.workspace_path();
@@ -3456,6 +3685,17 @@ impl PipelineRunner {
     /// See the field: the root every repository lives under.
     fn storage_root(&self) -> &std::path::Path {
         &self.storage_root
+    }
+
+    async fn purge_expired_artifacts(&self, job_id: i64) {
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        rg_core::artifact::purge_expired_job_artifacts(
+            &self.db_write,
+            &storage,
+            self.storage_root(),
+            job_id,
+        )
+        .await;
     }
 
     /// Restore `key` from this pipeline's ref, or else from the default
@@ -3503,6 +3743,11 @@ impl PipelineRunner {
         }
         let workspace = self.workspace_path();
         let expected = entry.sha256.clone();
+        let stopping = StopOnDrop::default();
+        let stop = stopping.stop();
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+            self.storage_limits.ci_archive_max_bytes,
+        );
         let restored = run_blocking_archive_work("restoring CI cache archive", move || {
             if !archive.exists() {
                 return Ok(false);
@@ -3511,7 +3756,7 @@ impl PipelineRunner {
             // it was saved before unpacking it into the workspace — a poisoned or
             // corrupted cache must never inject files into the build. Legacy entries
             // carry no digest and are restored without this guard.
-            let digest = hash_archive(&archive, &Stop::default())
+            let digest = hash_archive(&archive, &stop)
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
             if let Some(expected) = expected.as_deref() {
                 if digest != expected {
@@ -3522,13 +3767,14 @@ impl PipelineRunner {
             }
             let file = std::fs::File::open(&archive)
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
-            rg_process::workspace_archive::unpack_into(file, &workspace).with_context(|| {
-                format!(
-                    "failed to unpack CI cache archive `{}` into workspace `{}`",
-                    archive.display(),
-                    workspace.display()
-                )
-            })?;
+            rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
+                .with_context(|| {
+                    format!(
+                        "failed to unpack CI cache archive `{}` into workspace `{}`",
+                        archive.display(),
+                        workspace.display()
+                    )
+                })?;
             Ok(true)
         })
         .await?;
@@ -3574,12 +3820,128 @@ impl PipelineRunner {
         .await
     }
 
-    /// Save `key` under this pipeline's ref only (card_b7a25458b98b).
-    async fn publish_cache(&self, key: &str, packed: PackedCache) -> Result<()> {
-        let key_hash = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id)
-            .await?
-            .save_hash(key);
-        rg_core::ci_cache::publish_from_spool(
+    /// Restore `key` (exact) or the first matching prefix in `restore_keys` for
+    /// `paths`'s version hash, searching `[own, default_branch]`.
+    async fn restore_versioned_cache(
+        &self,
+        key: &str,
+        restore_keys: &[String],
+        paths: &[String],
+        lookup_only: bool,
+    ) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
+        let version = rg_process::kept_files::cache_paths_version(paths);
+        let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
+        let Some(found) = rg_core::ci_cache::find_versioned_cache_entry(
+            self.storage_root(),
+            &self.db,
+            self.repo_id,
+            &scope,
+            &version,
+            key,
+            restore_keys,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let entry = found.entry;
+        let Some(archive) = rg_core::ci_cache::recorded_archive(
+            self.storage_root(),
+            self.repo_id,
+            &entry.file_path,
+        ) else {
+            anyhow::bail!("CI cache entry {} names no archive file", entry.id);
+        };
+        let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
+        if !lookup_only {
+            let workspace = self.workspace_path();
+            let expected = entry.sha256.clone();
+            let stopping = StopOnDrop::default();
+            let stop = stopping.stop();
+            let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+                self.storage_limits.ci_archive_max_bytes,
+            );
+            let restored = run_blocking_archive_work("restoring CI cache archive", move || {
+                if !archive.exists() {
+                    return Ok(false);
+                }
+                let digest = hash_archive(&archive, &stop)
+                    .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
+                if let Some(expected) = expected.as_deref() {
+                    if digest != expected {
+                        anyhow::bail!(
+                            "CI cache integrity check failed: expected sha256 {expected}, got \
+                             {digest}"
+                        );
+                    }
+                }
+                let file = std::fs::File::open(&archive)
+                    .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
+                rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
+                    .with_context(|| {
+                    format!(
+                        "failed to unpack CI cache archive `{}` into workspace `{}`",
+                        archive.display(),
+                        workspace.display()
+                    )
+                })?;
+                Ok(true)
+            })
+            .await?;
+            if !restored {
+                return Ok(None);
+            }
+        }
+        rg_db::ops::ci_retention_ops::refresh_cache_entry(
+            &self.db,
+            &entry,
+            policy.cache_retention_days,
+        )
+        .await?;
+        Ok(Some(rg_process::ci_steps::CacheRestoreOutcome {
+            exact: found.exact,
+            matched_key: found.matched_key,
+        }))
+    }
+
+    /// Save a versioned cache immediately between steps (`actions/cache/save`).
+    async fn save_versioned_cache_in_step(
+        &self,
+        job_id: i64,
+        attempt: i64,
+        key: &str,
+        paths: &[String],
+    ) -> Result<bool> {
+        if !pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            anyhow::bail!("job is no longer active");
+        }
+        let packed = match self.pack_cache(paths).await {
+            Ok(packed) => packed,
+            Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            anyhow::bail!("job is no longer active");
+        }
+        let version = rg_process::kept_files::cache_paths_version(paths);
+        self.publish_versioned_cache(key, &version, packed, (job_id, attempt))
+            .await
+    }
+
+    /// Save `key` under this pipeline's ref and `version_hash`.
+    async fn publish_versioned_cache(
+        &self,
+        key: &str,
+        version_hash: &str,
+        packed: PackedCache,
+        job: (i64, i64),
+    ) -> Result<bool> {
+        let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
+        let key_hash = scope.save_versioned_hash(version_hash, key);
+        let scope_hash = scope.own_scope_hash();
+        let (_, saved) = rg_core::ci_cache::publish_cache_for_job(
             &self.db,
             self.storage_root(),
             self.repo_id,
@@ -3588,6 +3950,38 @@ impl PipelineRunner {
             packed.size,
             &packed.digest,
             &self.storage_limits,
+            Some(rg_db::ops::ci_retention_ops::CacheKeyMeta {
+                scope_hash: &scope_hash,
+                version_hash,
+                cache_key: key,
+            }),
+            Some(job),
+        )
+        .await?;
+        Ok(saved)
+    }
+
+    /// Save `key` under this pipeline's ref only (card_b7a25458b98b).
+    async fn publish_cache(
+        &self,
+        key: &str,
+        packed: PackedCache,
+        job: Option<(i64, i64)>,
+    ) -> Result<()> {
+        let key_hash = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id)
+            .await?
+            .save_hash(key);
+        rg_core::ci_cache::publish_cache_for_job(
+            &self.db,
+            self.storage_root(),
+            self.repo_id,
+            &key_hash,
+            packed.spool,
+            packed.size,
+            &packed.digest,
+            &self.storage_limits,
+            None,
+            job,
         )
         .await?;
         Ok(())
@@ -3608,8 +4002,9 @@ impl PipelineRunner {
         let file = std::fs::File::create(temporary)
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
         let file = Limited::new(file, most);
-        let mut builder =
-            rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+        let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+            .for_cache()
+            .stopped_by(stop);
         let kept = builder.append_declared(paths).with_context(|| {
             format!(
                 "failed to add to CI cache archive `{}`",
@@ -3638,13 +4033,14 @@ impl PipelineRunner {
     async fn pack_artifact(
         &self,
         job_id: i64,
-        name: &str,
+        _name: &str,
         paths: &[String],
+        include_hidden: bool,
     ) -> Result<PackedArtifact> {
         let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
         let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
             uuid::Uuid::new_v4(),
-            Some(name),
+            None,
         )));
         let workspace = self.workspace_path();
         let pack_paths = paths.to_vec();
@@ -3654,10 +4050,253 @@ impl PipelineRunner {
         let packing = StopOnDrop::default();
         let stop = packing.stop();
         run_blocking_archive_work("packing CI artifact archive", move || {
-            pack_archive_from(&workspace, &pack_paths, &packed.0, most, &stop)?;
+            pack_archive_from(
+                &workspace,
+                &pack_paths,
+                &packed.0,
+                most,
+                &stop,
+                include_hidden,
+            )?;
             Ok(packed)
         })
         .await
+    }
+
+    /// Publish one in-step `actions/upload-artifact` directly into blob storage
+    /// and the `artifacts` table.
+    async fn publish_step_artifact(
+        &self,
+        job_id: i64,
+        attempt: i64,
+        request: rg_process::ci_steps::UploadRequest<'_>,
+    ) -> Result<rg_process::ci_steps::Uploaded> {
+        match pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            true => {}
+            false => anyhow::bail!("job is no longer running (canceled or settled)"),
+        }
+
+        let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
+        let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
+            uuid::Uuid::new_v4(),
+            None,
+        )));
+        let workspace = self.workspace_path();
+        let pack_paths = request.paths.to_vec();
+        let most = self.storage_limits.ci_archive_max_bytes;
+        let include_hidden = request.include_hidden_files;
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
+        let outcome = run_blocking_archive_work("packing CI artifact archive", move || {
+            let outcome = pack_archive_with_options(
+                &workspace,
+                &pack_paths,
+                &packed.0,
+                most,
+                &stop,
+                include_hidden,
+            )?;
+            Ok((packed, outcome))
+        })
+        .await?;
+        let (packed, outcome) = outcome;
+        if let PackOutcome::NoFiles(why) = outcome {
+            return Ok(rg_process::ci_steps::Uploaded::NoFiles(why));
+        }
+
+        // M7: enforce per-job artifact cap only when something is actually
+        // being published, matching the external runner.
+        let existing_count = rg_db::ops::artifact_ops::count_by_job(&self.db, job_id).await?;
+        if existing_count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 {
+            anyhow::bail!(
+                "job has reached the limit of {} artifacts",
+                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
+            );
+        }
+
+        let archive_for_hash = packed.0.clone();
+        let hashing = StopOnDrop::default();
+        let hash_stop = hashing.stop();
+        let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
+            let size = std::fs::metadata(&archive_for_hash)
+                .map_err(|error| {
+                    artifact_path_error("CI artifact archive", &archive_for_hash, &error)
+                })?
+                .len() as i64;
+            let sha256 = hash_archive(&archive_for_hash, &hash_stop).map_err(|error| {
+                artifact_path_error("CI artifact archive", &archive_for_hash, &error)
+            })?;
+            Ok((size, sha256))
+        })
+        .await?;
+
+        match pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            true => {}
+            false => anyhow::bail!("job is no longer running (canceled or settled)"),
+        }
+
+        let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
+        let effective_days = match request.retention_days {
+            Some(0) | None => policy.artifact_retention_days,
+            Some(days) => policy.artifact_retention_days.min(days as i32),
+        };
+        let expires_at = Some(rg_db::ops::ci_retention_ops::expires_after(effective_days));
+
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        let created = rg_core::artifact::publish_from_file_for_running_job(
+            &self.db,
+            &storage,
+            self.repo_id,
+            job_id,
+            attempt,
+            request.name,
+            &packed.0,
+            size,
+            Some(sha256),
+            expires_at,
+            &self.storage_limits,
+        )
+        .await?;
+        // M5 & Round 2 6a: check after commit so concurrent uploads from two
+        // jobs or two steps in the same job both warn when overwrite is false.
+        let warning = if request.overwrite {
+            None
+        } else {
+            rg_db::ops::artifact_ops::existing_job_with_artifact_name(
+                &self.db,
+                self.pipeline_id,
+                created.id,
+                request.name,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    job_id,
+                    pipeline_id = self.pipeline_id,
+                    artifact = request.name,
+                    error = %format!("{error:#}"),
+                    "failed to check duplicate artifact names after publish"
+                );
+                None
+            })
+            .map(|other_job| {
+                format!(
+                    "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                     latest upload",
+                    request.name, other_job
+                )
+            })
+        };
+        Ok(rg_process::ci_steps::Uploaded::Published {
+            id: created.id,
+            warning,
+        })
+    }
+
+    /// Download and unpack artifacts from the current pipeline into this job's
+    /// workspace.
+    async fn download_step_artifacts(
+        &self,
+        wanted: &rg_process::artifact_files::Wanted,
+    ) -> Result<Vec<String>> {
+        use rg_core::blob_storage::BlobStorage as _;
+        use sea_orm::EntityTrait as _;
+
+        let repo_live = rg_db::entities::repository::Entity::find_by_id(self.repo_id)
+            .one(&self.db)
+            .await?
+            .is_some_and(|repo| repo.deleted_at.is_none());
+        if !repo_live {
+            anyhow::bail!("repository is no longer available");
+        }
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&self.db, self.pipeline_id).await?;
+        let listed: Vec<rg_process::artifact_files::ListedArtifact> = rows
+            .into_iter()
+            .map(|row| rg_process::artifact_files::ListedArtifact {
+                id: row.id,
+                name: row.name,
+                size: row.size,
+                sha256: row.sha256,
+            })
+            .collect();
+        let selected = wanted.select(&listed).map_err(anyhow::Error::msg)?;
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+            self.storage_limits.ci_archive_max_bytes,
+        );
+        let max_archive = self
+            .storage_limits
+            .ci_archive_max_bytes
+            .unwrap_or(rg_process::artifact_files::DEFAULT_MAX_UNPACKED_BYTES);
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        let workspace = self.workspace_path();
+        let mut downloaded_names = Vec::with_capacity(selected.len());
+
+        for (artifact, into) in selected {
+            let row =
+                rg_db::ops::artifact_ops::get_in_pipeline(&self.db, self.pipeline_id, artifact.id)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("artifact '{}' is no longer available", artifact.name)
+                    })?;
+            let archive_path = match rg_core::blob_storage::BlobKey::new(&row.file_path) {
+                Ok(key) => storage
+                    .local_path(&key)
+                    .ok_or_else(|| anyhow::anyhow!("artifact blob path unavailable"))?,
+                Err(_) => {
+                    let legacy = std::path::PathBuf::from(&row.file_path);
+                    let root = self.storage_root().join("_artifacts");
+                    let canonical = legacy.canonicalize().with_context(|| {
+                        format!("artifact '{}' file could not be resolved", artifact.name)
+                    })?;
+                    let canonical_root = root.canonicalize().with_context(|| {
+                        format!("artifact storage root `{}` unavailable", root.display())
+                    })?;
+                    if !canonical.starts_with(&canonical_root) {
+                        anyhow::bail!("artifact '{}' path is outside storage root", artifact.name);
+                    }
+                    canonical
+                }
+            };
+            let expected_sha = row.sha256.clone();
+            let ws = workspace.clone();
+            let packing = StopOnDrop::default();
+            let stop = packing.stop();
+            let artifact_name = artifact.name.clone();
+            budget = run_blocking_archive_work("unpacking CI artifact archive", move || {
+                let len = std::fs::metadata(&archive_path)
+                    .map_err(|error| artifact_path_error("CI artifact", &archive_path, &error))?
+                    .len();
+                if len > max_archive {
+                    anyhow::bail!(
+                        "artifact '{artifact_name}' archive ({len} bytes) exceeds the \
+                         {max_archive}-byte limit"
+                    );
+                }
+                if let Some(expected) = expected_sha {
+                    let actual = hash_archive(&archive_path, &stop).map_err(|error| {
+                        artifact_path_error("CI artifact", &archive_path, &error)
+                    })?;
+                    if actual != expected {
+                        anyhow::bail!(
+                            "artifact '{artifact_name}' digest mismatch (expected {expected}, \
+                             got {actual})"
+                        );
+                    }
+                }
+                rg_process::artifact_files::lay_within(
+                    &archive_path,
+                    &ws,
+                    &into,
+                    &mut budget,
+                    &stop,
+                )
+                .with_context(|| format!("failed to unpack artifact '{artifact_name}'"))?;
+                Ok(budget)
+            })
+            .await?;
+            downloaded_names.push(artifact.name);
+        }
+        Ok(downloaded_names)
     }
 
     /// Copy a packed archive into blob storage and record the row that names
@@ -3667,17 +4306,20 @@ impl PipelineRunner {
     async fn store_artifact(
         &self,
         job_id: i64,
+        attempt: Option<i64>,
         name: &str,
         archive: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let archive_for_hash = archive.to_path_buf();
+        let hashing = StopOnDrop::default();
+        let hash_stop = hashing.stop();
         let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
             let size = std::fs::metadata(&archive_for_hash)
                 .map_err(|error| {
                     artifact_path_error("CI artifact archive", &archive_for_hash, &error)
                 })?
                 .len() as i64;
-            let sha256 = hash_archive(&archive_for_hash, &Stop::default()).map_err(|error| {
+            let sha256 = hash_archive(&archive_for_hash, &hash_stop).map_err(|error| {
                 artifact_path_error("CI artifact archive", &archive_for_hash, &error)
             })?;
             Ok((size, sha256))
@@ -3688,20 +4330,65 @@ impl PipelineRunner {
             policy?.artifact_retention_days,
         ));
         let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        rg_core::artifact::publish_from_file(
+        let created = match attempt {
+            Some(attempt) => {
+                rg_core::artifact::publish_from_file_for_running_job(
+                    &self.db,
+                    &storage,
+                    self.repo_id,
+                    job_id,
+                    attempt,
+                    name,
+                    archive,
+                    size,
+                    Some(sha256),
+                    expires_at,
+                    &self.storage_limits,
+                )
+                .await?
+            }
+            None => {
+                rg_core::artifact::publish_from_file(
+                    &self.db,
+                    &storage,
+                    self.repo_id,
+                    job_id,
+                    name,
+                    archive,
+                    size,
+                    Some(sha256),
+                    expires_at,
+                    &self.storage_limits,
+                )
+                .await?
+            }
+        };
+        // M5 & Round 2 6a: warn on legacy end-of-job uploads too when an
+        // artifact with the same name was already published in this pipeline.
+        let warning = rg_db::ops::artifact_ops::existing_job_with_artifact_name(
             &self.db,
-            &storage,
-            self.repo_id,
-            job_id,
+            self.pipeline_id,
+            created.id,
             name,
-            archive,
-            size,
-            Some(sha256),
-            expires_at,
-            &self.storage_limits,
         )
-        .await?;
-        Ok(())
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                job_id,
+                pipeline_id = self.pipeline_id,
+                artifact = name,
+                error = %format!("{error:#}"),
+                "failed to check duplicate artifact names after publish"
+            );
+            None
+        })
+        .map(|other_job| {
+            format!(
+                "artifact '{name}' was already uploaded by job '{other_job}'; downloads will use \
+                 the latest upload"
+            )
+        });
+        Ok(warning)
     }
 }
 
@@ -3914,18 +4601,21 @@ fn artifact_spec(stored: Option<&str>) -> Result<Option<(String, Vec<String>)>> 
     Ok(Some((spec.name, spec.paths)))
 }
 
-/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`.
-///
-/// Shares the cache packer's shape deliberately — same relative-path entries,
-/// same silent skip of a path the job never produced — so an artifact and a
-/// cache of the same directory unpack the same way.
-fn pack_archive_from(
+enum PackOutcome {
+    Packed,
+    NoFiles(String),
+}
+
+/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`,
+/// writing the common-directory PAX header first.
+fn pack_archive_with_options(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
     stop: &Stop,
-) -> Result<()> {
+    include_hidden_files: bool,
+) -> Result<PackOutcome> {
     if let Some(parent) = archive.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| artifact_path_error("CI artifact directory", parent, &error))?;
@@ -3933,22 +4623,48 @@ fn pack_archive_from(
     let file = std::fs::File::create(archive)
         .map_err(|error| artifact_path_error("CI artifact archive", archive, &error))?;
     let file = Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .stopped_by(stop)
+        .include_hidden_files(include_hidden_files)
+        .of_an_artifact(paths)?;
     let kept = builder
         .append_declared(paths)
         .context("failed to add to the CI artifact archive")?;
     builder
         .finish()
         .context("failed to finalize CI artifact archive")?;
-    // An artifact that matched nothing is the author's mistake, and publishing
-    // an empty archive hides it behind a downloadable file: the pipeline shows
-    // an artifact, and only whoever unpacks it finds out the build produced no
-    // such path.
     if let Some(why) = kept.is_no_artifact(paths) {
-        anyhow::bail!(why);
+        return Ok(PackOutcome::NoFiles(why));
     }
-    Ok(())
+    Ok(PackOutcome::Packed)
+}
+
+/// Typed empty-match outcome so callers can separate "no files matched"
+/// (default `if-no-files-found: warn`) from real I/O or storage errors (M6).
+#[derive(Debug)]
+struct NoArtifactFiles(String);
+
+impl std::fmt::Display for NoArtifactFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoArtifactFiles {}
+
+/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`.
+fn pack_archive_from(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &Stop,
+    include_hidden_files: bool,
+) -> Result<()> {
+    match pack_archive_with_options(workspace, paths, archive, most, stop, include_hidden_files)? {
+        PackOutcome::Packed => Ok(()),
+        PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
+    }
 }
 
 /// The archive of a cache that is not saved yet; it goes with this value.
@@ -4147,7 +4863,7 @@ mod tests {
         for (function, blocking_calls) in [
             (
                 "restore_cache_entry",
-                &["hash_archive", "workspace_archive::unpack_into"] as &[&str],
+                &["hash_archive", "workspace_archive::unpack_cache"] as &[&str],
             ),
             ("pack_cache", &["pack_cache_archive", "hash_archive"]),
             ("pack_artifact", &["pack_archive_from"]),
@@ -4219,8 +4935,11 @@ mod tests {
         };
         type Packer =
             fn(&std::path::Path, &[String], &std::path::Path, Option<u64>, &Stop) -> Result<()>;
+        let pack_artifact_default: Packer = |ws, paths, archive, most, stop| {
+            pack_archive_from(ws, paths, archive, most, stop, true)
+        };
         let packers: [(&str, Packer); 2] = [
-            ("artifact", pack_archive_from),
+            ("artifact", pack_artifact_default),
             ("cache", PipelineRunner::pack_cache_archive),
         ];
         for (what, pack) in packers {
@@ -5568,6 +6287,7 @@ mod tests {
         let result = runner
             .run_job_steps(
                 runner.pipeline_id,
+                1,
                 &steps,
                 &rg_process::ci_steps::JobContext::default(),
                 None,
@@ -7864,12 +8584,14 @@ esac
     impl PipelineRunner {
         async fn save_cache(&self, key: &str, paths: &[String]) -> Result<()> {
             let packed = self.pack_cache(paths).await?;
-            self.publish_cache(key, packed).await
+            self.publish_cache(key, packed, None).await
         }
 
         async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
-            let packed = self.pack_artifact(job_id, name, paths).await?;
-            self.store_artifact(job_id, name, &packed.0).await
+            let packed = self.pack_artifact(job_id, name, paths, true).await?;
+            self.store_artifact(job_id, None, name, &packed.0)
+                .await
+                .map(|_| ())
         }
     }
 
@@ -8161,6 +8883,54 @@ esac
             .trim()
             .to_owned();
         (db, repo, repo_path, commit_sha, user.id)
+    }
+
+    #[tokio::test]
+    async fn embedded_hand_back_frees_artifact_quota_before_another_attempt() {
+        for recovering in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), "freequota", "echo ok", None, 60).await;
+            assert!(pipeline_ops::start_job_if_active(&db, job.id, None)
+                .await
+                .unwrap());
+            let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            let root = runner.storage_root().join("_artifacts");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("old.tar");
+            std::fs::write(&path, b"old").unwrap();
+            rg_db::ops::artifact_ops::create_artifact(
+                &db,
+                job.id,
+                "old",
+                path.to_str().unwrap(),
+                3,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if recovering {
+                assert!(runner.take_back_interrupted_jobs().await.unwrap());
+            } else {
+                runner.hand_job_back(&job).await;
+            }
+            assert_eq!(
+                pipeline_ops::get_job(&db, job.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+            assert_eq!(
+                rg_db::ops::artifact_ops::repo_usage(&db, runner.repo_id)
+                    .await
+                    .unwrap(),
+                (0, 0)
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// A one-job pipeline plus the embedded runner that will execute it.
@@ -8578,7 +9348,7 @@ esac
         runner.run().await.unwrap();
 
         let writes: Vec<(i64, i64, i64)> = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT was, goes_on, length FROM written ORDER BY rowid",
             ))
@@ -10169,6 +10939,7 @@ esac
             &archive,
             Some(most),
             &Stop::default(),
+            true,
         )
         .expect_err("it does not fit");
         assert!(archive_limit::refusal(&error).is_some(), "{error:#}");
@@ -10179,6 +10950,7 @@ esac
             &archive,
             None,
             &Stop::default(),
+            true,
         )
         .unwrap();
         assert!(std::fs::metadata(&archive).unwrap().len() > 4 * 1024 * 1024);

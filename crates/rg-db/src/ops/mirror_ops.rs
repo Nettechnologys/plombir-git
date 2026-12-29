@@ -160,7 +160,7 @@ async fn update_settings_once(
     MirrorEntity::update_many()
         .col_expr(
             mirror::Column::UpdatedAt,
-            Expr::col(mirror::Column::UpdatedAt).into(),
+            Expr::col(mirror::Column::UpdatedAt),
         )
         .filter(mirror::Column::Id.eq(id))
         .exec(&transaction)

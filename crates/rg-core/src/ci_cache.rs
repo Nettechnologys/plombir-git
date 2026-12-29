@@ -37,7 +37,7 @@ impl CacheScope {
     /// a manual run spells it.
     pub fn for_pipeline(ref_name: &str, default_branch: &str) -> Self {
         let own = qualified_ref(ref_name);
-        let default = qualified_ref(default_branch);
+        let default = format!("refs/heads/{default_branch}");
         let fallback = (default != own).then_some(default);
         Self { own, fallback }
     }
@@ -55,6 +55,46 @@ impl CacheScope {
             .map(|scope| scoped_key_hash(scope, key))
             .collect()
     }
+
+    /// The qualified ref this job writes into (`refs/heads/...`, `refs/pull/...`,
+    /// `refs/tags/...`, `refs/merge-queue/...`).
+    pub fn own_scope(&self) -> &str {
+        &self.own
+    }
+
+    /// Hex-encoded SHA-256 of [`Self::own_scope`], indexed in `ci_cache_entries.scope_hash`.
+    pub fn own_scope_hash(&self) -> String {
+        scope_digest(&self.own)
+    }
+
+    /// Scopes searched on restore, in priority order: this ref, then the
+    /// repository's default branch (never wider than simple cache).
+    pub fn read_scopes(&self) -> Vec<&str> {
+        std::iter::once(self.own.as_str())
+            .chain(self.fallback.as_deref())
+            .collect()
+    }
+
+    /// Row key (`key_hash`) for a protocol-12 versioned cache save under
+    /// `(own_scope, version_hash, key)`.
+    pub fn save_versioned_hash(&self, version_hash: &str, key: &str) -> String {
+        scoped_versioned_key_hash(&self.own, version_hash, key)
+    }
+
+    /// Row keys (`key_hash`) searched for an exact protocol-12 versioned cache
+    /// hit, in scope order (`own`, then `default_branch`).
+    pub fn restore_versioned_hashes(&self, version_hash: &str, key: &str) -> Vec<String> {
+        self.read_scopes()
+            .into_iter()
+            .map(|scope| scoped_versioned_key_hash(scope, version_hash, key))
+            .collect()
+    }
+}
+
+/// Hex-encoded SHA-256 of a qualified ref scope (`refs/heads/main`, etc.).
+pub fn scope_digest(scope: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(scope.as_bytes()))
 }
 
 /// The row key of `key` under `scope`. The NUL cannot occur in a ref name, so
@@ -66,6 +106,106 @@ fn scoped_key_hash(scope: &str, key: &str) -> String {
     hasher.update([0]);
     hasher.update(key.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// The row key of a protocol-12 versioned entry under `(scope, version_hash,
+/// key)`. NUL cannot appear in a ref name, hex digest, or valid cache key, and
+/// a domain prefix separates versioned rows from legacy unversioned ones.
+fn scoped_versioned_key_hash(scope: &str, version_hash: &str, key: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"v2\0");
+    hasher.update(scope.as_bytes());
+    hasher.update([0]);
+    hasher.update(version_hash.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Result of resolving a protocol-12 versioned cache lookup.
+#[derive(Debug, Clone)]
+pub struct FoundVersionedCache {
+    pub entry: rg_db::entities::ci_cache_entry::Model,
+    /// `true` when exact `key` matched; `false` when a `restore-keys` prefix matched.
+    pub exact: bool,
+    /// Actual stored key of the matched entry.
+    pub matched_key: String,
+}
+
+/// Look up the best live, non-empty versioned cache entry matching `key` (exact)
+/// or any prefix in `restore_keys` (in declared order), searching `scope`'s
+/// priority chain (`own`, then `default_branch`).
+///
+/// Shared by both the HTTP runner route and the embedded runner so lookup order,
+/// expiry handling, and path-version isolation cannot diverge.
+async fn has_archive(root: &Path, entry: &rg_db::entities::ci_cache_entry::Model) -> Result<bool> {
+    let path = recorded_archive(root, entry.repo_id, &entry.file_path)
+        .context("invalid cache archive path")?;
+    Ok(tokio::fs::try_exists(path).await?)
+}
+
+pub async fn find_versioned_cache_entry(
+    repo_root: &Path,
+    db: &rg_db::DatabaseConnection,
+    repo_id: i64,
+    scope: &CacheScope,
+    version_hash: &str,
+    key: &str,
+    restore_keys: &[String],
+) -> Result<Option<FoundVersionedCache>> {
+    let now = chrono::Utc::now();
+    // 1. Exact key across [own, default].
+    for key_hash in scope.restore_versioned_hashes(version_hash, key) {
+        let Some(entry) =
+            rg_db::ops::ci_retention_ops::find_cache_entry(db, repo_id, &key_hash).await?
+        else {
+            continue;
+        };
+        if entry.expires_at <= now
+            || holds_nothing(&entry)
+            || !has_archive(repo_root, &entry).await?
+        {
+            continue;
+        }
+        let matched_key = entry.cache_key.clone().unwrap_or_else(|| key.to_owned());
+        return Ok(Some(FoundVersionedCache {
+            entry,
+            exact: true,
+            matched_key,
+        }));
+    }
+    // 2. Prefix keys in declared order, each across [own, default].
+    let scope_hashes: Vec<String> = scope.read_scopes().into_iter().map(scope_digest).collect();
+    for prefix in restore_keys {
+        if prefix.is_empty() {
+            continue;
+        }
+        for scope_hash in &scope_hashes {
+            if let Some(entry) = rg_db::ops::ci_retention_ops::find_latest_cache_by_prefix(
+                db,
+                repo_id,
+                scope_hash,
+                version_hash,
+                prefix,
+                now,
+                EMPTY_ARCHIVE_BYTES,
+            )
+            .await?
+            {
+                if !has_archive(repo_root, &entry).await? {
+                    continue;
+                }
+                let matched_key = entry.cache_key.clone().unwrap_or_default();
+                return Ok(Some(FoundVersionedCache {
+                    entry,
+                    exact: false,
+                    matched_key,
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The cache scope of `pipeline_id`, read from its pipeline and repository.
@@ -104,7 +244,7 @@ pub fn spool_in(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
 
 /// The size of an archive without entries: the two blocks that end every one. With
 /// one empty file in it it has three.
-const EMPTY_ARCHIVE_BYTES: i64 = 1024;
+pub const EMPTY_ARCHIVE_BYTES: i64 = 1024;
 
 /// Whether the archive of `entry` has nothing in it.
 ///
@@ -176,6 +316,46 @@ pub async fn publish_from_spool(
     sha256: &str,
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<rg_db::entities::ci_cache_entry::Model> {
+    publish_from_spool_with_meta(
+        db, repo_root, repo_id, key_hash, spool, size, sha256, limits, None,
+    )
+    .await
+}
+
+/// [`publish_from_spool`] storing optional protocol-12 scope/version/key metadata.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_from_spool_with_meta(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+    key_hash: &str,
+    spool: tempfile::TempPath,
+    size: i64,
+    sha256: &str,
+    limits: &crate::storage_quota::StorageLimits,
+    meta: Option<rg_db::ops::ci_retention_ops::CacheKeyMeta<'_>>,
+) -> Result<rg_db::entities::ci_cache_entry::Model> {
+    publish_cache_for_job(
+        db, repo_root, repo_id, key_hash, spool, size, sha256, limits, meta, None,
+    )
+    .await
+    .map(|(entry, _)| entry)
+}
+
+/// Returns the winning entry and whether this call published it.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_cache_for_job(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+    key_hash: &str,
+    spool: tempfile::TempPath,
+    size: i64,
+    sha256: &str,
+    limits: &crate::storage_quota::StorageLimits,
+    meta: Option<rg_db::ops::ci_retention_ops::CacheKeyMeta<'_>>,
+    job: Option<(i64, i64)>,
+) -> Result<(rg_db::entities::ci_cache_entry::Model, bool)> {
     let directory = archive_dir(repo_root, repo_id);
     tokio::fs::create_dir_all(&directory)
         .await
@@ -188,6 +368,17 @@ pub async fn publish_from_spool(
 
     let policy = rg_db::ops::ci_retention_ops::get_policy(db, repo_id).await?;
     let replaced = rg_db::ops::ci_retention_ops::find_cache_entry(db, repo_id, key_hash).await?;
+    if let (Some(_), Some(existing)) = (&meta, &replaced) {
+        if existing.expires_at > chrono::Utc::now()
+            && !holds_nothing(existing)
+            && has_archive(repo_root, existing).await?
+        {
+            if let Some(job) = job {
+                rg_db::ops::ci_retention_ops::check_cache_attempt(db, job).await?;
+            }
+            return Ok((existing.clone(), false));
+        }
+    }
     refuse_over_budget(db, repo_id, replaced.as_ref(), size, limits).await?;
     let replaces = replaced.map(|entry| entry.file_path);
     let replaced = replaces
@@ -222,18 +413,9 @@ pub async fn publish_from_spool(
         None => None,
     };
 
-    let recorded = rg_db::ops::ci_retention_ops::replace_cache_entry(
-        db,
-        repo_id,
-        key_hash,
-        replaces.as_deref(),
-        archive.to_string_lossy().as_ref(),
-        size,
-        Some(sha256),
-        policy.cache_retention_days,
-    )
-    .await;
-
+    let recorded=rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
+            db,repo_id,key_hash,replaces.as_deref(),archive.to_string_lossy().as_ref(),size,Some(sha256),policy.cache_retention_days,meta,job
+        ).await;
     let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(error) => {
@@ -255,7 +437,7 @@ pub async fn publish_from_spool(
     if recorded.file_path != archive.to_string_lossy() {
         cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
         discard_replaced(&journal, replaced, repo_id, key_hash).await;
-        return Ok(recorded);
+        return Ok((recorded,false));
     }
 
     if let Err(error) = crate::deletion_recovery::mark_committed(&journal, &publication_id).await {
@@ -271,7 +453,7 @@ pub async fn publish_from_spool(
 
     discard_replaced(&journal, replaced, repo_id, key_hash).await;
 
-    Ok(recorded)
+    Ok((recorded,true))
     })
     .await
 }
@@ -394,5 +576,54 @@ mod scope_tests {
         // A pull request's pipeline is its own scope too.
         let pull = CacheScope::for_pipeline("refs/pull/7/head", "main");
         assert_ne!(pull.save_hash("k"), main.save_hash("k"));
+        assert_eq!(
+            pull.read_scopes(),
+            vec!["refs/pull/7/head", "refs/heads/main"]
+        );
+
+        // Tags, merge groups, and renamed default branches stay isolated on write
+        // and fall back only to the current default branch.
+        let tag = CacheScope::for_pipeline("refs/tags/v1.0.0", "main");
+        assert_eq!(
+            tag.read_scopes(),
+            vec!["refs/tags/v1.0.0", "refs/heads/main"]
+        );
+        assert_ne!(tag.save_hash("k"), main.save_hash("k"));
+
+        let mg = CacheScope::for_pipeline("refs/merge-queue/42", "main");
+        assert_eq!(
+            mg.read_scopes(),
+            vec!["refs/merge-queue/42", "refs/heads/main"]
+        );
+        assert_ne!(mg.save_hash("k"), main.save_hash("k"));
+
+        let renamed = CacheScope::for_pipeline("refs/heads/trunk", "trunk");
+        assert_eq!(renamed.read_scopes(), vec!["refs/heads/trunk"]);
+        let feat_after_rename = CacheScope::for_pipeline("refs/heads/feature", "trunk");
+        assert_eq!(
+            feat_after_rename.read_scopes(),
+            vec!["refs/heads/feature", "refs/heads/trunk"]
+        );
+
+        // Versioned hashes isolate different path sets under the same key and scope.
+        let v1 = "1".repeat(64);
+        let v2 = "2".repeat(64);
+        assert_ne!(
+            main.save_versioned_hash(&v1, "k"),
+            main.save_versioned_hash(&v2, "k")
+        );
+        assert_ne!(main.save_versioned_hash(&v1, "k"), main.save_hash("k"));
     }
+}
+
+#[test]
+fn cache_default_branch_is_a_short_name_even_when_it_starts_with_refs() {
+    let branch = "refs/pull/1/head";
+    let main = CacheScope::for_pipeline("refs/heads/refs/pull/1/head", branch);
+    assert_eq!(main.read_scopes(), vec!["refs/heads/refs/pull/1/head"]);
+    let pr = CacheScope::for_pipeline(branch, branch);
+    assert_eq!(
+        pr.read_scopes(),
+        vec!["refs/pull/1/head", "refs/heads/refs/pull/1/head"]
+    );
 }

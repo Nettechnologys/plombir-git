@@ -361,6 +361,7 @@ mod tests {
         let begun = std::time::Instant::now();
         let refused = ask().await.map(drop).unwrap_err();
         assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        assert!(begun.elapsed() < PATIENCE, "it waited");
         // Nor does one that knows the repository by its id.
         let repos = TwoRepositories::new().await;
         let (db, at, app) = (&repos.db, repos.root.path(), repos.app.id);
@@ -368,6 +369,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::rename(repos.at("app"), repos.at("gone")).unwrap();
+        let begun = std::time::Instant::now();
         let by_id = follow_directory_of(Some(&places), db, at, app).await;
         let refused = by_id.map(drop).unwrap_err();
         assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");

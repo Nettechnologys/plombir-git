@@ -1678,6 +1678,11 @@ pub(crate) fn build_all_routes(
         )
         .post(
             RepoAuthRead,
+            "/repos/{owner}/{name}/issues/{number}/agent-question",
+            api::agent_runs::ask_question,
+        )
+        .post(
+            RepoAuthRead,
             "/repos/{owner}/{name}/issues/{number}/comments",
             api::issues::add_comment,
         )
@@ -3286,6 +3291,12 @@ pub(crate) fn build_all_routes(
             api::runners::download_cache,
             &runner_auth,
         )
+        .post_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/cache/restore",
+            api::runners::restore_cache_versioned,
+            &runner_auth,
+        )
         .put_with(
             RUNNER_TOKEN,
             "/runners/{id}/jobs/{job_id}/cache",
@@ -3311,6 +3322,18 @@ pub(crate) fn build_all_routes(
             "/runners/{id}/jobs/{job_id}/artifacts",
             api::artifacts::upload_artifact,
             &runner_auth_artifact_metadata,
+        )
+        .get_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/artifacts",
+            api::artifacts::list_runner_job_artifacts,
+            &runner_auth,
+        )
+        .get_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
+            api::artifacts::download_runner_job_artifact,
+            &runner_auth,
         )
         // ── Artifacts ──────────────────────────────────────────────────────
         .get(

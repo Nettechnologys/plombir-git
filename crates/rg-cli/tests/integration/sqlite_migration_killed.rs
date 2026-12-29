@@ -54,7 +54,7 @@ fn schema(database: &Path) -> Vec<String> {
             .await
             .expect("open the database");
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master \
                  UNION ALL SELECT version FROM seaql_migrations ORDER BY 1",

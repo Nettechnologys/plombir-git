@@ -435,6 +435,7 @@ pub async fn reset_job_steps(db: &impl ConnectionTrait, job_id: i64) -> Result<(
         .exec(db)
         .await
         .context("db: reset job steps")?;
+    super::artifact_ops::expire_by_job(db, job_id).await?;
     Ok(())
 }
 

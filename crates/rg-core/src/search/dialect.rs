@@ -244,6 +244,7 @@ pub fn fts_match(
                 values: std::iter::once(query).chain(patterns).collect(),
             }
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -265,6 +266,7 @@ pub fn contains_text(backend: DatabaseBackend, column: &str, text: &str) -> (Str
             format!("LOCATE(LOWER(?), LOWER({column})) > 0"),
             text.to_string(),
         ),
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -306,6 +308,7 @@ pub fn code_fts_snippet_expr(backend: DatabaseBackend, table: &str, has_query: b
         DatabaseBackend::Postgres | DatabaseBackend::MySql => {
             format!("SUBSTRING({table}.content, 1, 200)")
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 

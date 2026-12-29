@@ -205,6 +205,11 @@ pub async fn ensure_release_tag(
             "'{tag_name}' is not a valid tag name"
         )));
     }
+    // Enforce the same tag-protection, pull-mirror, and token-scope rules as
+    // pushing this tag — even when the tag already exists in git — so a user
+    // barred from pushing a protected tag cannot publish a release on it and
+    // trigger `on: release` CI with tag-level secrets.
+    crate::repo::refs::check_ref_push_allowed(db, repo_id, Some(actor_id), &refname).await?;
     let exists = || {
         let refname = refname.clone();
         crate::repo::refs::run_ref_read(repo_path, "check release tag", move |path| {
@@ -423,6 +428,23 @@ pub async fn update_release(
     is_prerelease: Option<bool>,
     actor_id: i64,
 ) -> Result<Release> {
+    update_release_with_published(db, id, title, body, is_draft, is_prerelease, actor_id)
+        .await
+        .map(|(release, _)| release)
+}
+
+/// [`update_release`], also returning whether this call atomically transitioned
+/// the release from draft to published (for exact-once `on: release` CI).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_release_with_published(
+    db: &impl crate::db::DbPools,
+    id: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    actor_id: i64,
+) -> Result<(Release, bool)> {
     crate::text_limits::check_optional("title", title, crate::text_limits::MAX_LINE_CHARS)?;
     crate::text_limits::check_optional("body", body, crate::text_limits::MAX_BODY_CHARS)?;
     let pools = db.owned();
@@ -439,7 +461,7 @@ pub async fn update_release(
     if published {
         announce_created(&pools, &release, Some(actor_id)).await;
     }
-    Ok(release)
+    Ok((release, published))
 }
 
 /// Testable boundary between the identity read and the conditional write.

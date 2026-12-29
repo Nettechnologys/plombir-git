@@ -197,6 +197,7 @@ impl MigrationTrait for Migration {
             }
             DatabaseBackend::Postgres => up_postgres(manager).await,
             DatabaseBackend::MySql => up_mysql(manager).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 
@@ -211,6 +212,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => SQLITE_DOWN.sqlite(manager).await,
             DatabaseBackend::Postgres => down_postgres(manager).await,
             DatabaseBackend::MySql => down_mysql(manager).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 }
@@ -229,7 +231,7 @@ async fn refuse_environment_secrets(manager: &SchemaManager<'_>) -> Result<(), D
     };
     let scoped = manager
         .get_connection()
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             backend,
             format!(
                 "SELECT COUNT(*) AS n FROM {quote}ci_secrets{quote} \

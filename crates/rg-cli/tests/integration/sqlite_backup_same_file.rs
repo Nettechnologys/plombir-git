@@ -40,7 +40,7 @@ async fn seed_database(path: &Path, marker: &str) -> sea_orm::DatabaseConnection
         .await
         .unwrap();
     database
-        .execute(sea_orm::Statement::from_sql_and_values(
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO marker (value) VALUES (?)",
             [marker.into()],
@@ -55,7 +55,7 @@ async fn read_marker(database_url: &str) -> String {
         .await
         .unwrap();
     let row = database
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT value FROM marker",
         ))
@@ -242,7 +242,7 @@ async fn backup_rejects_every_same_file_alias_before_touching_database_files() {
             "{alias:?} changed the output directory entry"
         );
         assert_eq!(
-            live.query_one(sea_orm::Statement::from_string(
+            live.query_one_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT value FROM marker",
             ))

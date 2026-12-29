@@ -114,7 +114,7 @@ async fn a_collaborator_with_a_display_name_carries_it() {
     // which is also part of why a listing has to carry the name it knows.
     let backend = db.get_database_backend();
     let sql = rg_db::prepare_sql(backend, "UPDATE users SET display_name = ? WHERE id = ?");
-    db.execute(sea_orm::Statement::from_sql_and_values(
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
         backend,
         &sql,
         [Value::from("Kes Trel".to_string()), Value::from(guest_id)],

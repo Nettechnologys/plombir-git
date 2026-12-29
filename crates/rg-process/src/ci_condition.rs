@@ -470,7 +470,7 @@ pub fn ref_name_short(reference: &str) -> &str {
         .unwrap_or(reference)
 }
 
-pub const GITHUB_CONTEXT_KEYS: [&str; 9] = [
+pub const GITHUB_CONTEXT_KEYS: [&str; 33] = [
     "github.ref",
     "github.ref_name",
     "github.event_name",
@@ -483,6 +483,31 @@ pub const GITHUB_CONTEXT_KEYS: [&str; 9] = [
     // the empty string for every other event, as on GitHub.
     "github.head_ref",
     "github.base_ref",
+    // `github.event.*` payload fields (see `crate::event_context::EVENT_FIELDS`).
+    "github.event.action",
+    "github.event.repository.full_name",
+    "github.event.pull_request.number",
+    "github.event.pull_request.title",
+    "github.event.pull_request.body",
+    "github.event.pull_request.draft",
+    "github.event.pull_request.state",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.head.sha",
+    "github.event.pull_request.head.repo.full_name",
+    "github.event.pull_request.base.ref",
+    "github.event.pull_request.base.sha",
+    "github.event.pull_request.base.repo.full_name",
+    "github.event.pull_request.user.login",
+    "github.event.head_commit.id",
+    "github.event.head_commit.message",
+    "github.event.before",
+    "github.event.after",
+    "github.event.ref",
+    "github.event.release.tag_name",
+    "github.event.release.name",
+    "github.event.release.body",
+    "github.event.release.draft",
+    "github.event.release.prerelease",
 ];
 
 /// What the status functions of a step condition answer.
@@ -827,21 +852,61 @@ pub fn is_filter(name: &str) -> bool {
         && crate::ci_steps::RuntimeKey::parse(&name.replace('*', "any")).is_some()
 }
 
+/// Whether a condition calls `hashFiles(...)`, outside its quoted strings.
+pub fn calls_hash_files(input: &str) -> bool {
+    unwrap_expression(input)
+        .and_then(tokenize)
+        .is_ok_and(|tokens| {
+            tokens.windows(2).any(|pair| {
+                matches!(
+                    pair,
+                    [Token::Ident(name), Token::LParen] if name.eq_ignore_ascii_case("hashfiles")
+                )
+            })
+        })
+}
+
+/// Whether a condition or expression reads `runner.os`, outside its quoted strings.
+pub fn reads_runner_os(input: &str) -> bool {
+    unwrap_expression(input)
+        .and_then(tokenize)
+        .is_ok_and(|tokens| {
+            tokens.iter().any(|token| {
+                matches!(token, Token::Ident(name) if name.eq_ignore_ascii_case("runner.os"))
+            })
+        })
+}
+
 /// [`validate_condition`] for a step: the status functions are accepted too,
 /// and so are the contexts only a runner has between steps —
 /// `steps.<id>.outputs.<name>`, `steps.<id>.outcome` / `.conclusion`,
-/// `needs.<job>.outputs.<name>` and `needs.<job>.result`. Whether each one
-/// names a step or a job that exists is the workflow reader's question.
+/// `needs.<job>.outputs.<name>`, `needs.<job>.result`, `runner.os`, and
+/// `hashFiles(...)`. Whether each step/job reference names one that exists is
+/// the workflow reader's question.
 pub fn validate_step_condition(input: &str) -> Result<()> {
-    validate_with(
+    validate_with_options(
         input,
         |name| {
             (known_context_name(name)
+                || name.eq_ignore_ascii_case("runner.os")
                 || crate::ci_steps::RuntimeKey::parse(name).is_some()
                 || is_filter(name))
             .then_some(Value::Unknown)
         },
         Some(Status::Step(StepStatus::default())),
+        true,
+    )
+}
+
+/// Validate a runner-evaluated expression (such as `actions/cache`'s `key:` or
+/// `restore-keys:` `${{ ... }}` block) where `runner.os` and `hashFiles(...)`
+/// are permitted alongside the names `known` accepts.
+pub fn validate_step_text_expression(input: &str, known: impl Fn(&str) -> bool) -> Result<()> {
+    validate_with_options(
+        input,
+        |name| (known(name) || name.eq_ignore_ascii_case("runner.os")).then_some(Value::Unknown),
+        None,
+        true,
     )
 }
 
@@ -851,6 +916,9 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
     }
     let of_a_matrix = name.strip_prefix("matrix.");
     let of_a_run = crate::ci_steps::RuntimeKey::parse(name).is_some();
+    if name.eq_ignore_ascii_case("runner.os") {
+        return context.get("runner.os").cloned().map(Value::String);
+    }
     let found = context.get_key_value(name).or_else(|| {
         // Only these are told apart without their case; a variable is not.
         (of_a_matrix.is_some() || of_a_run)
@@ -865,6 +933,20 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
         (Some((name, value)), None) => Some(match name.as_str() {
             "strategy.fail-fast" => matrix_value(value, Some("boolean")),
             name if name.starts_with("strategy.") => matrix_value(value, Some("number")),
+            name if crate::event_context::is_boolean_key(name) => {
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Bool(value == "true")
+                }
+            }
+            name if crate::event_context::is_number_key(name) => {
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Number(read_number(value))
+                }
+            }
             _ => Value::String(value.clone()),
         }),
         // An output nobody wrote, or the result of a step that never ran, is
@@ -874,16 +956,42 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
     }
 }
 
-/// What the filter `name` matches, in the order of the names.
+/// Expansion numbers its anonymous actions and internal steps from one.
+/// Other double-underscore names can be ordinary workflow ids.
+fn generated_step_id(id: &str) -> bool {
+    id.strip_prefix("__step")
+        .or_else(|| {
+            // Unnamed composites prefix their internal steps with __actionN__.
+            id.strip_prefix("__action")
+                .map(|rest| rest.split_once("__").map_or(rest, |(number, _)| number))
+        })
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// What the filter matches, in the order of the names. Generated ids remain
+/// directly addressable even though the steps wildcard skips them.
 fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
+    let is_steps = name
+        .split('.')
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case("steps"));
     let matches = |key: &str| {
         let (mut parts, mut wanted) = (key.split('.'), name.split('.'));
+        let mut idx = 0usize;
         loop {
             match (parts.next(), wanted.next()) {
                 (None, None) => return true,
-                (Some(part), Some(wanted)) if wanted == "*" || same_name(part, wanted) => {}
+                (Some(part), Some("*")) => {
+                    if is_steps && idx == 1 && generated_step_id(part) {
+                        return false;
+                    }
+                }
+                (Some(part), Some(wanted)) if same_name(part, wanted) => {}
                 _ => return false,
             }
+            idx += 1;
         }
     };
     let found = context
@@ -950,16 +1058,64 @@ pub fn evaluate_step_condition(
     context: &HashMap<String, String>,
     status: StepStatus,
 ) -> Result<bool> {
-    let outcome = evaluate_with(
+    let stop = crate::packing::Stop::default();
+    evaluate_step_condition_with_workspace(input, context, status, None, &stop)
+}
+
+/// [`evaluate_step_condition`] with a runner workspace and job stop token for
+/// `hashFiles(...)`.
+pub fn evaluate_step_condition_with_workspace(
+    input: &str,
+    context: &HashMap<String, String>,
+    status: StepStatus,
+    workspace: Option<&std::path::Path>,
+    stop: &crate::packing::Stop,
+) -> Result<bool> {
+    let mut hash_eval = workspace.map(|workspace| HashFilesEval {
+        workspace,
+        stop,
+        calls_left: crate::hash_files::MAX_HASH_CALLS_PER_STEP,
+    });
+    let (value, named_status) = evaluate_with_hash_files(
         input,
-        |name| lookup(context, name),
+        &|name| lookup(context, name),
         Some(Status::Step(status)),
+        false,
+        true,
+        hash_eval.as_mut(),
     )?;
-    Ok(if outcome.named_status {
-        outcome.value
+    let truthy = value.truthy();
+    Ok(if named_status {
+        truthy
     } else {
-        outcome.value && !status.failed && !status.cancelled
+        truthy && !status.failed && !status.cancelled
     })
+}
+
+/// Evaluate a runner-side text expression (`${{ ... }}`) with workspace access
+/// for `hashFiles(...)` and `runner.os`.
+pub fn evaluate_step_text_with_workspace(
+    input: &str,
+    context: &HashMap<String, String>,
+    workspace: &std::path::Path,
+    stop: &crate::packing::Stop,
+    calls_left: &mut usize,
+) -> Result<String> {
+    let mut hash_eval = HashFilesEval {
+        workspace,
+        stop,
+        calls_left: *calls_left,
+    };
+    let (value, _) = evaluate_with_hash_files(
+        input,
+        &|name| lookup(context, name),
+        None,
+        false,
+        true,
+        Some(&mut hash_eval),
+    )?;
+    *calls_left = hash_eval.calls_left;
+    Ok(value.text())
 }
 
 /// Evaluate the condition of a job once the jobs it needs have finished.
@@ -1008,6 +1164,12 @@ fn evaluate_with(
     })
 }
 
+struct HashFilesEval<'a> {
+    workspace: &'a std::path::Path,
+    stop: &'a crate::packing::Stop,
+    calls_left: usize,
+}
+
 /// [`evaluate_with`] for a condition nobody asks yet. A value it holds already,
 /// an input written into it, is not judged: the job or the step that asks fails
 /// for it, not the workflow.
@@ -1016,7 +1178,16 @@ fn validate_with(
     resolver: impl Fn(&str) -> Option<Value>,
     status: Option<Status>,
 ) -> Result<()> {
-    evaluate(input, &resolver, status, true).map(|_| ())
+    validate_with_options(input, resolver, status, false)
+}
+
+fn validate_with_options(
+    input: &str,
+    resolver: impl Fn(&str) -> Option<Value>,
+    status: Option<Status>,
+    allow_hash_files: bool,
+) -> Result<()> {
+    evaluate_with_hash_files(input, &resolver, status, true, allow_hash_files, None).map(|_| ())
 }
 
 /// The value of an expression, and whether it called a status function.
@@ -1026,6 +1197,17 @@ fn evaluate(
     status: Option<Status>,
     validating: bool,
 ) -> Result<(Value, bool)> {
+    evaluate_with_hash_files(input, resolver, status, validating, false, None)
+}
+
+fn evaluate_with_hash_files<'a, 'w>(
+    input: &str,
+    resolver: &'a impl Fn(&str) -> Option<Value>,
+    status: Option<Status>,
+    validating: bool,
+    allow_hash_files: bool,
+    hash_files: Option<&mut HashFilesEval<'w>>,
+) -> Result<(Value, bool)> {
     let mut parser = Parser {
         tokens: tokenize(unwrap_expression(input)?)?,
         position: 0,
@@ -1033,6 +1215,8 @@ fn evaluate(
         depth: 0,
         skipping: false,
         validating,
+        allow_hash_files,
+        hash_files,
         status,
         named_status: false,
         may_make: MAX_MADE_BYTES,
@@ -1058,13 +1242,35 @@ fn unwrap_expression(input: &str) -> Result<&str> {
 }
 
 /// Where the `}}` stands that ends an expression, in the text `after` its `${{`: the
-/// first that is not in a `'…'`, as on GitHub.
+/// first that is not inside `'…'` or `"…"` (with doubled quote escapes).
 pub fn end_of_expression(after: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    after.as_bytes().windows(2).position(|pair| {
-        in_quotes ^= pair[0] == b'\'';
-        !in_quotes && pair == b"}}"
-    })
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(open) = quote {
+            if b == open {
+                if bytes.get(i + 1) == Some(&open) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The inside of the expression `text` is, when there is nothing beside it.
@@ -1162,6 +1368,7 @@ fn path_in_lower_case(path: &str, indexed: bool) -> String {
     let ours = |index: usize, part: &str| match context.as_str() {
         // `github.event.inputs.NAME` ends in a name of the author's.
         "github" => index < 3,
+        "runner" => index == 1,
         "steps" | "needs" => {
             index == 2 && ["outputs", "outcome", "conclusion", "result"].contains(&part)
         }
@@ -1374,7 +1581,7 @@ fn shown(text: &str) -> String {
     start
 }
 
-struct Parser<'a, F> {
+struct Parser<'a, 'h, 'w, F> {
     tokens: Vec<Token>,
     position: usize,
     resolver: &'a F,
@@ -1384,6 +1591,10 @@ struct Parser<'a, F> {
     skipping: bool,
     /// Nobody asks yet ([`validate_with`]).
     validating: bool,
+    /// Whether `hashFiles(...)` is permitted in this expression scope.
+    allow_hash_files: bool,
+    /// Runner workspace and stop token when actually evaluating `hashFiles(...)`.
+    hash_files: Option<&'h mut HashFilesEval<'w>>,
     /// `Some` for a step condition and for that of a job that lists `needs:`,
     /// whose status functions have an answer.
     status: Option<Status>,
@@ -1394,7 +1605,7 @@ struct Parser<'a, F> {
     may_read: usize,
     may_parse: usize,
 }
-impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
+impl<'a, 'h, 'w, F: Fn(&str) -> Option<Value>> Parser<'a, 'h, 'w, F> {
     /// Run `step` one nesting level deeper, refusing past [`MAX_NESTING`].
     fn nested(&mut self, step: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         if self.depth >= MAX_NESTING {
@@ -1601,6 +1812,15 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
             "format" => (1, usize::MAX),
             "join" => (1, 2),
             "fromjson" => (1, 1),
+            "hashfiles" => {
+                if !self.allow_hash_files {
+                    bail!(
+                        "hashFiles() is available only in step conditions and action inputs on a \
+                         runner, not before a job starts"
+                    );
+                }
+                (1, crate::hash_files::MAX_HASH_PATTERNS)
+            }
             _ => bail!("unsupported condition function '{name}'"),
         };
         let mut arguments = Vec::new();
@@ -1630,6 +1850,25 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
         }
         if arguments.contains(&Value::Unknown) {
             return Ok(Value::Unknown);
+        }
+        if lower == "hashfiles" {
+            if self.validating {
+                return Ok(Value::Unknown);
+            }
+            let Some(eval) = self.hash_files.as_mut() else {
+                bail!("hashFiles() requires a runner workspace");
+            };
+            if eval.calls_left == 0 {
+                bail!(
+                    "a step may call hashFiles() at most {} times",
+                    crate::hash_files::MAX_HASH_CALLS_PER_STEP
+                );
+            }
+            eval.calls_left -= 1;
+            let patterns: Vec<String> = arguments.iter().map(Value::text).collect();
+            let digest = crate::hash_files::hash_files(eval.workspace, &patterns, eval.stop)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            return Ok(Value::String(digest));
         }
         let within = |left: &Value, right: &Value, holds: fn(&str, &str) -> bool| {
             !left.is_collection()
@@ -2500,7 +2739,7 @@ mod tests {
         // Never an answer: neither when the workflow is read, nor later.
         for refused in [
             "toJSON(github.ref)",
-            "hashFiles('**')",
+            "hashFiles()",
             "1x == 1",
             "secrets.TOKEN == ''",
             "-0x1 == -1",
@@ -2545,5 +2784,119 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn hash_files_and_runner_os_work_in_step_expressions_and_are_refused_in_jobs() {
+        // Refused at job level (no workspace or runner OS yet).
+        assert!(validate_condition("hashFiles('**/Cargo.lock') != ''").is_err());
+        assert!(validate_job_condition("hashFiles('**/Cargo.lock') != ''").is_err());
+        assert!(validate_condition("runner.os == 'Linux'").is_err());
+        assert!(validate_job_condition("runner.os == 'Linux'").is_err());
+
+        // Accepted in step conditions and step text expressions.
+        validate_step_condition("hashFiles('**/Cargo.lock') != '' && runner.os == 'Linux'")
+            .unwrap();
+        validate_step_text_expression("hashFiles('**/Cargo.lock')", |_| false).unwrap();
+        validate_step_text_expression("runner.os", |_| false).unwrap();
+        assert!(calls_hash_files("hashFiles('**/Cargo.lock') != ''"));
+        assert!(!calls_hash_files("'hashFiles()' == 'x'"));
+        assert!(reads_runner_os("runner.os == 'Linux'"));
+        assert!(reads_runner_os("RUNNER.OS"));
+
+        // Evaluated against a real workspace.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("Cargo.lock"), b"lock-v1").unwrap();
+        let mut ctx = HashMap::new();
+        ctx.insert("runner.os".to_owned(), "Linux".to_owned());
+        let stop = crate::packing::Stop::default();
+        assert!(evaluate_step_condition_with_workspace(
+            "runner.os == 'Linux' && hashFiles('**/Cargo.lock') != ''",
+            &ctx,
+            StepStatus::default(),
+            Some(ws.path()),
+            &stop,
+        )
+        .unwrap());
+        assert!(!evaluate_step_condition_with_workspace(
+            "hashFiles('**/missing.lock') != ''",
+            &ctx,
+            StepStatus::default(),
+            Some(ws.path()),
+            &stop,
+        )
+        .unwrap());
+        let mut calls = 4;
+        let digest = evaluate_step_text_with_workspace(
+            "hashFiles('**/Cargo.lock')",
+            &ctx,
+            ws.path(),
+            &stop,
+            &mut calls,
+        )
+        .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn event_fields_stay_in_sync_with_context_keys_and_runner_owned_vars() {
+        for field in &crate::event_context::EVENT_FIELDS {
+            assert!(
+                GITHUB_CONTEXT_KEYS.contains(&field.expression),
+                "missing {} in GITHUB_CONTEXT_KEYS",
+                field.expression
+            );
+            assert!(
+                crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&field.env_var),
+                "missing {} in RUNNER_OWNED_VARIABLES",
+                field.env_var
+            );
+        }
+    }
+
+    #[test]
+    fn event_boolean_and_number_fields_evaluate_with_typed_semantics_and_unknown_fields_fail() {
+        let mut ctx = HashMap::new();
+        ctx.insert("github.event.pull_request.draft".into(), "false".into());
+        ctx.insert("github.event.pull_request.number".into(), "42".into());
+        ctx.insert("github.event.release.prerelease".into(), "true".into());
+        ctx.insert("github.event.release.draft".into(), String::new());
+
+        assert!(evaluate_condition("!github.event.pull_request.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.draft == false", &ctx).unwrap());
+        assert!(!evaluate_condition("github.event.pull_request.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.number == 42", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.number > 10", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.release.prerelease", &ctx).unwrap());
+        assert!(!evaluate_condition("!github.event.release.prerelease", &ctx).unwrap());
+        // Absent boolean evaluates as null (falsy).
+        assert!(evaluate_condition("!github.event.release.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.release.draft == null", &ctx).unwrap());
+
+        // Unknown github.event.* fields remain refused by name.
+        for unknown in [
+            "github.event.pull_request.unknown_field == 'x'",
+            "github.event.bogus == 'y'",
+            "github.event.release.author.login == 'z'",
+        ] {
+            assert!(
+                validate_condition(unknown).is_err(),
+                "unknown event expression must be refused: {unknown}"
+            );
+        }
+    }
+
+    /// Review 309 (#6.2): `end_of_expression` must treat double-quoted strings
+    /// (including apostrophes and `}}` inside them, and doubled `""`) as quoted
+    /// literals, matching `rewrite_action_status` and `expression_body`.
+    #[test]
+    fn end_of_expression_respects_double_quotes() {
+        let s1 = " env.A == \"don't\" }} tail";
+        assert_eq!(end_of_expression(s1), Some(s1.find("}}").unwrap()));
+        let s2 = " env.A == \"}}\" }} tail";
+        assert_eq!(end_of_expression(s2), Some(s2.rfind("}}").unwrap()));
+        let s3 = " env.A == \"a\"\"}}b\" }} tail";
+        assert_eq!(end_of_expression(s3), Some(s3.rfind("}}").unwrap()));
     }
 }

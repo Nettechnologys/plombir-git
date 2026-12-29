@@ -78,7 +78,7 @@ pub async fn get_label_names_by_pr_ids(
         .join(", ");
     let backend = db.get_database_backend();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             format!(
                 "SELECT pl.pr_id, l.name FROM pr_labels pl \
@@ -163,7 +163,7 @@ pub async fn find_prs_with_all_labels(
     let count_sql = format!("SELECT COUNT(*) FROM ({matching_sql}) AS matched");
     let backend = db.get_database_backend();
     let total = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, &count_sql),
             values.clone(),
@@ -174,7 +174,7 @@ pub async fn find_prs_with_all_labels(
 
     let sql = format!("{matching_sql} ORDER BY pl.pr_id DESC LIMIT {limit} OFFSET {offset}");
     let rows = db
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, &sql),
             values,

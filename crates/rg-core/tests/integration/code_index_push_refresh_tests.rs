@@ -168,7 +168,7 @@ async fn a_push_to_the_default_branch_refreshes_an_existing_code_index() {
 /// one the refresh left alone, and no reader API shows it.
 async fn stored_rows(db: &sea_orm::DatabaseConnection, repo_id: i64) -> Vec<(i64, String)> {
     use sea_orm::{ConnectionTrait, Statement};
-    db.query_all(Statement::from_sql_and_values(
+    db.query_all_raw(Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Sqlite,
         "SELECT rowid, file_path FROM code_fts WHERE repo_id = \
          (SELECT published_key FROM code_index_snapshots WHERE repo_id = ?) ORDER BY file_path",

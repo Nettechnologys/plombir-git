@@ -815,7 +815,7 @@ mod tests {
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 2, 'imported', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         ] {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 statement.to_owned(),
             ))

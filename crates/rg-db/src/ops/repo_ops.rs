@@ -113,7 +113,7 @@ pub async fn list_live_after(
 }
 
 /// Find a non-deleted repository by ID.
-pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>> {
+pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<Repo>> {
     RepoEntity::find_by_id(id)
         .filter(repository::Column::DeletedAt.is_null())
         .one(db)
@@ -823,7 +823,7 @@ async fn write_settings(
     RepoEntity::update_many()
         .col_expr(
             repository::Column::UpdatedAt,
-            Expr::col(repository::Column::UpdatedAt).into(),
+            Expr::col(repository::Column::UpdatedAt),
         )
         .filter(repository::Column::Id.eq(id))
         .exec(transaction)
@@ -1159,7 +1159,7 @@ pub async fn refresh_stars_counts(db: &impl ConnectionTrait, ids: &[i64]) -> Res
              ) \
              WHERE id IN ({markers})"
         );
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, &sql),
             batch.iter().map(|id| (*id).into()).collect::<Vec<Value>>(),
@@ -1197,6 +1197,7 @@ fn forks_count_refresh_sql(backend: DatabaseBackend) -> &'static str {
              ) \
              WHERE id = ?"
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -1212,7 +1213,7 @@ where
     // Production passes a ready future. The controlled race test stops here:
     // this is the last instant before the statement reads and writes the count.
     before_statement.await;
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         crate::prepare_sql(backend, forks_count_refresh_sql(backend)),
         [id.into(), id.into()],
@@ -1330,11 +1331,12 @@ pub async fn bid_for_transfer_lease(
         .await
         .context("db: begin repository transfer lease bid")?;
 
-    let locked_source = if transaction.get_database_backend() == DatabaseBackend::Sqlite {
-        None
-    } else {
-        Some(locked_source_verdict(&transaction, source_owner_id, source_org_id).await?)
-    };
+    let locked_source =
+        if ConnectionTrait::get_database_backend(&transaction) == DatabaseBackend::Sqlite {
+            None
+        } else {
+            Some(locked_source_verdict(&transaction, source_owner_id, source_org_id).await?)
+        };
 
     Lease::insert(repository_transfer_lease::ActiveModel {
         id: NotSet,
@@ -1742,11 +1744,11 @@ pub async fn transfer_owner(
     // however briefly. A SELECT followed by an UPDATE would leave a window where
     // retirement becomes the writer and then waits for this transaction's read
     // snapshot to close, while this transaction waits for retirement.
-    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(&transaction) == DatabaseBackend::Sqlite {
         RepoEntity::update_many()
             .col_expr(
                 repository::Column::OwnerId,
-                Expr::col(repository::Column::OwnerId).into(),
+                Expr::col(repository::Column::OwnerId),
             )
             .filter(repository::Column::Id.eq(repo_id))
             .exec(&transaction)

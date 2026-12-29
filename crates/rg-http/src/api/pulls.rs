@@ -669,7 +669,11 @@ pub async fn create_pr(
                     // `.gitea/workflows/pr.yml` with `on: pull_request` got a
                     // matcher that handled the event, unit tests that covered
                     // it, and no pipeline ever.
-                    state.spawn_pull_request_ci(pr.clone(), Some(user_id));
+                    state.spawn_pull_request_ci_for_action(
+                        pr.clone(),
+                        Some(rg_core::pull_request::ci::PR_ACTION_OPENED),
+                        Some(user_id),
+                    );
                     // CODEOWNERS is advisory: a malformed/missing file or an
                     // unavailable diff must not prevent PR creation.
                     match ask_code_owners(&state, &repo_model, &pr, user_id).await {
@@ -900,7 +904,11 @@ pub async fn update_pr(
             // Reopening is a `pull_request` event of its own: trigger CI only
             // when this request itself moved the PR into `open`.
             if updated.reopened {
-                state.spawn_pull_request_ci(updated.pull_request.clone(), Some(actor_id));
+                state.spawn_pull_request_ci_for_action(
+                    updated.pull_request.clone(),
+                    Some(rg_core::pull_request::ci::PR_ACTION_REOPENED),
+                    Some(actor_id),
+                );
             }
             // It may stand in the merge queue, which takes neither.
             if updated.closed || updated.draft_changed == Some(true) {

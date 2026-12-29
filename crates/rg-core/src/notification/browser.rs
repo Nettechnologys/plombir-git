@@ -281,7 +281,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "DROP TABLE notification_deliveries",
         ))

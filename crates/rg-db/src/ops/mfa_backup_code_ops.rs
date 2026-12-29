@@ -107,8 +107,8 @@ where
     let now = chrono::Utc::now();
     // One statement for the whole set: a row per round-trip gave the failure ten
     // places to land inside the window the delete had already opened.
-    // `on_empty_do_nothing` keeps "revoke every unused code" a legitimate
-    // request rather than an INSERT with no VALUES.
+    // Of no codes at all it sends nothing, so "revoke every unused code" is a
+    // legitimate request.
     Entity::insert_many(codes.iter().map(|code| mfa_backup_code::ActiveModel {
         id: NotSet,
         user_id: Set(user_id),
@@ -117,7 +117,6 @@ where
         used_at: Set(None),
         created_at: Set(now),
     }))
-    .on_empty_do_nothing()
     .exec(&txn)
     .await?;
 

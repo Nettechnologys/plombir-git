@@ -142,7 +142,7 @@ fn backup_hashes(codes: &[String]) -> Vec<String> {
 
 async fn repo_fts_snapshot(db: &DatabaseConnection, repo_id: i64) -> Option<(String, String)> {
     let backend = db.get_database_backend();
-    db.query_one(Statement::from_sql_and_values(
+    db.query_one_raw(Statement::from_sql_and_values(
         backend,
         rg_db::prepare_sql(
             backend,
@@ -747,9 +747,10 @@ async fn assert_ci_entity_schema_types(db: &DatabaseConnection) {
         ),
         DatabaseBackend::MySql => ("DATABASE()", "bigint", "datetime", "timestamp"),
         DatabaseBackend::Sqlite => panic!("CI server-schema contract requires PostgreSQL/MySQL"),
+        _ => unreachable!("no other database is supported"),
     };
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "SELECT table_name AS ci_table_name, column_name AS ci_column_name, \
@@ -5540,7 +5541,7 @@ async fn assert_free_text_columns_are_wide(db: &DatabaseConnection) {
     ];
     for (table, column, data_type) in expected {
         let row = db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::MySql,
                 "SELECT DATA_TYPE FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
@@ -5558,7 +5559,7 @@ async fn assert_free_text_columns_are_wide(db: &DatabaseConnection) {
     // 255 characters here, so a new column a person writes into would pass
     // every other test and answer `500` on MySQL alone.
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::MySql,
             "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS \
              WHERE TABLE_SCHEMA = DATABASE() AND DATA_TYPE = 'varchar' \
@@ -5929,7 +5930,7 @@ async fn mysql_compares_identifiers_by_case() {
     let columns = |sql: &'static str| {
         let db = &db;
         async move {
-            db.query_all(Statement::from_string(DatabaseBackend::MySql, sql))
+            db.query_all_raw(Statement::from_string(DatabaseBackend::MySql, sql))
                 .await
                 .expect("read the MySQL catalogue")
                 .iter()
@@ -6787,7 +6788,7 @@ async fn prove_default_branch_changes_serialize(db: DatabaseConnection) {
     wait_until_open(&lock_path, 1 + changes.len()).await;
 
     let held = db.begin().await.expect("begin competing row transaction");
-    held.execute(Statement::from_sql_and_values(
+    held.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         rg_db::prepare_sql(
             db.get_database_backend(),
@@ -11057,6 +11058,16 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     )
     .await
     .unwrap();
+    // The hand-out checks the bot's write grant even on this synthetic run.
+    rg_core::collaborator::service::add_collaborator(
+        &db,
+        repo.id,
+        bot.id,
+        "write".to_string(),
+        Some(owner.id),
+    )
+    .await
+    .unwrap();
     let (runner, _) =
         runner_ops::register_runner(&db, None, repo.id, "locks", "[]", None, None, None)
             .await
@@ -12114,7 +12125,7 @@ async fn exercise_search_semantics(db: &DatabaseConnection) {
         "// first\nfn needle{suffix}() {{}}\n{}",
         "x".repeat(100_000)
     );
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         rg_db::prepare_sql(
             backend,

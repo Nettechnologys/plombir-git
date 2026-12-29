@@ -38,6 +38,7 @@ impl MigrationTrait for Migration {
                 )
                 .await
             }
+            _ => unreachable!("no other database is supported"),
         }
     }
 
@@ -189,6 +190,7 @@ fn statements(backend: DatabaseBackend) -> Vec<String> {
             statements.extend(mysql_reconcile_statements());
             statements
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -273,7 +275,7 @@ mod tests {
     }
 
     async fn fts_rows(db: &sea_orm::DatabaseConnection) -> Vec<(String, String)> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name, description FROM repos_fts ORDER BY rowid".to_string(),
         ))

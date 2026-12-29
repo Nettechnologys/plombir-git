@@ -54,6 +54,7 @@ const run = (overrides: Record<string, unknown> = {}) => ({
 	pull_request_number: null,
 	pipeline_id: 41,
 	failure_reason: null,
+	question: null,
 	triggered_by: 'alice',
 	created_at: timestamp,
 	finished_at: null,
@@ -164,9 +165,26 @@ describe('agent runs on the issue page', () => {
 		expect(row.querySelector('.agent-run-pr')).toBeNull();
 	});
 
-	it('names an iteration by its round', async () => {
+	it('links to the question a run ended with and says whether it waits', async () => {
+		const asked = (id: number, comment_id: number | null, waiting: boolean) =>
+			run({ id, status: 'asked', active: false, finished_at: timestamp, question: { comment_id, url: null, waiting } });
+		agentRuns.forIssue.mockResolvedValue([asked(13, 72, true), asked(12, 71, false), asked(11, null, false)]);
+		const container = await openIssue();
+		const waiting = runRow(container, 13);
+		expect(element(waiting, '.agent-run-status').textContent?.trim()).toBe('Asked');
+		const link = element<HTMLAnchorElement>(waiting, 'a.agent-run-question');
+		expect(link.getAttribute('href')).toBe('/alice/demo/issues/5#comment-72');
+		expect(link.textContent?.trim()).toBe('Question: waits for an answer');
+		expect(waiting.querySelector('.agent-run-reason')).toBeNull();
+		expect(element(runRow(container, 12), 'a.agent-run-question').textContent?.trim()).toBe('Question');
+		const gone = element(runRow(container, 11), '.agent-run-question');
+		expect(gone.tagName).toBe('SPAN');
+		expect(gone.textContent?.trim()).toBe('Question deleted');
+	});
+
+	it('names a later run on the issue by its number', async () => {
 		agentRuns.forIssue.mockResolvedValue([run({ id: 12, iteration: 2, pull_request_number: 8 })]);
-		expect(runRow(await openIssue(), 12).textContent).toContain('round 2');
+		expect(runRow(await openIssue(), 12).textContent).toContain('run 2');
 	});
 
 	it('shows the run and the bot’s word on it as soon as the bot is assigned', async () => {
@@ -314,6 +332,18 @@ describe('the bot owner’s page of runs', () => {
 		expect(element(late, '.agent-run-reason').textContent).toContain('longer than its time limit');
 
 		expect(element<HTMLElement>(container, '[data-run="13"]').querySelector('.cancel-run')).not.toBeNull();
+	});
+
+	it('links to the question of a run in its repository, where the reader may see it', async () => {
+		const question = { comment_id: 72, url: null, waiting: true };
+		agentRuns.forBot.mockResolvedValue([
+			run({ id: 12, status: 'asked', active: false, question }),
+			run({ id: 11, status: 'asked', active: false, question, repository: null }),
+		]);
+		const container = await openRuns();
+		const link = element<HTMLAnchorElement>(container, '[data-run="12"] a.agent-run-question');
+		expect(link.getAttribute('href')).toBe('/alice/demo/issues/5#comment-72');
+		expect(element(container, '[data-run="11"]').querySelector('.agent-run-question')).toBeNull();
 	});
 
 	// card_e574bdc1b5c0: the run is the bot owner's to stop even where they

@@ -167,7 +167,7 @@ async fn concurrent_run_migrations_on_one_server_database_all_succeed() {
         .await
         .expect("connect to the migrated database");
     let backend = db.get_database_backend();
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         backend,
         "SELECT COUNT(*) FROM users",
     ))

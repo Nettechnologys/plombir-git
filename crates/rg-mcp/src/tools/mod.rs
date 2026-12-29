@@ -213,6 +213,20 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
             }
         },
         {
+            "name": "ask_question",
+            "description": "For an agent run that cannot go on without a person's answer: ask on the issue it was given. The question is posted once the run has ended, so end the run next, without opening a pull request. An answer starts your next run. Ask everything at once: a second call replaces the first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Repository owner" },
+                    "repo":  { "type": "string", "description": "Repository name" },
+                    "number":{ "type": "number", "description": "Number of the issue the run was given" },
+                    "body":  { "type": "string", "description": "The question (Markdown, at most 8192 characters)" }
+                },
+                "required": ["owner", "repo", "number", "body"]
+            }
+        },
+        {
             "name": "set_issue_labels",
             "description": "Replace the label set on an issue.",
             "inputSchema": {
@@ -728,6 +742,15 @@ const TOOL_DISPATCH: &[(&str, ToolHandler, &[ApiRoute], ToolEffect)] = &[
             "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
         )],
         ToolEffect::Additive,
+    ),
+    (
+        "ask_question",
+        tool_ask_question,
+        &[route(
+            "POST",
+            "/api/v1/repos/{owner}/{name}/issues/{number}/agent-question",
+        )],
+        ToolEffect::AdditiveIdempotent,
     ),
     (
         "set_issue_labels",
@@ -1351,6 +1374,20 @@ fn tool_comment_issue(state: &AppState, args: &Value) -> String {
         return "Error: body is required".into();
     }
     let api_path = repo.api(&format!("/issues/{number}/comments"));
+    let body = body_from(args, &["body"]);
+    let client = crate::client::ApiClient::new(state);
+    run(async move { client.post_raw(&api_path, &body).await })
+}
+
+fn tool_ask_question(state: &AppState, args: &Value) -> String {
+    let (repo, number) = match owner_repo_i64(args, "number") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if arg_str(args, "body").is_empty() {
+        return "Error: body is required".into();
+    }
+    let api_path = repo.api(&format!("/issues/{number}/agent-question"));
     let body = body_from(args, &["body"]);
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
@@ -2129,7 +2166,7 @@ mod tests {
                 serde_json::json!({ "path": "README.md", "content": "x", "message": "m" })
             }
             "create_issue" => serde_json::json!({ "title": "t" }),
-            "comment_issue" => serde_json::json!({ "number": 1, "body": "b" }),
+            "comment_issue" | "ask_question" => serde_json::json!({ "number": 1, "body": "b" }),
             "set_issue_labels" => serde_json::json!({ "number": 1, "labels": ["l"] }),
             "create_pr" => serde_json::json!({ "title": "t", "head": "h", "base": "main" }),
             "merge_pr" => {

@@ -25,7 +25,7 @@ running server.
 
 ### Requirements
 
-- Rust 1.89+ — the oldest compiler the crates build with, checked in CI.
+- Rust 1.94+ — the oldest compiler the crates build with, checked in CI.
   The repository's `rust-toolchain.toml` pins the toolchain the gates run,
   and rustup installs it on the first `cargo` call in this tree.
 - `git` 2.38 or newer on `PATH`. A few pack / diff operations are still
@@ -140,6 +140,29 @@ files because they can carry signing keys, database credentials and service
 tokens. Every flag in the table above has a config-file equivalent (named in
 `plombir-git serve --help`), and values resolve as **CLI arg > config file >
 built-in default** — so a config-only deployment needs no flags at all.
+
+### TLS to the database
+
+The connection to PostgreSQL, MySQL or MariaDB uses TLS if the database server offers
+it. The database URL says what more to ask for, with `sslmode` for PostgreSQL and
+`ssl-mode` for MySQL and MariaDB:
+
+| `sslmode` | `ssl-mode` | What is asked for |
+|---|---|---|
+| `disable` | `DISABLED` | No TLS |
+| `prefer` | `PREFERRED` | TLS if there is any. The default |
+| `require` | `REQUIRED` | TLS, with any certificate |
+| `verify-ca` | `VERIFY_CA` | A certificate of a known authority, whatever host it names |
+| `verify-full` | `VERIFY_IDENTITY` | A certificate of a known authority that names the host of the URL |
+
+Only the last one notices another server with a certificate of the same authority. An
+authority of your own is given as a PEM file, in `sslrootcert` or `ssl-ca`:
+`postgres://…/plombir_git?sslmode=verify-full&sslrootcert=/etc/plombir-git/db-ca.pem`.
+The server trusts it as well as the public authorities it was built with, not instead
+of them. Authorities added to the operating system are not trusted.
+
+The file is read once. After you replace it, restart the server: until then, new
+connections go on being checked against the old one.
 
 ### MySQL and MariaDB
 

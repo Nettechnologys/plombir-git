@@ -148,6 +148,7 @@ async fn begin_deciding(db: &DatabaseConnection) -> Result<DatabaseTransaction> 
             .await
         }
         DatabaseBackend::Postgres | DatabaseBackend::MySql => begin_deciding_once(db).await,
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -158,6 +159,7 @@ async fn begin_deciding_once(db: &DatabaseConnection) -> Result<DatabaseTransact
     let isolation = match backend {
         DatabaseBackend::Sqlite => None,
         DatabaseBackend::Postgres | DatabaseBackend::MySql => Some(IsolationLevel::ReadCommitted),
+        _ => unreachable!("no other database is supported"),
     };
     let transaction = db
         .begin_with_config(isolation, None)
@@ -180,6 +182,7 @@ async fn begin_deciding_once(db: &DatabaseConnection) -> Result<DatabaseTransact
                 .context("db: wait for the writer before this read")?;
         }
         DatabaseBackend::MySql => {}
+        _ => unreachable!("no other database is supported"),
     }
     Ok(transaction)
 }

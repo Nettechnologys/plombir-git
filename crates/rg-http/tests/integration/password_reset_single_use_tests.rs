@@ -211,7 +211,7 @@ async fn retirement_inside_the_token_spend_is_400_with_no_session_or_spent_link(
     const REFUSED_PASSWORD: &str = "Aa1!retirement";
     issue_reset_token(&db, user_id, RAW_TOKEN).await;
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         rg_db::sea_orm::DatabaseBackend::Sqlite,
         format!(
             "CREATE TRIGGER retire_user_during_reset_token_spend \

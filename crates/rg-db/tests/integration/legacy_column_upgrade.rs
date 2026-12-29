@@ -113,7 +113,7 @@ async fn column_count(db: &DatabaseConnection, table: &str, columns: &[&str]) ->
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_string(),
     ))

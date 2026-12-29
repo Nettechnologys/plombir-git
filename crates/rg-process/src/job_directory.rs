@@ -79,7 +79,6 @@ pub(crate) fn steps_beside(workspace: &Path) -> PathBuf {
     beside(workspace, STEPS)
 }
 
-#[cfg(unix)]
 pub(crate) fn unpacked_beside(directory: &Path) -> PathBuf {
     beside(directory, UNPACKED)
 }
@@ -218,6 +217,42 @@ pub(crate) mod unix {
                 .map(Self)
         }
 
+        /// Open the directory at `path`, raising its owner permissions to `0o700`
+        /// first if `open` answers `EACCES` (e.g. a `0o000`/`0o111` directory in
+        /// the runner's private `.unpacked` staging area).
+        pub(crate) fn open_unpacked(path: &Path) -> io::Result<Self> {
+            open_closed(rustix::fs::CWD, path.as_os_str(), |_| Ok(false))
+        }
+
+        /// Move `from` (which may be a read-only or `0o000` directory inside the
+        /// runner's private staging area) to `to`, restoring its original mode
+        /// afterwards.
+        pub(crate) fn rename_directory(from: &Path, to: &Path) -> io::Result<()> {
+            let original = Mode::from_raw_mode(
+                rustix::fs::statat(rustix::fs::CWD, from.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?
+                    .st_mode,
+            );
+            let (directory, restore) = match Self::open(from) {
+                Ok(directory) => {
+                    let closed = directory.open_up()?;
+                    (directory, closed)
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let directory = open_closed(rustix::fs::CWD, from.as_os_str(), |_| Ok(false))?;
+                    (directory, Some(original))
+                }
+                Err(error) => return Err(error),
+            };
+            let moved = std::fs::rename(from, to);
+            if let Some(mode) = restore {
+                let restored = rustix::fs::fchmod(&directory.0, mode);
+                if moved.is_ok() {
+                    restored?;
+                }
+            }
+            moved
+        }
+
         pub(super) fn open_file(&self, name: &str) -> io::Result<Option<File>> {
             match self.open_regular(OsStr::new(name)) {
                 Err(Errno::NOENT) => Ok(None),
@@ -346,6 +381,10 @@ pub(crate) mod unix {
         /// in the directory. `names` are what the directory is called: a link may
         /// spell one out.
         pub(crate) fn find(&self, path: &Path, names: &[&Path]) -> Result<Found, NotFound> {
+            self.resolve(path, names, false)
+        }
+
+        fn resolve(&self, path: &Path, names: &[&Path], overlay: bool) -> Result<Found, NotFound> {
             let mut entered: Vec<Self> = Vec::new();
             let mut left: VecDeque<OsString> = VecDeque::new();
             let mut links = 0;
@@ -356,6 +395,10 @@ pub(crate) mod unix {
                         return Err(NotFound::Outside(PathBuf::from("..")));
                     }
                     continue;
+                }
+                // Check after each link expansion, including absolute links and "..".
+                if overlay && entered.is_empty() && name.eq_ignore_ascii_case(".git") {
+                    return Err(git_destination().into());
                 }
                 let here = entered.last().unwrap_or(self);
                 match here.directory(&name) {
@@ -471,6 +514,13 @@ pub(crate) mod unix {
         Ok(())
     }
 
+    fn git_destination() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot unpack into the workspace .git",
+        )
+    }
+
     fn lay_one(
         from: &Directory,
         to: &Directory,
@@ -480,13 +530,31 @@ pub(crate) mod unix {
         path: &mut PathBuf,
         level: usize,
     ) -> io::Result<()> {
+        // A link to "." can bring a nested overlay back to the workspace root.
+        if name.eq_ignore_ascii_case(".git") {
+            let here = rustix::fs::fstat(&to.0)?;
+            let workspace = rustix::fs::fstat(&root.0)?;
+            if here.st_dev == workspace.st_dev && here.st_ino == workspace.st_ino {
+                return Err(git_destination());
+            }
+        }
         let kind = FileType::from_raw_mode(from.stat(name)?.st_mode);
         if kind != FileType::Directory {
             return Ok(from.rename(name, to, name)?);
         }
-        let directory = from.directory(name)?;
-        // A directory that changes its parent is written to.
-        let closed = directory.open_up()?;
+        let original_mode = Mode::from_raw_mode(from.stat(name)?.st_mode);
+        let (directory, closed) = match from.directory(name) {
+            Ok(directory) => {
+                // A directory that changes its parent is written to.
+                let closed = directory.open_up()?;
+                (directory, closed)
+            }
+            Err(Errno::ACCESS) => {
+                let directory = open_closed(&from.0, name, |_| Ok(false))?;
+                (directory, Some(original_mode))
+            }
+            Err(error) => return Err(error.into()),
+        };
         let moved = from.rename(name, to, name);
         if let (Ok(()), Some(mode)) = (moved, closed) {
             rustix::fs::fchmod(&directory.0, mode)?;
@@ -500,25 +568,27 @@ pub(crate) mod unix {
         }
         let there = match to.directory(name) {
             Ok(there) => there,
-            Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => match root.find(path, names) {
-                Ok(Found::Directory(there)) => there,
-                Ok(_) | Err(NotFound::Absent) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotADirectory,
-                        "it is not a directory in the workspace",
-                    ))
+            Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => {
+                match root.resolve(path, names, true) {
+                    Ok(Found::Directory(there)) => there,
+                    Ok(_) | Err(NotFound::Absent) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "it is not a directory in the workspace",
+                        ))
+                    }
+                    Err(NotFound::Outside(target)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "a link leads it out of the workspace, to `{}`",
+                                target.display()
+                            ),
+                        ))
+                    }
+                    Err(NotFound::Error(error)) => return Err(error),
                 }
-                Err(NotFound::Outside(target)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "a link leads it out of the workspace, to `{}`",
-                            target.display()
-                        ),
-                    ))
-                }
-                Err(NotFound::Error(error)) => return Err(error),
-            },
+            }
             Err(error) => return Err(error.into()),
         };
         lay_level(&directory, &there, root, names, path, level + 1)
