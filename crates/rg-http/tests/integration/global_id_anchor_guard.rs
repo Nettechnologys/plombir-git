@@ -699,7 +699,10 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// `(runner_id, job_id, artifact_id)` — the route layer anchors `runner_id`,
 /// `assigned_active_job` anchors `job_id`, and `artifact_in_pipeline` scopes
 /// `artifact_id` to the job's own pipeline.
-const CENSUS_TOTAL: usize = 184;
+/// 186 since card_8179ead9099d: `api::runners::restore_cache_versioned` takes
+/// `(runner_id, job_id)` — the route layer anchors `runner_id` and
+/// `assigned_job_repo` anchors `job_id`.
+const CENSUS_TOTAL: usize = 186;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

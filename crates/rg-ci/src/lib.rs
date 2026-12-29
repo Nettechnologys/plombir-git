@@ -4579,7 +4579,89 @@ fn built_in_action(
         ..job_config.clone()
     };
     let data = JobData::of(rows, &job, variant)?;
-    let does = if is_cache {
+    let does = if let Some(cache_action) = action.cache_action {
+        let settled = |text: &str| !text.contains("${{") && !text.contains('$');
+        match cache_action {
+            config::CacheActionSpec::Restore {
+                key,
+                restore_keys,
+                paths,
+                save_on_success,
+                fail_on_cache_miss,
+                lookup_only,
+            } => {
+                let key = data.cache_key(&key);
+                let restore_keys: Vec<String> =
+                    restore_keys.iter().map(|rk| data.cache_key(rk)).collect();
+                let paths: Vec<String> = paths.iter().map(|path| data.fill(path)).collect();
+                if settled(&key) {
+                    rg_process::kept_files::check_actions_cache_key(key.trim()).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}': actions/cache input 'key': {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                for rk in &restore_keys {
+                    if settled(rk) && !rk.trim().is_empty() {
+                        rg_process::kept_files::check_actions_cache_key(rk.trim()).map_err(
+                            |error| {
+                                rg_core::error::invalid_request(format!(
+                                    "job '{}': actions/cache input 'restore-keys': {error}",
+                                    variant.name
+                                ))
+                            },
+                        )?;
+                    }
+                }
+                if paths.iter().all(|path| settled(path)) {
+                    rg_process::kept_files::check_actions_cache("k", &[], &paths).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}' has an unusable cache block: {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                rg_process::ci_steps::BuiltIn::CacheRestore {
+                    key,
+                    restore_keys,
+                    paths,
+                    save_on_success,
+                    fail_on_cache_miss,
+                    lookup_only,
+                }
+            }
+            config::CacheActionSpec::Save { key, paths } => {
+                let key = data.cache_key(&key);
+                let paths: Vec<String> = paths.iter().map(|path| data.fill(path)).collect();
+                if settled(&key) {
+                    rg_process::kept_files::check_actions_cache_key(key.trim()).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}': actions/cache/save input 'key': {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                if paths.iter().all(|path| settled(path)) {
+                    rg_process::kept_files::check_actions_cache("k", &[], &paths).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}' has an unusable cache block: {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                rg_process::ci_steps::BuiltIn::CacheSave { key, paths }
+            }
+        }
+    } else if is_cache {
         let paths = read.paths.iter().map(|path| data.fill(path)).collect();
         rg_process::ci_steps::BuiltIn::Cache {
             key: data.cache_key(&read.name),

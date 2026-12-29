@@ -163,7 +163,11 @@ pub async fn existing_job_with_artifact_name(
     let existing = ArtifactEntity::find()
         .filter(Column::JobId.in_subquery(jobs))
         .filter(Column::Id.ne(exclude_artifact_id))
-        .filter(Column::Name.eq(name))
+        .filter(crate::exact::eq(
+            db.get_database_backend(),
+            Column::Name,
+            name,
+        ))
         .filter(
             Condition::any()
                 .add(Column::ExpiresAt.is_null())

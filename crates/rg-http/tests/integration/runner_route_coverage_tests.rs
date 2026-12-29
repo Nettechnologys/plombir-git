@@ -149,7 +149,7 @@ struct RouteExpectation {
 /// holds every recorded request to the row that claims it, so a probe pointed at
 /// another route — or a route renamed on either side — fails here instead of
 /// quietly changing what the artefact claims.
-const ROUTE_EXPECTATIONS: [RouteExpectation; 17] = [
+const ROUTE_EXPECTATIONS: [RouteExpectation; 18] = [
     RouteExpectation {
         probe: "register_runner",
         method: "POST",
@@ -199,6 +199,11 @@ const ROUTE_EXPECTATIONS: [RouteExpectation; 17] = [
         probe: "restore_cache",
         method: "GET",
         route: "/api/v1/runners/{id}/jobs/{job_id}/cache",
+    },
+    RouteExpectation {
+        probe: "restore_cache_versioned",
+        method: "POST",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/cache/restore",
     },
     RouteExpectation {
         probe: "save_cache",
@@ -537,6 +542,25 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
         probe(&recorder, "restore_cache", async {
             rg_runner::api::restore_cache(
                 &client, &base, runner_id, job_id, token, cache_key, &workspace,
+            )
+            .await
+        })
+        .await,
+    );
+    record_probe(
+        "restore_cache_versioned",
+        probe(&recorder, "restore_cache_versioned", async {
+            rg_runner::api::restore_cache_versioned(
+                &client,
+                &base,
+                runner_id,
+                job_id,
+                token,
+                cache_key,
+                &[],
+                &"0".repeat(64),
+                true,
+                &workspace,
             )
             .await
         })

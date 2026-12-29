@@ -116,9 +116,10 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
     }
 }
 
-/// The caches of a job's own actions, read from this server's store.
+/// The caches of a job's own actions, read from and saved to this server's store.
 struct ServerCaches<'a> {
     runner: &'a PipelineRunner,
+    job_id: i64,
 }
 
 impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
@@ -126,13 +127,41 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
         &'a self,
         key: &'a str,
         paths: &'a [String],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
-    {
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
         Box::pin(async move {
             let (key, _) =
                 cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
             self.runner
                 .restore_cache(&key)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn restore_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        restore_keys: &'a [String],
+        paths: &'a [String],
+        lookup_only: bool,
+    ) -> rg_process::ci_steps::CacheAnswer<'a, Option<rg_process::ci_steps::CacheRestoreOutcome>>
+    {
+        Box::pin(async move {
+            self.runner
+                .restore_versioned_cache(key, restore_keys, paths, lookup_only)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn save_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
+        Box::pin(async move {
+            self.runner
+                .save_versioned_cache_in_step(self.job_id, key, paths)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -2641,7 +2670,12 @@ impl PipelineRunner {
             },
             None => cache,
         };
-        if publish && (cache.is_some() || artifacts.is_some() || taken.artifact.is_some()) {
+        if publish
+            && (cache.is_some()
+                || !taken.caches.is_empty()
+                || artifacts.is_some()
+                || taken.artifact.is_some())
+        {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2798,6 +2832,48 @@ impl PipelineRunner {
                 ));
             }
         }
+        // Protocol-12 multi-cache post-job saves (in reverse declaration order,
+        // matching GitHub post-steps, deduplicating `(key, version_hash)`).
+        if publish && !refused && !taken.caches.is_empty() {
+            let mut seen_saves = std::collections::HashSet::new();
+            for (key, paths) in taken.caches.into_iter().rev() {
+                let version = rg_process::kept_files::cache_paths_version(&paths);
+                if !seen_saves.insert((key.clone(), version.clone())) {
+                    continue;
+                }
+                let packing = deadline.within(self.pack_cache(&paths));
+                let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                    return Ok(None);
+                };
+                let saved = match packed {
+                    Ok(Ok(packed)) => {
+                        match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
+                            Ok(true) => self.publish_versioned_cache(&key, &version, packed).await,
+                            Ok(false) => return Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(late) => Err(late.into()),
+                };
+                if let Err(error) = saved {
+                    tracing::warn!(
+                        job_id,
+                        cache_key = %key,
+                        error = %format!("{error:#}"),
+                        "versioned CI cache save failed; job remains successful"
+                    );
+                    let why = match archive_limit::refusal(&error) {
+                        Some(refusal) => format!("its archive {refusal}"),
+                        None if error.is::<OutOfTime>() => format!("its archive {error}"),
+                        None => format!("{error:#}"),
+                    };
+                    cache_notices.push(format!(
+                        "CI cache '{key}' was not saved; job remains successful: {why}"
+                    ));
+                }
+            }
+        }
         // Whatever became of the container, the image is not one the job names.
         let result = result.map_err(|error| match &of_label {
             Some(said) => anyhow::anyhow!("{error:#} {said}"),
@@ -2917,7 +2993,10 @@ impl PipelineRunner {
                 .storage_root()
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
-        let caches = ServerCaches { runner: self };
+        let caches = ServerCaches {
+            runner: self,
+            job_id,
+        };
         let artifacts = ServerArtifacts {
             runner: self,
             job_id,
@@ -3632,6 +3711,143 @@ impl PipelineRunner {
             })
         })
         .await
+    }
+
+    /// Restore `key` (exact) or the first matching prefix in `restore_keys` for
+    /// `paths`'s version hash, searching `[own, default_branch]`.
+    async fn restore_versioned_cache(
+        &self,
+        key: &str,
+        restore_keys: &[String],
+        paths: &[String],
+        lookup_only: bool,
+    ) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
+        let version = rg_process::kept_files::cache_paths_version(paths);
+        let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
+        let Some(found) = rg_core::ci_cache::find_versioned_cache_entry(
+            &self.db,
+            self.repo_id,
+            &scope,
+            &version,
+            key,
+            restore_keys,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let entry = found.entry;
+        let Some(archive) = rg_core::ci_cache::recorded_archive(
+            self.storage_root(),
+            self.repo_id,
+            &entry.file_path,
+        ) else {
+            anyhow::bail!("CI cache entry {} names no archive file", entry.id);
+        };
+        let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
+        if lookup_only {
+            if !tokio::fs::try_exists(&archive).await.unwrap_or(false) {
+                return Ok(None);
+            }
+        } else {
+            let workspace = self.workspace_path();
+            let expected = entry.sha256.clone();
+            let restored = run_blocking_archive_work("restoring CI cache archive", move || {
+                if !archive.exists() {
+                    return Ok(false);
+                }
+                let digest = hash_archive(&archive, &Stop::default())
+                    .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
+                if let Some(expected) = expected.as_deref() {
+                    if digest != expected {
+                        anyhow::bail!(
+                            "CI cache integrity check failed: expected sha256 {expected}, got \
+                             {digest}"
+                        );
+                    }
+                }
+                let file = std::fs::File::open(&archive)
+                    .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
+                rg_process::workspace_archive::unpack_into(file, &workspace).with_context(
+                    || {
+                        format!(
+                            "failed to unpack CI cache archive `{}` into workspace `{}`",
+                            archive.display(),
+                            workspace.display()
+                        )
+                    },
+                )?;
+                Ok(true)
+            })
+            .await?;
+            if !restored {
+                return Ok(None);
+            }
+        }
+        rg_db::ops::ci_retention_ops::refresh_cache_entry(
+            &self.db,
+            &entry,
+            policy.cache_retention_days,
+        )
+        .await?;
+        Ok(Some(rg_process::ci_steps::CacheRestoreOutcome {
+            exact: found.exact,
+            matched_key: found.matched_key,
+        }))
+    }
+
+    /// Save a versioned cache immediately between steps (`actions/cache/save`).
+    async fn save_versioned_cache_in_step(
+        &self,
+        job_id: i64,
+        key: &str,
+        paths: &[String],
+    ) -> Result<bool> {
+        if !pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            anyhow::bail!("job is no longer active");
+        }
+        let packed = match self.pack_cache(paths).await {
+            Ok(packed) => packed,
+            Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            anyhow::bail!("job is no longer active");
+        }
+        let version = rg_process::kept_files::cache_paths_version(paths);
+        self.publish_versioned_cache(key, &version, packed).await?;
+        Ok(true)
+    }
+
+    /// Save `key` under this pipeline's ref and `version_hash`.
+    async fn publish_versioned_cache(
+        &self,
+        key: &str,
+        version_hash: &str,
+        packed: PackedCache,
+    ) -> Result<()> {
+        let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
+        let key_hash = scope.save_versioned_hash(version_hash, key);
+        let scope_hash = scope.own_scope_hash();
+        rg_core::ci_cache::publish_from_spool_with_meta(
+            &self.db,
+            self.storage_root(),
+            self.repo_id,
+            &key_hash,
+            packed.spool,
+            packed.size,
+            &packed.digest,
+            &self.storage_limits,
+            Some(rg_db::ops::ci_retention_ops::CacheKeyMeta {
+                scope_hash: &scope_hash,
+                version_hash,
+                cache_key: key,
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Save `key` under this pipeline's ref only (card_b7a25458b98b).

@@ -25,6 +25,7 @@ pub mod container_start;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
+pub mod hash_files;
 pub mod held_directory;
 #[cfg(all(test, unix))]
 mod image_entrypoint_tests;
@@ -35,8 +36,8 @@ mod job_directory_tests;
 pub mod job_environment;
 mod job_masks;
 pub mod kept_files;
-// Elsewhere patterns are read, to be refused, and never matched.
-#[cfg_attr(not(unix), expect(dead_code))]
+// On Windows only the pattern-matching subset used by `hash_files` is called.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod kept_paths;
 pub mod label_images;
 pub mod leftover;

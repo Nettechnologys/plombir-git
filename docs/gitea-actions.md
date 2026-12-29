@@ -715,11 +715,14 @@ GitHub. What is not chosen is not evaluated: `fromJSON` of an empty output does 
 harm behind a false `&&`. Where it has a say, it is an error that fails the job
 or the step, and so is a condition of `case` that is neither `true` nor `false`.
 
-`toJSON` and `hashFiles` are refused by name when the workflow is read: the first
-takes a context as a whole, the second the files of a workspace that is not there
-yet. So are a filter over any other context, `matrix[env.NAME]` and an index that
-is no name, `needs['a b']`. A string in double quotes is read as one in single
-quotes; GitHub refuses it, so write single ones.
+`toJSON` is refused by name when the workflow is read (it takes a context as a
+whole). `hashFiles(...)` and `runner.os` are accepted in step `if:` conditions
+and in `actions/cache*` inputs — where the runner evaluates them against the
+workspace and host/container OS (requiring runner protocol 12) — and are refused
+in job-level `if:` conditions before a runner starts. A filter over any other
+context, `matrix[env.NAME]` and an index that is no name (`needs['a b']`) are
+also refused. A string in double quotes is read as one in single quotes; GitHub
+refuses it, so write single ones.
 
 The texts `format` and `join` make in one expression are at most 1 MiB together,
 which is what GitHub gives an expression, and what its names read is at most 16
@@ -1118,6 +1121,12 @@ on an upload, a runtime-evaluated or non-legacy artifact name, or reads
 only `actions/upload-artifact` is a simple trailing step in a workflow with no
 downloads still runs on older runners (which pack workspace-relative paths
 without a global PAX root header).
+One below protocol 12 is not handed a job that uses `actions/cache/restore`,
+`actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
+`fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
+in step conditions or cache inputs, or reads `cache-matched-key` /
+`cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
+still runs on older runners.
 The log of a job that waits for a newer runner says so. Every
 other job of steps goes to runners of protocols 7, 8 and 9 as it did before the
 server was upgraded, and runs there as it did. That is not always what the workflow
@@ -1249,20 +1258,22 @@ jobs:
 
 ## Actions
 
-A `uses:` step runs a **composite action**, or one of four actions this engine
-implements itself.
+A `uses:` step runs a **composite action**, or one of the built-in actions this
+engine implements itself.
 
 ### Built-in actions
 
 | `uses:` | What happens |
 |---------|--------------|
 | `actions/checkout@…` | Nothing — the workspace already holds the pipeline's commit, so the step is skipped. Only a host job on the embedded runner can run `git` against it; in a container, and on an external runner, the workspace is files without a usable `.git` (see [What the job sees](ci.md#what-the-job-sees)). |
-| `actions/cache@…` | Translated into the native [cache](ci.md#cache). |
+| `actions/cache@…` | Restores and saves the native [cache](ci.md#cache); supports `restore-keys`, `runner.os`, `hashFiles()`, `fail-on-cache-miss`, `lookup-only`, and multiple caches per job (from runner protocol 12). |
+| `actions/cache/restore@…` | Restores (or looks up with `lookup-only: true`) a cache without scheduling a post-job save (requires runner protocol 12). |
+| `actions/cache/save@…` | Saves a cache immediately at that step, including under `if: always()` / `failure()` (requires runner protocol 12). |
 | `actions/upload-artifact@…` | Publishes files as a pipeline artifact (native [artifacts](ci.md#artifacts) store; multiple per job and in-step execution from runner protocol 11). |
 | `actions/download-artifact@…` | Downloads and unpacks artifacts published by jobs of the **same pipeline** into the workspace (requires runner protocol 11). |
 
-These four are never loaded from a repository, whatever the version after
-the `@`.
+These built-in actions are never loaded from a repository, whatever the version
+after the `@`.
 
 The `key`, `name` and `path` of a cache and of an artifact read `env.NAME` as it
 is where the action stands, with what the steps before it wrote to
@@ -1283,10 +1294,13 @@ jobs:
 ```
 
 With an `id:`, each leaves `steps.<id>.outcome` and `steps.<id>.conclusion` —
-`success`, or `skipped` when its `if:` was false or a step before it had
-failed. `actions/cache` also leaves `cache-hit`: `true` when there was a cache
-under its `key`, and empty, as on GitHub, when there was none. It is how a
-workflow installs only what no cache brought:
+`success`, `failure`, or `skipped` when its `if:` was false or a step before it
+had failed. `actions/cache` and `actions/cache/restore` also leave:
+- `cache-hit`: `'true'` on an exact match of `key`, `'false'` on a `restore-keys`
+  prefix match, and empty on a miss;
+- `cache-matched-key`: the key of the restored entry (exact or prefix match);
+- `cache-primary-key`: the resolved primary `key` (for handing to a later
+  `actions/cache/save` step).
 
 ```yaml
 on: push
@@ -1298,15 +1312,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: node_modules
-          key: modules-1
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
       - if: steps.modules.outputs.cache-hit != 'true'
         run: npm ci
       - run: npm test
 ```
 
-Of several caches in a job only the one it has is restored, so the others leave
-`cache-hit` empty. A `plombir-git-runner` below protocol 10 leaves it empty
-always, and such a step runs every time; the job's log says so
+A job may declare up to 16 cache actions (`actions/cache`,
+`actions/cache/restore`, `actions/cache/save`); each has its own key, paths, and
+outputs, and `actions/cache` steps that did not hit an exact match save in
+reverse declaration order once the job succeeds. A `plombir-git-runner` below
+protocol 10 leaves `cache-hit` empty always, and such a step runs every time;
+the job's log says so
 ([External runners](#external-runners-of-an-older-version)).
 
 ### Composite actions
@@ -1574,26 +1593,52 @@ changes what ends up in the workspace, and the workspace answers to none of
 them. A job that asked to check out a different branch would otherwise have run
 green against the pipeline's own commit.
 
-`actions/cache` accepts exactly:
+`actions/cache` and `actions/cache/restore` accept exactly:
 
 <!-- inventory: cache-inputs -->
 ```text
 path
 key
+restore-keys
+fail-on-cache-miss
+lookup-only
 ```
 
-`path` takes one path per line and, like `actions/upload-artifact`'s, is
-resolved for each matrix variant: `path: target-${{ matrix.os }}` caches
-`target-linux` and `target-mac`. It reads the same expressions and is refused
-the same way as the artifact's `path` below. Patterns, `!` and `~` are read as
-[a native cache reads them](ci.md#paths-and-patterns): `~/.npm` and
-`**/node_modules` are what they are on GitHub. A cache with nothing in it is not
-saved, so `cache-hit` is not `true` for it in the next run.
+`actions/cache/save` accepts `path` and `key` only. Unsupported inputs such as
+`enableCrossOsArchive`, `save-always` and `upload-chunk-size` are refused by
+name.
 
-`restore-keys` (a miss becomes a fallback hit), `fail-on-cache-miss` (a miss
-becomes a failure) and `lookup-only` (skip the restore) all change the outcome
-of a miss, which this cache does not implement, so accepting them would report
-the opposite of what the workflow asked for.
+- `path` takes one path or [pattern](ci.md#paths-and-patterns) per line (`!`,
+  `~`, and a leading `${{ github.workspace }}` prefix included). Protocol-12
+  caches fingerprint the normalized `path` list (analogous to GitHub's cache
+  `version`), so two cache steps with the same `key` and different `path` sets
+  never collide on exact or prefix restores.
+- `key` is 1–512 UTF-8 bytes without commas or control characters; it may read
+  `${{ runner.os }}`, `${{ hashFiles(...) }}`, `env.*`, `steps.*`, `needs.*`,
+  `matrix.*`, `inputs.*`, and `github.*`. When `hashFiles(...)` matches no file
+  it returns `""` — a key like `Linux-cargo-` remains valid and succeeds, while
+  a key that becomes completely empty after substitution fails the step.
+- `restore-keys` takes up to 16 newline-separated prefixes searched in declared
+  order using byte-order prefix matching; blank lines are skipped. Matching a
+  prefix sets `cache-hit: 'false'` and `cache-matched-key` to the matched key.
+- `fail-on-cache-miss` (`true`/`false`, default `false`) fails the step when
+  neither `key` nor any `restore-keys` prefix matches.
+- `lookup-only` (`true`/`false`, default `false`) checks for a matching entry
+  and populates `cache-hit` / `cache-matched-key` without downloading,
+  unpacking, or scheduling a save.
+- **Scope:** every job writes strictly to its own ref (`refs/heads/<branch>`,
+  `refs/pull/<n>/head`, `refs/tags/<tag>`, `refs/merge-queue/<id>`) and reads
+  `[own, default_branch]`. A fork pull request can read the default branch's
+  cache (no wider than the legacy single cache) and can never write into the
+  default branch or another branch/PR.
+- **`hashFiles(...)`:** runs on the runner against the workspace using safe
+  `openat(..., O_NOFOLLOW | O_NONBLOCK)` traversal (regular files only; FIFOs,
+  sockets, devices, and symlinks outside the workspace are skipped safely;
+  hidden files are included; `--follow-symbolic-links` is supported within the
+  workspace). Hard limits: 50 000 files, 1 GiB read per call, 64 patterns, 32
+  calls per step, bounded by the job's timeout and cancellation.
+- A cache with nothing in it is not saved, and a job canceled or disconnected
+  mid-upload never publishes a partial archive.
 
 `actions/upload-artifact` accepts exactly:
 
@@ -1704,6 +1749,7 @@ contexts.
 | `github.event.schedule` | `${CI_EVENT_SCHEDULE}` — the `- cron:` entry of a `schedule` run; empty for any other event. |
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
+| `runner.os` | `${RUNNER_OS}` — `Linux` (including inside Linux containers), `macOS`, or `Windows`. |
 | `env.NAME` | The variable's value where the step stands: the step's own `env:`, then what an earlier step wrote to `$GITHUB_ENV`, then the workflow's `env:` maps — the job's over the workflow's over the container's. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |

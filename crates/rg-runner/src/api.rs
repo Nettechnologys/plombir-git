@@ -992,6 +992,7 @@ pub(crate) struct HttpCaches<'a> {
     pub(crate) job: ClaimedJob,
     pub(crate) token: &'a str,
     pub(crate) workspace: &'a std::path::Path,
+    pub(crate) packing: PackingLimits,
 }
 
 impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
@@ -999,8 +1000,7 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
         &'a self,
         key: &'a str,
         paths: &'a [String],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
-    {
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
         Box::pin(async move {
             let (key, _) =
                 crate::executor::cache_of(key, paths, &[]).map_err(|error| format!("{error:#}"))?;
@@ -1015,6 +1015,63 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
             )
             .await
             .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn restore_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        restore_keys: &'a [String],
+        paths: &'a [String],
+        lookup_only: bool,
+    ) -> rg_process::ci_steps::CacheAnswer<'a, Option<rg_process::ci_steps::CacheRestoreOutcome>>
+    {
+        Box::pin(async move {
+            let version = rg_process::kept_files::cache_paths_version(paths);
+            restore_cache_versioned(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                key,
+                restore_keys,
+                &version,
+                lookup_only,
+                self.workspace,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn save_versioned<'a>(
+        &'a self,
+        key: &'a str,
+        paths: &'a [String],
+    ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
+        Box::pin(async move {
+            let version = rg_process::kept_files::cache_paths_version(paths);
+            match save_cache_versioned(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                key,
+                paths,
+                &version,
+                self.workspace,
+                self.packing,
+            )
+            .await
+            {
+                Ok(()) => Ok(true),
+                Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
+                    Ok(false)
+                }
+                Err(error) => Err(format!("{error:#}")),
+            }
         })
     }
 }
@@ -1345,6 +1402,108 @@ pub async fn restore_cache(
     Ok(true)
 }
 
+/// Protocol-12 versioned cache lookup/restore with ordered `restore-keys`
+/// fallbacks and optional `lookup_only`.
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_cache_versioned(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: impl Into<ClaimedJob>,
+    token: &str,
+    key: &str,
+    restore_keys: &[String],
+    version: &str,
+    lookup_only: bool,
+    workspace: &std::path::Path,
+) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
+    let job = job.into();
+    let job_id = job.id;
+    let body = serde_json::json!({
+        "key": key,
+        "restore_keys": restore_keys,
+        "version": version,
+        "lookup_only": lookup_only,
+    });
+    let response = client
+        .post(format!(
+            "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache/restore"
+        ))
+        .about(job, token)
+        .json(&body)
+        .send()
+        .await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        anyhow::bail!(
+            "versioned cache restore failed ({}): {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+    }
+    let exact = response
+        .headers()
+        .get("x-plombir-git-cache-hit")
+        .and_then(|value| value.to_str().ok())
+        == Some("exact");
+    let matched_key = response
+        .headers()
+        .get("x-plombir-git-cache-matched-key")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|encoded| urlencoding::decode(encoded).ok())
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|| key.to_owned());
+
+    if !lookup_only {
+        if let Some(parent) = workspace.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!(
+                    "failed to prepare CI cache spool directory `{}`",
+                    parent.display()
+                )
+            })?;
+        }
+        let spool = cache_download_spool_path(workspace);
+        let spool_outcome = spool_response_body(response, &spool, "cache").await;
+        let workspace = workspace.to_path_buf();
+        let unpack_outcome = match spool_outcome {
+            Ok(_) => {
+                let spool_path = spool.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let file = std::fs::File::open(&spool_path).with_context(|| {
+                        format!(
+                            "failed to open cache download spool `{}`",
+                            spool_path.display()
+                        )
+                    })?;
+                    rg_process::workspace_archive::unpack_into(
+                        std::io::BufReader::new(file),
+                        &workspace,
+                    )
+                    .context("unpack job cache")
+                })
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(error) => Err(anyhow::anyhow!(
+                        "unpacking the cache archive panicked: {error}"
+                    )),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        remove_download_spool(&spool, job_id, "cache").await;
+        unpack_outcome?;
+    }
+
+    Ok(Some(rg_process::ci_steps::CacheRestoreOutcome {
+        exact,
+        matched_key,
+    }))
+}
+
 /// Copy one response body onto disk a chunk at a time and return the size
 /// written, verifying the declared `Content-Length` where the server sent one.
 ///
@@ -1549,6 +1708,36 @@ impl PackingLimits {
     }
 }
 
+/// Pack `paths` and upload them as a protocol-12 versioned cache under `(key,
+/// version)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_cache_versioned(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: impl Into<ClaimedJob>,
+    token: &str,
+    key: &str,
+    paths: &[String],
+    version: &str,
+    workspace: &std::path::Path,
+    limits: PackingLimits,
+) -> Result<()> {
+    save_cache_inner(
+        client,
+        server,
+        runner_id,
+        job.into(),
+        token,
+        key,
+        paths,
+        Some(version),
+        workspace,
+        limits,
+    )
+    .await
+}
+
 /// Pack `paths` and hand them to the server as the cache `key`, unless they are
 /// more than `limits` allow: then nothing is sent and the error is a
 /// [`rg_process::archive_limit::TooLarge`] or a [`rg_process::packing::OutOfTime`].
@@ -1564,7 +1753,34 @@ pub async fn save_cache(
     workspace: &std::path::Path,
     limits: PackingLimits,
 ) -> Result<()> {
-    let job = job.into();
+    save_cache_inner(
+        client,
+        server,
+        runner_id,
+        job.into(),
+        token,
+        key,
+        paths,
+        None,
+        workspace,
+        limits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_cache_inner(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: ClaimedJob,
+    token: &str,
+    key: &str,
+    paths: &[String],
+    version: Option<&str>,
+    workspace: &std::path::Path,
+    limits: PackingLimits,
+) -> Result<()> {
     let job_id = job.id;
     let archive = cache_archive_path(workspace);
     let paths = paths.to_vec();
@@ -1575,7 +1791,10 @@ pub async fn save_cache(
     });
     let outcome = match packed.await {
         Ok(len) => {
-            upload_cache_archive(client, server, runner_id, job, token, key, &archive, len).await
+            upload_cache_archive(
+                client, server, runner_id, job, token, key, version, &archive, len,
+            )
+            .await
         }
         Err(error) => Err(error),
     };
@@ -1603,6 +1822,7 @@ async fn upload_cache_archive(
     job: ClaimedJob,
     token: &str,
     key: &str,
+    version: Option<&str>,
     archive: &std::path::Path,
     len: u64,
 ) -> Result<()> {
@@ -1610,17 +1830,23 @@ async fn upload_cache_archive(
     if len == 0 {
         return Ok(());
     }
-    let response = client
+    let mut request = client
         .put(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
         .about(job, token)
-        .header("x-cache-key", key)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
-        .header(reqwest::header::CONTENT_LENGTH, len)
-        .body(archive_body(archive).await?)
-        .send()
-        .await?;
+        .header(reqwest::header::CONTENT_LENGTH, len);
+    if let Some(version) = version {
+        let encoded = urlencoding::encode(key);
+        request = request
+            .header("x-cache-key", encoded.as_ref())
+            .header("x-plombir-git-cache-key-encoded", "1")
+            .header("x-plombir-git-cache-version", version);
+    } else {
+        request = request.header("x-cache-key", key);
+    }
+    let response = request.body(archive_body(archive).await?).send().await?;
     if !response.status().is_success() {
         let status = response.status();
         anyhow::bail!(

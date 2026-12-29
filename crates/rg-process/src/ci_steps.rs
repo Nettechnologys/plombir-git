@@ -31,11 +31,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
+use crate::ci_condition::{
+    calls_hash_files, end_of_expression, evaluate_step_condition,
+    evaluate_step_condition_with_workspace, evaluate_step_text_with_workspace, StepStatus,
+};
 use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
-use crate::kept_files::{check_actions_artifact, check_cache};
+use crate::kept_files::{check_actions_artifact, check_actions_cache, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -120,8 +123,32 @@ pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
 /// does not know of them, so it is never handed a job that has one.
 pub const ARTIFACTS_PROTOCOL: u32 = 11;
 
+/// The protocol in which a runner evaluates `hashFiles(...)` and `runner.os` on
+/// the host workspace, restores versioned caches with `restore-keys`, and runs
+/// multiple `actions/cache`, `actions/cache/restore`, and `actions/cache/save`
+/// actions per job ([`BuiltIn::CacheRestore`], [`BuiltIn::CacheSave`]).
+pub const CACHES_PROTOCOL: u32 = 12;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = ARTIFACTS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = CACHES_PROTOCOL;
+
+/// `runner.os` value for this host machine (`"Linux"`, `"macOS"`, or `"Windows"`).
+pub fn host_runner_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        _ => "Linux",
+    }
+}
+
+/// `runner.os` value seen by steps running on `backend`: Docker containers run
+/// Linux images, while host jobs see [`host_runner_os`].
+pub fn runner_os_for_backend(backend: &StepBackend<'_>) -> &'static str {
+    match backend {
+        StepBackend::Docker { .. } => "Linux",
+        StepBackend::Local => host_runner_os(),
+    }
+}
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -291,6 +318,24 @@ pub enum BuiltIn {
     /// over the job's environment ([`crate::cache_key`]) with `${{ env.NAME }}`
     /// in it, and each path one as [`Self::Artifact`] has.
     Cache { key: String, paths: Vec<String> },
+    /// Restore a versioned cache (exact `key`, then `restore_keys` prefixes)
+    /// and optionally queue a post-job save on miss/prefix hit (`actions/cache`
+    /// and `actions/cache/restore`, [`CACHES_PROTOCOL`]).
+    CacheRestore {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restore_keys: Vec<String>,
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        save_on_success: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fail_on_cache_miss: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lookup_only: bool,
+    },
+    /// Save a versioned cache immediately between steps (`actions/cache/save`,
+    /// [`CACHES_PROTOCOL`]).
+    CacheSave { key: String, paths: Vec<String> },
     /// Publish the artifact after the job. Its name and its paths are written as
     /// a step's `env:` is, with `${{ env.NAME }}` in them.
     Artifact { name: String, paths: Vec<String> },
@@ -383,15 +428,43 @@ pub trait BuiltInArtifacts: Sync {
     ) -> ArtifactAnswer<'a, Vec<String>>;
 }
 
-/// Where a runner restores the cache of a [`BuiltInAction`] from.
+/// What a versioned cache lookup or restore matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheRestoreOutcome {
+    /// `true` when the primary `key` matched exactly; `false` when a
+    /// `restore-keys` prefix matched.
+    pub exact: bool,
+    /// The actual key stored on the matched cache entry.
+    pub matched_key: String,
+}
+
+/// What one of [`BuiltInCaches`] answers with.
+pub type CacheAnswer<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Where a runner restores and saves the caches of [`BuiltInAction`]s.
 pub trait BuiltInCaches: Sync {
-    /// Unpack the cache kept under `key` into the workspace; whether there was
-    /// one.
-    fn restore<'a>(
+    /// Unpack the legacy unversioned cache kept under `key` into the workspace;
+    /// whether there was one.
+    fn restore<'a>(&'a self, key: &'a str, paths: &'a [String]) -> CacheAnswer<'a, bool>;
+
+    /// Look up and (unless `lookup_only`) unpack a versioned cache matching
+    /// exact `key` or the first matching prefix in `restore_keys` for `paths`.
+    fn restore_versioned<'a>(
         &'a self,
-        key: &'a str,
-        paths: &'a [String],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+        _key: &'a str,
+        _restore_keys: &'a [String],
+        _paths: &'a [String],
+        _lookup_only: bool,
+    ) -> CacheAnswer<'a, Option<CacheRestoreOutcome>> {
+        Box::pin(async { Err("this runner does not support versioned caches".to_owned()) })
+    }
+
+    /// Pack and publish a versioned cache under `key` for `paths`. Returns
+    /// `Ok(true)` when saved and `Ok(false)` when nothing existed at `paths`.
+    fn save_versioned<'a>(&'a self, _key: &'a str, _paths: &'a [String]) -> CacheAnswer<'a, bool> {
+        Box::pin(async { Err("this runner does not support saving caches in-step".to_owned()) })
+    }
 }
 
 /// The cache and the artifact of a job that no step can change: each a key or a
@@ -408,8 +481,11 @@ pub struct SettledActions {
 /// them is left to fill in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TakenActions {
-    /// Its key and its paths.
+    /// Legacy single unversioned cache: its key and its paths.
     pub cache: Option<(String, Vec<String>)>,
+    /// Versioned post-job caches queued by `actions/cache` misses/prefix hits,
+    /// in declaration order (saved in reverse order on job success).
+    pub caches: Vec<(String, Vec<String>)>,
     /// Its name and its paths.
     pub artifact: Option<(String, Vec<String>)>,
 }
@@ -466,6 +542,8 @@ impl JobSupport<'_> {
         let names_home = self.built_in.iter().any(|action| {
             let paths = match &action.does {
                 BuiltIn::Cache { paths, .. }
+                | BuiltIn::CacheRestore { paths, .. }
+                | BuiltIn::CacheSave { paths, .. }
                 | BuiltIn::Artifact { paths, .. }
                 | BuiltIn::Upload { paths, .. } => paths,
                 BuiltIn::Download { .. } | BuiltIn::Decided { .. } => return false,
@@ -1380,6 +1458,7 @@ pub fn reserved_for_the_runner(name: &str) -> bool {
                 | "HOME"
                 | "GITHUB_WORKSPACE"
                 | "RUNNER_TEMP"
+                | "RUNNER_OS"
                 | "GITHUB_ACTIONS"
                 | "GITHUB_STATE"
                 | "GITHUB_EVENT_PATH"
@@ -1499,6 +1578,12 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
     };
     let ref_name = value("CI_REF");
     let short_ref = crate::ci_condition::ref_name_short(&ref_name).to_string();
+    let runner_os = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "RUNNER_OS")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| host_runner_os().to_string());
     let mut context = HashMap::from([
         ("github.ref".to_string(), ref_name.clone()),
         ("github.ref_name".to_string(), short_ref),
@@ -1515,6 +1600,7 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
         ),
         ("github.head_ref".to_string(), value("CI_HEAD_REF")),
         ("github.base_ref".to_string(), value("CI_BASE_REF")),
+        ("runner.os".to_string(), runner_os),
     ]);
     for (name, value) in env {
         if !reserved_for_the_runner(name) && !matches!(name.as_str(), "LANG") {
@@ -1698,7 +1784,8 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         let condition = step.condition.as_deref().unwrap_or("success()");
         let mut context = step_condition_context(&environment.env);
         context.extend(runtime.condition_entries());
-        let runs = match evaluate_step_condition(condition, &context, status) {
+        let runs = match eval_step_condition_async(condition, &context, status, run.workspace).await
+        {
             // An `if:` that read a variable that was left out has no answer.
             Ok(runs) => runs || environment.refused.is_some() && condition.contains("env."),
             Err(error) => {
@@ -1982,7 +2069,7 @@ impl BuiltInRun {
                 BuiltIn::Decided { taken, .. } => *taken && !status.failed,
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
-                _ => match takes(action, &runtime, &environment.env, status) {
+                _ => match takes(action, &runtime, &environment.env, status, run.workspace).await {
                     Ok(()) => true,
                     Err(NotTaken::Skipped(why)) => {
                         self.say(action, &why);
@@ -2033,6 +2120,58 @@ impl BuiltInRun {
                     })
                     .collect::<Vec<_>>()
             };
+            // Evaluate versioned cache templates (`runner.os`, `hashFiles(...)`,
+            // `env.*`, `steps.*`, `needs.*`, `matrix.*`, `$VAR`).
+            let versioned_cache = match &action.does {
+                BuiltIn::CacheRestore {
+                    key,
+                    restore_keys,
+                    paths,
+                    ..
+                } if taken => {
+                    match eval_cache_inputs(
+                        run.workspace,
+                        action,
+                        &runtime,
+                        &environment,
+                        &known,
+                        &room,
+                        key,
+                        restore_keys,
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => Some(resolved),
+                        Err(why) => {
+                            failure = Some(why);
+                            None
+                        }
+                    }
+                }
+                BuiltIn::CacheSave { key, paths } if taken => {
+                    match eval_cache_inputs(
+                        run.workspace,
+                        action,
+                        &runtime,
+                        &environment,
+                        &known,
+                        &room,
+                        key,
+                        &[],
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => Some(resolved),
+                        Err(why) => {
+                            failure = Some(why);
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
             // Read before anything is done with it: what is too long is not kept.
             let with = match &action.does {
                 _ if !taken => None,
@@ -2053,7 +2192,10 @@ impl BuiltInRun {
                 BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
                     Some((filled(name), paths_of(paths)))
                 }
-                BuiltIn::Download { .. } | BuiltIn::Decided { .. } => None,
+                BuiltIn::CacheRestore { .. }
+                | BuiltIn::CacheSave { .. }
+                | BuiltIn::Download { .. }
+                | BuiltIn::Decided { .. } => None,
             };
             let wanted = match &action.does {
                 BuiltIn::Download {
@@ -2090,16 +2232,23 @@ impl BuiltInRun {
             }
             let with = with.filter(|_| failure.is_none());
             let wanted = wanted.filter(|_| failure.is_none());
+            let versioned_cache = versioned_cache.filter(|_| failure.is_none());
             // The server refuses the same before the job starts, unless it takes a
             // step to tell.
-            let usable = match (&action.does, &with) {
-                (BuiltIn::Artifact { .. } | BuiltIn::Upload { .. }, Some((name, paths))) => {
+            let usable = match (&action.does, &with, &versioned_cache) {
+                (BuiltIn::Artifact { .. } | BuiltIn::Upload { .. }, Some((name, paths)), _) => {
                     check_actions_artifact(name, paths)
                 }
-                (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),
+                (BuiltIn::Cache { .. }, Some((key, paths)), _) => check_cache(key, paths),
+                (
+                    BuiltIn::CacheRestore { .. } | BuiltIn::CacheSave { .. },
+                    _,
+                    Some((key, restore_keys, paths)),
+                ) => check_actions_cache(key, restore_keys, paths),
                 _ => Ok(()),
             };
             let with = with.filter(|_| usable.is_ok());
+            let versioned_cache = versioned_cache.filter(|_| usable.is_ok());
             failure = failure.or(usable.err());
             if let (
                 BuiltIn::Upload {
@@ -2137,6 +2286,103 @@ impl BuiltInRun {
                     Err(why) => failure = Some(why),
                 }
             }
+            if let (
+                BuiltIn::CacheRestore {
+                    save_on_success,
+                    fail_on_cache_miss,
+                    lookup_only,
+                    ..
+                },
+                Some((key, restore_keys, paths)),
+            ) = (&action.does, versioned_cache.as_ref())
+            {
+                outputs.insert("cache-primary-key".to_owned(), key.clone());
+                let restored = match run.support.caches {
+                    Some(caches) => {
+                        caches
+                            .restore_versioned(key, restore_keys, paths, *lookup_only)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                match restored {
+                    Ok(Some(CacheRestoreOutcome {
+                        exact: true,
+                        matched_key,
+                    })) => {
+                        outputs.insert("cache-hit".to_owned(), "true".to_owned());
+                        outputs.insert("cache-matched-key".to_owned(), matched_key.clone());
+                        if *lookup_only {
+                            self.say(
+                                action,
+                                &format!("found cache for key '{matched_key}' (lookup-only)"),
+                            );
+                        } else {
+                            self.say(action, &format!("restored cache for key '{matched_key}'"));
+                        }
+                    }
+                    Ok(Some(CacheRestoreOutcome {
+                        exact: false,
+                        matched_key,
+                    })) => {
+                        outputs.insert("cache-hit".to_owned(), "false".to_owned());
+                        outputs.insert("cache-matched-key".to_owned(), matched_key.clone());
+                        if *lookup_only {
+                            self.say(
+                                action,
+                                &format!(
+                                    "found cache from restore-key '{matched_key}' (lookup-only)"
+                                ),
+                            );
+                        } else {
+                            self.say(
+                                action,
+                                &format!("restored cache from restore-key '{matched_key}'"),
+                            );
+                            if *save_on_success {
+                                self.taken.caches.push((key.clone(), paths.clone()));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if *fail_on_cache_miss {
+                            failure = Some(format!("no cache found for key '{key}'"));
+                        } else {
+                            self.say(action, &format!("cache miss for key '{key}'"));
+                            if *save_on_success && !*lookup_only {
+                                self.taken.caches.push((key.clone(), paths.clone()));
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        if *fail_on_cache_miss {
+                            failure = Some(format!("the cache was not restored: {reason}"));
+                        } else {
+                            self.say(action, &format!("the cache was not restored: {reason}"));
+                            if *save_on_success && !*lookup_only {
+                                self.taken.caches.push((key.clone(), paths.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            if let (BuiltIn::CacheSave { .. }, Some((key, _, paths))) =
+                (&action.does, versioned_cache.as_ref())
+            {
+                let saved = match run.support.caches {
+                    Some(caches) => caches.save_versioned(key, paths).await,
+                    None => Err("this runner saves no caches in-step".to_owned()),
+                };
+                match saved {
+                    Ok(true) => self.say(action, &format!("saved cache for key '{key}'")),
+                    Ok(false) => {
+                        self.say(action, &format!("nothing to save for cache key '{key}'"))
+                    }
+                    Err(reason) => {
+                        failure = Some(format!("the cache '{key}' was not saved: {reason}"));
+                    }
+                }
+            }
             if let Some(reason) = &failure {
                 self.say(action, &format!("failed: {reason}"));
                 self.failed = true;
@@ -2171,7 +2417,10 @@ impl BuiltInRun {
                 BuiltIn::Artifact { .. } => {
                     self.taken.artifact = with.or(self.taken.artifact.take());
                 }
-                BuiltIn::Upload { .. } | BuiltIn::Download { .. } => {}
+                BuiltIn::CacheRestore { .. }
+                | BuiltIn::CacheSave { .. }
+                | BuiltIn::Upload { .. }
+                | BuiltIn::Download { .. } => {}
                 BuiltIn::Decided { cache, .. } => found = *cache && run.support.cache_was_there,
             }
             let Some(id) = &action.id else {
@@ -2285,12 +2534,164 @@ enum NotTaken {
     Unreadable(String),
 }
 
+/// Evaluate a step condition, offloading `hashFiles(...)` to a blocking worker
+/// bounded by [`crate::packing::StopOnDrop`] when the condition calls it.
+async fn eval_step_condition_async(
+    condition: &str,
+    context: &HashMap<String, String>,
+    status: StepStatus,
+    workspace: &Path,
+) -> anyhow::Result<bool> {
+    if !calls_hash_files(condition) {
+        return evaluate_step_condition(condition, context, status);
+    }
+    let condition = condition.to_owned();
+    let context = context.clone();
+    let workspace = workspace.to_path_buf();
+    let stopping = crate::packing::StopOnDrop::default();
+    let stop = stopping.stop();
+    tokio::task::spawn_blocking(move || {
+        evaluate_step_condition_with_workspace(
+            &condition,
+            &context,
+            status,
+            Some(&workspace),
+            &stop,
+        )
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("step condition task failed: {error}"))?
+}
+
+/// Resolve `key`, `restore-keys`, and `path` templates for a protocol-12
+/// `actions/cache` / `actions/cache/restore` / `actions/cache/save` step,
+/// supporting `${{ runner.os }}`, `${{ hashFiles(...) }}`, `${{ env.* }}`,
+/// `${{ steps.* }}`, `${{ needs.* }}`, `${{ matrix.* }}`, and `$VAR` / `${VAR}`.
+#[allow(clippy::too_many_arguments)]
+async fn eval_cache_inputs(
+    workspace: &Path,
+    action: &BuiltInAction,
+    runtime: &RuntimeContext<'_>,
+    environment: &StepEnvironment,
+    known: &[(String, String)],
+    room: &Room,
+    key_template: &str,
+    restore_key_templates: &[String],
+    path_templates: &[String],
+) -> Result<(String, Vec<String>, Vec<String>), String> {
+    let mut context = step_condition_context(&environment.env);
+    context.extend(runtime.condition_entries());
+    for (name, value) in &action.matrix {
+        context.insert(format!("matrix.{name}"), value.clone());
+    }
+    let own = known
+        .iter()
+        .filter(|(name, _)| action.env.contains_key(name));
+    let given = environment
+        .placeholders
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()));
+    let key_vars: Vec<(String, String)> = own.cloned().chain(given).collect();
+    let path_placeholders = environment.placeholders.clone();
+
+    let ws = workspace.to_path_buf();
+    let key_tpl = key_template.to_owned();
+    let rk_tpls = restore_key_templates.to_vec();
+    let p_tpls = path_templates.to_vec();
+    let stopping = crate::packing::StopOnDrop::default();
+    let stop = stopping.stop();
+
+    let (key, restore_keys, paths) = tokio::task::spawn_blocking(move || {
+        let mut calls_left = crate::hash_files::MAX_HASH_CALLS_PER_STEP;
+        let eval_text =
+            |tpl: &str, is_key: bool, calls_left: &mut usize| -> Result<String, String> {
+                let mut out = String::with_capacity(tpl.len());
+                let mut rest = tpl;
+                while let Some(open) = rest.find("${{") {
+                    let literal = &rest[..open];
+                    if !literal.is_empty() {
+                        if is_key {
+                            out.push_str(&crate::cache_key::fill_cache_key(literal, &key_vars));
+                        } else {
+                            let local_room = Room::new();
+                            let expanded =
+                                expand_placeholders(literal, &path_placeholders, &local_room);
+                            if let Some(refused) = local_room.refusal() {
+                                return Err(refused);
+                            }
+                            out.push_str(&expanded);
+                        }
+                    }
+                    let after_open = &rest[open + 3..];
+                    let Some(close) = end_of_expression(after_open) else {
+                        return Err("unterminated `${{` expression in cache input".to_owned());
+                    };
+                    let expr = after_open[..close].trim();
+                    let value =
+                        evaluate_step_text_with_workspace(expr, &context, &ws, &stop, calls_left)
+                            .map_err(|error| format!("{error:#}"))?;
+                    out.push_str(&value);
+                    rest = &after_open[close + 2..];
+                }
+                if !rest.is_empty() {
+                    if is_key {
+                        out.push_str(&crate::cache_key::fill_cache_key(rest, &key_vars));
+                    } else {
+                        let local_room = Room::new();
+                        let expanded = expand_placeholders(rest, &path_placeholders, &local_room);
+                        if let Some(refused) = local_room.refusal() {
+                            return Err(refused);
+                        }
+                        out.push_str(&expanded);
+                    }
+                }
+                Ok(out)
+            };
+
+        let key = eval_text(&key_tpl, true, &mut calls_left)?
+            .trim()
+            .to_owned();
+        let mut restore_keys = Vec::new();
+        for tpl in &rk_tpls {
+            let evaluated = eval_text(tpl, true, &mut calls_left)?;
+            for line in evaluated.split(['\n', '\r']) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    restore_keys.push(trimmed.to_owned());
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for tpl in &p_tpls {
+            let evaluated = eval_text(tpl, false, &mut calls_left)?;
+            for line in evaluated.split(['\n', '\r']) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    paths.push(trimmed.to_owned());
+                }
+            }
+        }
+        Ok::<_, String>((key, restore_keys, paths))
+    })
+    .await
+    .map_err(|error| format!("cache input evaluation task failed: {error}"))??;
+
+    let key = room.admit("key", key);
+    let restore_keys = restore_keys
+        .into_iter()
+        .map(|rk| room.admit("restore-keys", rk))
+        .collect();
+    let paths = paths.into_iter().map(|p| room.admit("path", p)).collect();
+    Ok((key, restore_keys, paths))
+}
+
 /// Whether the `if:` of `action` holds where it stands.
-fn takes(
+async fn takes(
     action: &BuiltInAction,
     runtime: &RuntimeContext<'_>,
     environment: &[(String, String)],
     status: StepStatus,
+    workspace: &Path,
 ) -> Result<(), NotTaken> {
     let condition = &action.condition;
     let mut context = step_condition_context(environment);
@@ -2298,15 +2699,19 @@ fn takes(
     for (name, value) in &action.matrix {
         context.insert(format!("matrix.{name}"), value.clone());
     }
-    match evaluate_step_condition(condition, &context, status) {
+    match eval_step_condition_async(condition, &context, status, workspace).await {
         Ok(true) => Ok(()),
         Ok(false) if status.failed => Err(NotTaken::Skipped(
             "was skipped: a step before it failed".to_owned(),
         )),
         Ok(false) => {
-            let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
-                evaluate_step_condition(condition, context, status)
-            });
+            let hint = if calls_hash_files(condition) {
+                None
+            } else {
+                crate::ci_condition::matrix_type_hint(condition, &context, |context| {
+                    evaluate_step_condition(condition, context, status)
+                })
+            };
             let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
             Err(NotTaken::Skipped(format!(
                 "was skipped: its if: {condition} is false{hint}"
@@ -2717,6 +3122,10 @@ fn step_environment(
     let mut visible = carried_env.iter().cloned().collect::<BTreeMap<_, _>>();
     visible.extend(job_env.clone());
     visible.insert(DOLLAR_PLACEHOLDER.into(), "$".into());
+    visible.insert(
+        "RUNNER_OS".into(),
+        runner_os_for_backend(&run.backend).into(),
+    );
     // A composite action's step reads its directory in `env:` as well as in
     // `run:` — `${{ github.action_path }}` became this variable.
     if let Some(action) = &step.action {
@@ -2762,6 +3171,10 @@ fn step_environment(
     env.insert("RUNNER_TEMP".into(), paths.temp.clone());
     env.insert("GITHUB_ACTIONS".into(), "true".into());
     github_context_variables(&mut env);
+    env.insert(
+        "RUNNER_OS".into(),
+        runner_os_for_backend(&run.backend).into(),
+    );
     if run.support.tool_cache.is_some() {
         let cache = match run.backend {
             StepBackend::Local => run
@@ -6711,5 +7124,286 @@ mod services_docker_tests {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         assert_removed(&volumes);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cache_protocol_12_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeCaches {
+        #[allow(clippy::type_complexity)]
+        restores: Mutex<Vec<(String, Vec<String>, Vec<String>, bool)>>,
+        saves: Mutex<Vec<(String, Vec<String>)>>,
+        reply: Mutex<Vec<Result<Option<CacheRestoreOutcome>, String>>>,
+    }
+
+    impl FakeCaches {
+        fn new(replies: Vec<Result<Option<CacheRestoreOutcome>, String>>) -> Self {
+            Self {
+                restores: Mutex::new(Vec::new()),
+                saves: Mutex::new(Vec::new()),
+                reply: Mutex::new(replies.into_iter().rev().collect()),
+            }
+        }
+    }
+
+    impl BuiltInCaches for FakeCaches {
+        fn restore<'a>(&'a self, _key: &'a str, _paths: &'a [String]) -> CacheAnswer<'a, bool> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn restore_versioned<'a>(
+            &'a self,
+            key: &'a str,
+            restore_keys: &'a [String],
+            paths: &'a [String],
+            lookup_only: bool,
+        ) -> CacheAnswer<'a, Option<CacheRestoreOutcome>> {
+            self.restores.lock().unwrap().push((
+                key.to_owned(),
+                restore_keys.to_vec(),
+                paths.to_vec(),
+                lookup_only,
+            ));
+            let next = self.reply.lock().unwrap().pop().unwrap_or(Ok(None));
+            Box::pin(async move { next })
+        }
+
+        fn save_versioned<'a>(
+            &'a self,
+            key: &'a str,
+            paths: &'a [String],
+        ) -> CacheAnswer<'a, bool> {
+            self.saves
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), paths.to_vec()));
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    fn run_step(name: &str, run: &str, condition: Option<&str>) -> StepSpec {
+        StepSpec {
+            name: name.into(),
+            id: None,
+            run: run.into(),
+            shell: Some("sh".into()),
+            working_directory: None,
+            env: BTreeMap::new(),
+            continue_on_error: false,
+            timeout_minutes: None,
+            condition: condition.map(str::to_owned),
+            secrets: BTreeSet::new(),
+            action: None,
+            reads_env: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_cache_restore_save_and_step_hash_files_work() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("Cargo.lock"), b"lock-1").unwrap();
+        let expected_hash = crate::hash_files::hash_files(
+            ws.path(),
+            &["**/Cargo.lock".into()],
+            &crate::packing::Stop::default(),
+        )
+        .unwrap();
+
+        let caches = FakeCaches::new(vec![
+            // First cache: prefix hit -> cache-hit=false, queued for post-job save.
+            Ok(Some(CacheRestoreOutcome {
+                exact: false,
+                matched_key: "Linux-cargo-old".into(),
+            })),
+            // Second cache: exact hit -> cache-hit=true, NOT queued for post-job save.
+            Ok(Some(CacheRestoreOutcome {
+                exact: true,
+                matched_key: format!("{}-empty-", host_runner_os()),
+            })),
+        ]);
+        let built_in = vec![
+            BuiltInAction {
+                after: 0,
+                id: Some("c1".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}".into(),
+                    restore_keys: vec!["${{ runner.os }}-cargo-".into()],
+                    paths: vec!["target".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+            },
+            BuiltInAction {
+                after: 0,
+                id: Some("c2".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    // Empty hashFiles match still leaves a valid non-empty key (`Linux-empty-`).
+                    key: "${{ runner.os }}-empty-${{ hashFiles('**/missing.lock') }}".into(),
+                    restore_keys: vec![],
+                    paths: vec!["dist".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+            },
+            BuiltInAction {
+                after: 1,
+                id: Some("save1".into()),
+                uses: "actions/cache/save@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheSave {
+                    key: "${{ steps.c1.outputs.cache-primary-key }}".into(),
+                    paths: vec!["target".into()],
+                },
+                answered_before: false,
+            },
+        ];
+        let steps = vec![
+            run_step(
+                "Check outputs and hashFiles if",
+                "echo hit1=${{ steps.c1.outputs.cache-hit }} matched1=${{ steps.c1.outputs.cache-matched-key }} hit2=${{ steps.c2.outputs.cache-hit }}",
+                Some("hashFiles('**/Cargo.lock') != '' && runner.os != ''"),
+            ),
+            run_step(
+                "Skipped when hashFiles empty",
+                "echo should-not-run",
+                Some("hashFiles('**/missing.lock') != ''"),
+            ),
+        ];
+        let env = vec![
+            ("CI".into(), "true".into()),
+            ("CI_REF".into(), "refs/heads/main".into()),
+            ("CI_EVENT".into(), "push".into()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        ];
+        let mask = LogMask::new(&[]);
+        let result = run_job_steps(
+            &steps,
+            &env,
+            ws.path(),
+            None,
+            None,
+            &mask,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            JobSupport {
+                built_in: &built_in,
+                caches: Some(&caches),
+                ..JobSupport::default()
+            },
+            &mut Silent,
+        )
+        .await;
+        assert_eq!(result.exit_code, 0, "{}", result.log);
+        assert!(
+            result
+                .log
+                .contains("hit1=false matched1=Linux-cargo-old hit2=true"),
+            "{}",
+            result.log
+        );
+        assert!(!result.log.contains("should-not-run"), "{}", result.log);
+        let expected_key = format!("{}-cargo-{expected_hash}", host_runner_os());
+        // Only c1 (prefix hit) is queued for post-job save; c2 (exact hit) is not.
+        assert_eq!(
+            result.taken.caches,
+            vec![(expected_key.clone(), vec!["target".to_owned()])]
+        );
+        // actions/cache/save ran in-step with steps.c1.outputs.cache-primary-key.
+        assert_eq!(
+            *caches.saves.lock().unwrap(),
+            vec![(expected_key, vec!["target".to_owned()])]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_key_after_substitution_and_fail_on_cache_miss_fail_step() {
+        let ws = tempfile::tempdir().unwrap();
+        let caches = FakeCaches::new(vec![Ok(None)]);
+        let built_in = vec![
+            BuiltInAction {
+                after: 0,
+                id: Some("empty_key".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "${{ hashFiles('**/missing.lock') }}".into(),
+                    restore_keys: vec![],
+                    paths: vec!["target".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+            },
+            BuiltInAction {
+                after: 0,
+                id: Some("strict_miss".into()),
+                uses: "actions/cache/restore@v4".into(),
+                condition: "always()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "strict-key".into(),
+                    restore_keys: vec![],
+                    paths: vec!["target".into()],
+                    save_on_success: false,
+                    fail_on_cache_miss: true,
+                    lookup_only: false,
+                },
+                answered_before: false,
+            },
+        ];
+        let env = vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())];
+        let mask = LogMask::new(&[]);
+        let result = run_job_steps(
+            &[],
+            &env,
+            ws.path(),
+            None,
+            None,
+            &mask,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            JobSupport {
+                built_in: &built_in,
+                caches: Some(&caches),
+                ..JobSupport::default()
+            },
+            &mut Silent,
+        )
+        .await;
+        assert_ne!(result.exit_code, 0, "{}", result.log);
+        assert!(
+            result.log.contains("cache key must contain 1-512 bytes"),
+            "{}",
+            result.log
+        );
+        assert!(
+            result.log.contains("no cache found for key 'strict-key'"),
+            "{}",
+            result.log
+        );
+        assert!(result.taken.caches.is_empty());
     }
 }

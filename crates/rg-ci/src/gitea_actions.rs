@@ -34,8 +34,8 @@ use indexmap::IndexMap;
 
 use crate::config::{
     ActionExpression, ActionJobTemplates, ActionPlace, ActionTemplate, ActionTemplatePart,
-    ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction,
-    DownloadActionSpec, JobConfig, UploadActionOptions, VariantAction,
+    ArtifactsConfig, AtRunTime, CacheActionSpec, CacheConfig, CiConfig, ConcurrencyConfig,
+    DecidedAction, DownloadActionSpec, JobConfig, UploadActionOptions, VariantAction,
 };
 
 /// A parsed Gitea Actions workflow file.
@@ -2056,14 +2056,17 @@ impl From<String> for GiteaConcurrency {
 /// different branch ran green against the pipeline's commit.
 const CHECKOUT_INPUTS: &[&str] = &["fetch-depth"];
 
-/// The `with:` inputs `actions/cache` is translated from.
-///
-/// `build_job_script` reads these two into a [`CacheConfig`]. The rest change
-/// behaviour that Plombir Git's cache does not implement — `restore-keys` turns a
-/// miss into a fallback hit, `fail-on-cache-miss` turns a miss into a job
-/// failure, `lookup-only` skips the restore — so accepting them would report the
-/// opposite of what the workflow asked for.
-const CACHE_INPUTS: &[&str] = &["path", "key"];
+/// The `with:` inputs `actions/cache` and `actions/cache/restore` are translated from.
+const CACHE_INPUTS: &[&str] = &[
+    "path",
+    "key",
+    "restore-keys",
+    "fail-on-cache-miss",
+    "lookup-only",
+];
+
+/// The `with:` inputs `actions/cache/save` is translated from.
+const CACHE_SAVE_INPUTS: &[&str] = &["path", "key"];
 
 /// The `with:` inputs `actions/upload-artifact` is translated from.
 const UPLOAD_ARTIFACT_INPUTS: &[&str] = &[
@@ -2096,6 +2099,8 @@ const DEFAULT_ARTIFACT_NAME: &str = "artifact";
 const SUPPORTED_ACTIONS: &[&str] = &[
     "actions/checkout@",
     "actions/cache@",
+    "actions/cache/restore@",
+    "actions/cache/save@",
     "actions/upload-artifact@",
     "actions/download-artifact@",
 ];
@@ -2118,8 +2123,10 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
     };
     let supported = if uses.starts_with("actions/checkout") {
         CHECKOUT_INPUTS
-    } else if uses.starts_with("actions/cache@") {
+    } else if is_cache_combined(uses) || is_cache_restore(uses) {
         CACHE_INPUTS
+    } else if is_cache_save(uses) {
+        CACHE_SAVE_INPUTS
     } else if is_upload(uses) {
         UPLOAD_ARTIFACT_INPUTS
     } else if is_download(uses) {
@@ -2322,7 +2329,57 @@ fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaSte
     errors
 }
 
-const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
+fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> Vec<String> {
+    let Some(uses) = step.uses.as_deref().filter(|uses| is_cache(uses)) else {
+        return Vec::new();
+    };
+    let prefix = format!("{job_name}: step {} {uses}", index + 1);
+    let mut errors = Vec::new();
+    if is_cache_combined(uses) || is_cache_restore(uses) {
+        if let Some(value) = step.with.get("fail-on-cache-miss") {
+            if let Err(err) = parse_bool_action_input("fail-on-cache-miss", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("lookup-only") {
+            if let Err(err) = parse_bool_action_input("lookup-only", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(restore_keys) = step.with.get("restore-keys") {
+            let lines: Vec<&str> = restore_keys
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.len() > rg_process::kept_files::MAX_RESTORE_KEYS {
+                errors.push(format!(
+                    "{prefix} input 'restore-keys': accepts at most {} prefixes, got {}",
+                    rg_process::kept_files::MAX_RESTORE_KEYS,
+                    lines.len()
+                ));
+            }
+            for line in lines {
+                if !line.contains("${{") && !line.contains('$') {
+                    if let Err(err) = rg_process::kept_files::check_actions_cache_key(line) {
+                        errors.push(format!("{prefix} input 'restore-keys': {err}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(key) = step.with.get("key") {
+        let trimmed = key.trim();
+        if !trimmed.contains("${{") && !trimmed.contains('$') {
+            if let Err(err) = rg_process::kept_files::check_actions_cache_key(trimmed) {
+                errors.push(format!("{prefix} input 'key': {err}"));
+            }
+        }
+    }
+    errors
+}
+
+const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 10] = [
     ("github.ref", "${CI_REF}"),
     ("github.ref_name", "${CI_REF_NAME}"),
     ("github.sha", "${CI_SHA}"),
@@ -2336,6 +2393,8 @@ const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
     // `pull_request` run, `''` for any other (`rg_core::ci::pull_request_refs`).
     ("github.head_ref", "${CI_HEAD_REF}"),
     ("github.base_ref", "${CI_BASE_REF}"),
+    // Runner OS (`Linux`, `macOS`, or `Windows`), set by both runners.
+    ("runner.os", "${RUNNER_OS}"),
 ];
 
 /// The job variable `${{ github.event.inputs.<name> }}` reads in a text field:
@@ -2404,6 +2463,33 @@ fn unsupported_run_expressions(input: &str) -> Vec<String> {
         .into_iter()
         .filter(|expression| !supported_run_expression(expression))
         .collect()
+}
+
+/// Whether `expression` is supported inside an `actions/cache*` input (`key`,
+/// `restore-keys`, `path`): everything [`supported_run_expression`] accepts
+/// plus runner-evaluated expressions such as `hashFiles(...)`, `runner.os`,
+/// `format(...)`, etc.
+fn supported_cache_expression(expression: &str) -> bool {
+    supported_run_expression(expression)
+        || rg_process::ci_condition::validate_step_text_expression(expression, |name| {
+            supported_run_expression(name)
+        })
+        .is_ok()
+}
+
+fn unsupported_cache_expressions(input: &str) -> Vec<String> {
+    workflow_expressions(input)
+        .into_iter()
+        .filter(|expression| !supported_cache_expression(expression))
+        .collect()
+}
+
+fn text_needs_runner_cache_eval(input: &str) -> bool {
+    workflow_expressions(input).iter().any(|expr| {
+        rg_process::ci_condition::calls_hash_files(expr)
+            || rg_process::ci_condition::reads_runner_os(expr)
+            || !supported_run_expression(expr)
+    })
 }
 
 fn job_field_expression(key: &str) -> Option<ActionExpression> {
@@ -2525,6 +2611,7 @@ fn split_action_template_list(
 /// site instead.
 fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
     let mut unsupported = Vec::new();
+    let mut cache_unsupported = Vec::new();
     let mut inspect = |site: String, value: &str| {
         unsupported.extend(
             unsupported_run_expressions(value)
@@ -2592,12 +2679,34 @@ fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
             if let Some(directory) = &step.working_directory {
                 inspect(format!("{site} working-directory"), directory);
             }
+            let is_cache_step = step.uses.as_deref().is_some_and(is_cache);
             if let Some(key) = step.with.get("key") {
-                inspect(format!("{site} with.key"), key);
+                if is_cache_step {
+                    cache_unsupported.extend(
+                        unsupported_cache_expressions(key)
+                            .into_iter()
+                            .map(|expression| format!("{site} with.key expression `{expression}`")),
+                    );
+                } else {
+                    inspect(format!("{site} with.key"), key);
+                }
+            }
+            if is_cache_step {
+                if let Some(restore_keys) = step.with.get("restore-keys") {
+                    cache_unsupported.extend(
+                        unsupported_cache_expressions(restore_keys)
+                            .into_iter()
+                            .map(|expression| {
+                                format!("{site} with.restore-keys expression `{expression}`")
+                            }),
+                    );
+                }
             }
         }
     }
 
+    drop(inspect);
+    unsupported.extend(cache_unsupported);
     unsupported
 }
 
@@ -3244,12 +3353,23 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
                      write `name=value` to $GITHUB_OUTPUT instead"
                 ));
             }
+            let is_cache_step = step.uses.as_deref().is_some_and(is_cache);
             if step.uses.is_some() {
                 for (input, value) in &step.with {
+                    if is_cache_step && matches!(input.as_str(), "key" | "restore-keys" | "path") {
+                        continue;
+                    }
                     nowhere(format!("{site} with.{input}"), value, &mut problems);
                 }
             }
             let mut texts = Vec::new();
+            if is_cache_step {
+                for input in ["key", "restore-keys", "path"] {
+                    if let Some(value) = step.with.get(input) {
+                        texts.push((format!("with.{input}"), keys(value)));
+                    }
+                }
+            }
             if let Some(run) = &step.run {
                 texts.push(("run".to_string(), keys(run)));
             }
@@ -3353,7 +3473,7 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
 fn read_in_a_url(key: &str) -> bool {
     GITHUB_RUN_EXPRESSIONS
         .iter()
-        .any(|(supported, _)| key == *supported)
+        .any(|(supported, _)| key == *supported && *supported != "runner.os")
         || ["env", "matrix", "inputs", "github.event.inputs"]
             .iter()
             .any(|context| context_member(key, context).is_some())
@@ -3436,7 +3556,7 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
             } else {
                 &[]
             };
-            let allows_workspace = is_upload(uses) || is_download(uses);
+            let allows_workspace = is_upload(uses) || is_download(uses) || is_cache(uses);
             for input in inputs {
                 let Some(value) = step.with.get(*input) else {
                     continue;
@@ -3450,7 +3570,13 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
                     } else {
                         line.to_owned()
                     };
-                    if let Some(template) = compile_action_template(&normalized) {
+                    if is_cache(uses) {
+                        step_fields.extend(
+                            unsupported_cache_expressions(&normalized)
+                                .into_iter()
+                                .map(|expression| format!("{site} expression `{expression}`")),
+                        );
+                    } else if let Some(template) = compile_action_template(&normalized) {
                         step_fields.extend(
                             template
                                 .unsupported_expressions()
@@ -4434,11 +4560,26 @@ impl GiteaWorkflow {
         // ran green against a tree that had neither. Same for `actions/cache`,
         // where only `path` and `key` are read.
         unsupported.extend(self.jobs.iter().flat_map(|(job_name, job)| {
-            job.steps.iter().enumerate().flat_map(move |(index, step)| {
-                unsupported_action_inputs(job_name, index, step)
-                    .into_iter()
-                    .chain(validate_artifact_action_inputs(job_name, index, step))
-            })
+            let cache_count = job
+                .steps
+                .iter()
+                .filter(|step| step.uses.as_deref().is_some_and(is_cache))
+                .count();
+            let too_many_caches = (cache_count > rg_process::kept_files::MAX_CACHE_ACTIONS_PER_JOB)
+                .then(|| {
+                    format!(
+                        "{job_name}: at most {} cache actions are allowed per job, got {cache_count}",
+                        rg_process::kept_files::MAX_CACHE_ACTIONS_PER_JOB
+                    )
+                });
+            too_many_caches.into_iter().chain(
+                job.steps.iter().enumerate().flat_map(move |(index, step)| {
+                    unsupported_action_inputs(job_name, index, step)
+                        .into_iter()
+                        .chain(validate_artifact_action_inputs(job_name, index, step))
+                        .chain(validate_cache_action_inputs(job_name, index, step))
+                }),
+            )
         }));
         unsupported.extend(unsupported_service_declarations(self));
         unsupported.extend(uses_of_a_reserved_mark(self));
@@ -5186,6 +5327,63 @@ impl GiteaWorkflow {
                 .filter(|(_, step)| step.uses.as_deref().is_some_and(is_upload))
                 .any(upload_needs_protocol_11);
 
+        // Whether this job needs runner protocol 12 (`BuiltIn::CacheRestore` /
+        // `BuiltIn::CacheSave`) instead of the legacy single `pipeline_jobs.cache`
+        // / `BuiltIn::Cache` that pre-12 runners still execute.
+        let cache_count = job
+            .steps
+            .iter()
+            .filter(|step| step.uses.as_deref().is_some_and(is_cache))
+            .count();
+        let cache_output_is_read = |id: &str, output: &str| {
+            let needle = format!("steps.{id}.outputs.{output}").to_ascii_lowercase();
+            let matches_text = |text: &str| text.to_ascii_lowercase().contains(&needle);
+            job.outputs.values().any(|v| matches_text(v))
+                || job.steps.iter().any(|s| {
+                    s.run.as_deref().is_some_and(matches_text)
+                        || s.condition.as_deref().is_some_and(matches_text)
+                        || s.env.values().any(|v| matches_text(v))
+                        || s.working_directory.as_deref().is_some_and(matches_text)
+                        || s.with.values().any(|v| matches_text(v))
+                })
+        };
+        let cache_needs_protocol_12 = |step: &GiteaStep| {
+            let uses = step.uses.as_deref().unwrap_or_default();
+            if is_cache_restore(uses) || is_cache_save(uses) {
+                return true;
+            }
+            let has_restore_keys = step
+                .with
+                .get("restore-keys")
+                .is_some_and(|v| !v.trim().is_empty());
+            let fail_on_miss = step
+                .with
+                .get("fail-on-cache-miss")
+                .and_then(|v| parse_bool_action_input("fail-on-cache-miss", v).ok())
+                .unwrap_or(false);
+            let lookup_only = step
+                .with
+                .get("lookup-only")
+                .and_then(|v| parse_bool_action_input("lookup-only", v).ok())
+                .unwrap_or(false);
+            let uses_runner_eval = ["key", "restore-keys", "path"].iter().any(|field| {
+                step.with
+                    .get(*field)
+                    .is_some_and(|v| text_needs_runner_cache_eval(v))
+            });
+            let reads_new_outputs = step.id.as_deref().is_some_and(|id| {
+                cache_output_is_read(id, "cache-matched-key")
+                    || cache_output_is_read(id, "cache-primary-key")
+            });
+            has_restore_keys || fail_on_miss || lookup_only || uses_runner_eval || reads_new_outputs
+        };
+        let use_protocol_12_caches = cache_count > 1
+            || job
+                .steps
+                .iter()
+                .filter(|step| step.uses.as_deref().is_some_and(is_cache))
+                .any(cache_needs_protocol_12);
+
         // Process steps
         let mut has_checkout = false;
         let default_working_directory = job
@@ -5248,8 +5446,14 @@ impl GiteaWorkflow {
             let is_p11_artifact = step.uses.as_deref().is_some_and(|uses| {
                 is_download(uses) || (use_protocol_11_artifacts && is_upload(uses))
             });
-            let waits =
-                is_p11_artifact || (step.uses.is_some() && env.waits_for_the_steps(step, &steps));
+            let is_p12_cache = step.uses.as_deref().is_some_and(|uses| {
+                is_cache_restore(uses)
+                    || is_cache_save(uses)
+                    || (use_protocol_12_caches && is_cache_combined(uses))
+            });
+            let waits = is_p11_artifact
+                || is_p12_cache
+                || (step.uses.is_some() && env.waits_for_the_steps(step, &steps));
             let at_run_time = waits || env.reads_what_a_step_may_write(step, &steps);
             let place = ActionPlace {
                 after: steps.len(),
@@ -5301,32 +5505,41 @@ impl GiteaWorkflow {
                 }
                 if is_cache(uses) {
                     if let (Some(path), Some(key)) = (step.with.get("path"), step.with.get("key")) {
-                        // The key reaches both runners' `cache_spec`, which
-                        // expands it against the job's variables; the paths
-                        // reach no shell, so they are rendered per matrix
-                        // variant (`ActionJobTemplates::cache_paths`).
-                        let paths = action_field_lines(path, env, &step.env);
-                        let taken = CacheConfig {
-                            key: env.substitute(key, Some(&step.env), false),
-                            paths,
-                        };
-                        if let Some(action) = of_a_variant {
-                            let (taken, cache_paths) = split_cache(taken);
-                            variant_actions.push(VariantAction {
-                                cache: Some(taken),
-                                cache_paths,
-                                ..action
-                            });
+                        if use_protocol_12_caches {
+                            if let Some(action) = of_a_variant {
+                                let spec = env.cache_action_spec(step, uses);
+                                variant_actions.push(VariantAction {
+                                    cache_action: Some(spec),
+                                    ..action
+                                });
+                            }
                         } else {
-                            // The job's last cache is the one it has.
-                            variant_actions.retain(|action| action.cache.is_none());
-                            cache = Some(taken);
+                            // The key reaches both runners' `cache_spec`, which
+                            // expands it against the job's variables; the paths
+                            // reach no shell, so they are rendered per matrix
+                            // variant (`ActionJobTemplates::cache_paths`).
+                            let paths = action_field_lines(path, env, &step.env);
+                            let taken = CacheConfig {
+                                key: env.substitute(key, Some(&step.env), false),
+                                paths,
+                            };
+                            if let Some(action) = of_a_variant {
+                                let (taken, cache_paths) = split_cache(taken);
+                                variant_actions.push(VariantAction {
+                                    cache: Some(taken),
+                                    cache_paths,
+                                    ..action
+                                });
+                            } else {
+                                // The job's last cache is the one it has.
+                                variant_actions.retain(|action| action.cache.is_none());
+                                cache = Some(taken);
+                            }
                         }
                     } else {
-                        script.push(
-                            "echo \"actions/cache requires both 'path' and 'key'\" >&2; exit 78"
-                                .into(),
-                        );
+                        script.push(format!(
+                            "echo \"{uses} requires both 'path' and 'key'\" >&2; exit 78"
+                        ));
                     }
                     continue;
                 }
@@ -7099,10 +7312,9 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
         ));
     }
     let after_a_failure = crate::condition::runs_after_failure(condition);
-    let runs_in_sequence = step
-        .uses
-        .as_deref()
-        .is_some_and(|uses| is_upload(uses) || is_download(uses));
+    let runs_in_sequence = step.uses.as_deref().is_some_and(|uses| {
+        is_upload(uses) || is_download(uses) || is_cache_restore(uses) || is_cache_save(uses)
+    });
     (step.uses.is_some() && !runs_in_sequence && after_a_failure).then(|| {
         format!(
             "step {} if: {condition} — a natively implemented action runs once, after a job that \
@@ -7547,14 +7759,11 @@ impl GiteaWorkflow {
                 {
                     filled_in(value).map_err(at)?;
                 }
-                // Read by the engine itself, but for the key of a cache, which
-                // both runners fill in.
-                let caches = step
-                    .uses
-                    .as_deref()
-                    .is_some_and(|uses| uses.starts_with("actions/cache@"));
+                // Read by the engine itself, but for the key / restore-keys of a
+                // cache, which both runners fill in.
+                let caches = step.uses.as_deref().is_some_and(is_cache);
                 for (name, value) in &mut step.with {
-                    if caches && name == "key" {
+                    if caches && matches!(name.as_str(), "key" | "restore-keys") {
                         cache_key(value).map_err(at)?;
                     } else {
                         text(value).map_err(at)?;
@@ -8743,7 +8952,7 @@ impl<'a> JobEnv<'a> {
             })
         };
         let condition = step.condition.as_deref().unwrap_or_default();
-        let fields = ["key", "name", "pattern", "path"]
+        let fields = ["key", "restore-keys", "name", "pattern", "path"]
             .into_iter()
             .filter_map(|field| step.with.get(field));
         let reads_one = names_in_condition(condition)
@@ -8825,7 +9034,7 @@ impl<'a> JobEnv<'a> {
             raw_path
                 .lines()
                 .map(|line| {
-                    let line = if upload {
+                    let line = if upload || cache {
                         strip_github_workspace_prefix(line)
                     } else {
                         line.trim().to_owned()
@@ -8911,6 +9120,92 @@ impl<'a> JobEnv<'a> {
             pattern,
             path,
             merge,
+        }
+    }
+
+    /// Encode `actions/cache`, `actions/cache/restore`, or `actions/cache/save`
+    /// inputs for runner protocol 12, preserving `${{ env.* }}`, `${{ steps.* }}`,
+    /// `${{ needs.* }}`, `${{ runner.os }}`, and `${{ hashFiles(...) }}`.
+    fn cache_action_spec(&self, step: &GiteaStep, uses: &str) -> CacheActionSpec {
+        let written = |text: &str, opened: bool| {
+            let read = step
+                .env
+                .values()
+                .map(String::as_str)
+                .chain([text])
+                .flat_map(workflow_expressions)
+                .filter_map(|name| Some(context_member(&name, "env")?.to_owned()))
+                .collect();
+            let unread = JobEnv {
+                inputs: &read,
+                values: HashMap::new(),
+                secrets: Default::default(),
+                budget: self.budget.clone(),
+            };
+            unread
+                .parts(text, Some(&step.env), opened)
+                .into_iter()
+                .map(|part| match part {
+                    TextPart::Text(text) if opened => {
+                        rg_process::ci_steps::seal_placeholders(&text)
+                    }
+                    TextPart::Text(text) => text,
+                    TextPart::Expression(key)
+                        if context_member(&key, "env").is_some()
+                            || key.eq_ignore_ascii_case("runner.os")
+                            || rg_process::ci_condition::calls_hash_files(&key) =>
+                    {
+                        format!("${{{{ {key} }}}}")
+                    }
+                    expression => references(&[expression], &self.secrets),
+                })
+                .collect::<String>()
+        };
+        let key = step
+            .with
+            .get("key")
+            .map(|v| written(v.trim(), false))
+            .unwrap_or_default();
+        let paths: Vec<String> = step
+            .with
+            .get("path")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .lines()
+            .map(strip_github_workspace_prefix)
+            .filter(|line| !line.is_empty())
+            .map(|line| written(&line, true))
+            .collect();
+        if is_cache_save(uses) {
+            return CacheActionSpec::Save { key, paths };
+        }
+        let restore_keys: Vec<String> = step
+            .with
+            .get("restore-keys")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| written(line, false))
+            .collect();
+        let fail_on_cache_miss = step
+            .with
+            .get("fail-on-cache-miss")
+            .and_then(|v| parse_bool_action_input("fail-on-cache-miss", v).ok())
+            .unwrap_or(false);
+        let lookup_only = step
+            .with
+            .get("lookup-only")
+            .and_then(|v| parse_bool_action_input("lookup-only", v).ok())
+            .unwrap_or(false);
+        CacheActionSpec::Restore {
+            key,
+            restore_keys,
+            paths,
+            save_on_success: is_cache_combined(uses),
+            fail_on_cache_miss,
+            lookup_only,
         }
     }
 
@@ -9150,8 +9445,20 @@ pub(crate) fn reads_variables(shell: Option<&str>) -> bool {
     !matches!(rg_process::ci_steps::Shell::parse(shell), Ok(shell) if !shell.reads_variables())
 }
 
-fn is_cache(uses: &str) -> bool {
+fn is_cache_combined(uses: &str) -> bool {
     uses.starts_with("actions/cache@")
+}
+
+fn is_cache_restore(uses: &str) -> bool {
+    uses.starts_with("actions/cache/restore@")
+}
+
+fn is_cache_save(uses: &str) -> bool {
+    uses.starts_with("actions/cache/save@")
+}
+
+fn is_cache(uses: &str) -> bool {
+    is_cache_combined(uses) || is_cache_restore(uses) || is_cache_save(uses)
 }
 
 fn is_upload(uses: &str) -> bool {
@@ -10808,9 +11115,9 @@ jobs:
             .expect("fetch-depth is met by the pipeline worktree");
     }
 
-    /// `actions/cache` reads `path` and `key`. `restore-keys` would turn a miss
-    /// into a fallback hit and `fail-on-cache-miss` would turn one into a job
-    /// failure — accepting them reports the opposite of what was asked.
+    /// `actions/cache` reads `path`, `key`, `restore-keys`, `fail-on-cache-miss`,
+    /// and `lookup-only`; unsupported inputs such as `enableCrossOsArchive` and
+    /// `save-always` are rejected by name.
     #[test]
     fn cache_inputs_beyond_path_and_key_are_rejected_by_name() {
         let yml = r#"
@@ -10823,8 +11130,8 @@ jobs:
         with:
           path: target
           key: build-${{ github.sha }}
-          restore-keys: build-
-          fail-on-cache-miss: true
+          enableCrossOsArchive: true
+          save-always: true
       - run: cargo build
 "#;
         let workflow = GiteaWorkflow::parse(yml).unwrap();
@@ -10832,28 +11139,63 @@ jobs:
             .validate_supported_actions()
             .unwrap_err()
             .to_string();
-        assert!(error.contains("input 'restore-keys'"), "{error}");
-        assert!(error.contains("input 'fail-on-cache-miss'"), "{error}");
-        assert!(error.contains("supported: path, key"), "{error}");
+        assert!(error.contains("input 'enableCrossOsArchive'"), "{error}");
+        assert!(error.contains("input 'save-always'"), "{error}");
+        assert!(
+            error.contains("supported: path, key, restore-keys, fail-on-cache-miss, lookup-only"),
+            "{error}"
+        );
 
-        // The two it does read stay accepted, or the rejection above would only
-        // mean "cache is unsupported".
+        // GitHub docs Cargo, Node, Python, Go cache patterns + restore/save are accepted.
         let supported = r#"
 on: push
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/cache@v4
+      - id: cargo
+        uses: actions/cache@v4
         with:
-          path: target
-          key: build-key
+          path: |
+            ~/.cargo/bin/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - id: node
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-node-
+          fail-on-cache-miss: false
+          lookup-only: false
+      - uses: actions/cache/save@v4
+        if: always() && steps.node.outputs.cache-hit != 'true'
+        with:
+          path: ~/.npm
+          key: ${{ steps.node.outputs.cache-primary-key }}
       - run: cargo build
+        if: hashFiles('**/Cargo.lock') != '' && runner.os == 'Linux'
 "#;
         GiteaWorkflow::parse(supported)
             .unwrap()
             .validate_supported_actions()
-            .expect("path and key are the inputs the translation reads");
+            .expect("actions/cache with runner.os, hashFiles, restore-keys, /restore, /save must be accepted");
+
+        // Job-level if: still refuses hashFiles() and runner.os.
+        let bad_job_if = r#"
+on: push
+jobs:
+  build:
+    if: hashFiles('**/Cargo.lock') != ''
+    steps:
+      - run: echo hi
+"#;
+        assert!(GiteaWorkflow::parse(bad_job_if)
+            .unwrap()
+            .validate_supported_actions()
+            .is_err());
     }
 
     /// `container.options` is raw `docker run` flags, and the runner's sandbox
@@ -11326,7 +11668,7 @@ jobs:
                 "      - uses: actions/cache@v4\n        if: always()\n        with:\n          key: deps\n          path: out\n",
                 "cannot run after a failure",
             ),
-            ("      - run: echo ok\n        if: hashFiles('x')\n", "unsupported step condition"),
+            ("      - run: echo ok\n        if: unknownFunc('x')\n", "unsupported step condition"),
         ] {
             let yaml = format!("on: push\njobs:\n  build:\n    steps:\n{step}");
             let error = format!(

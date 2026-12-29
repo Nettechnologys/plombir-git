@@ -209,9 +209,12 @@ struct StoredSettledActions {
 impl StoredJobContext {
     /// Whether one of the actions the job's runner decides on is a cache.
     fn may_cache(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|action| action["does"].get("cache").is_some())
+        self.actions.iter().any(|action| {
+            let does = &action["does"];
+            does.get("cache").is_some()
+                || does.get("cache_restore").is_some()
+                || does.get("cache_save").is_some()
+        })
     }
 
     /// What the log of a job says that ran on a runner of `protocol`: where the
@@ -1514,6 +1517,7 @@ enum Lacking {
     TextOutputs,
     Expressions,
     Artifacts,
+    Caches,
 }
 
 impl Lacking {
@@ -1528,6 +1532,7 @@ impl Lacking {
             Self::TextOutputs => text_outputs_protocol_refusal(runner_id, job),
             Self::Expressions => expressions_protocol_refusal(runner_id, job),
             Self::Artifacts => artifacts_protocol_refusal(runner_id, job),
+            Self::Caches => caches_protocol_refusal(runner_id, job),
         }
     }
 
@@ -1546,6 +1551,10 @@ impl Lacking {
             Self::Artifacts => Some((
                 "downloads artifacts or publishes artifacts between steps",
                 rg_core::ci::ARTIFACTS_PROTOCOL,
+            )),
+            Self::Caches => Some((
+                "uses versioned caches, restore-keys, multiple caches, or hashFiles()/runner.os",
+                rg_core::ci::CACHES_PROTOCOL,
             )),
             _ => None,
         }
@@ -1567,7 +1576,7 @@ fn lacking(
     protocol: u32,
     agent_jobs: &std::collections::HashSet<i64>,
 ) -> Option<Lacking> {
-    if protocol >= rg_core::ci::ARTIFACTS_PROTOCOL {
+    if protocol >= rg_core::ci::CACHES_PROTOCOL {
         return None;
     }
     if !confines_egress(protocol) && agent_jobs.contains(&job.id) {
@@ -1604,8 +1613,10 @@ fn lacking(
         && asks_in_new_words(&steps, &context, &stored(job.variables.as_deref()))
     {
         Some(Lacking::Expressions)
-    } else if uses_protocol_11_artifacts(&context) {
+    } else if protocol < rg_core::ci::ARTIFACTS_PROTOCOL && uses_protocol_11_artifacts(&context) {
         Some(Lacking::Artifacts)
+    } else if uses_protocol_12_caches(&steps, &context) {
+        Some(Lacking::Caches)
     } else {
         None
     }
@@ -1618,6 +1629,46 @@ fn uses_protocol_11_artifacts(context: &StoredJobContext) -> bool {
         let does = &action["does"];
         does.get("upload").is_some() || does.get("download").is_some()
     })
+}
+
+/// Whether the job uses protocol-12 versioned caches (`BuiltIn::CacheRestore` /
+/// `BuiltIn::CacheSave`) or `hashFiles(...)` / `runner.os` in step conditions.
+fn uses_protocol_12_caches(steps: &[serde_json::Value], context: &StoredJobContext) -> bool {
+    let has_p12_action = context.actions.iter().any(|action| {
+        let does = &action["does"];
+        does.get("cache_restore").is_some() || does.get("cache_save").is_some()
+    });
+    if has_p12_action {
+        return true;
+    }
+    steps.iter().any(|step| {
+        step.get("condition")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|cond| {
+                rg_core::ci::calls_hash_files(cond) || rg_core::ci::reads_runner_os(cond)
+            })
+    })
+}
+
+fn caches_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::Model) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused a job with protocol-12 caches or hashFiles()/runner.os to a runner below protocol {}",
+        rg_core::ci::CACHES_PROTOCOL
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) uses versioned caches, restore-keys, multiple caches, or \
+                 hashFiles()/runner.os, which requires runner protocol {}. Upgrade \
+                 plombir-git-runner; the job waits for a runner that can run it.",
+                job.id, job.name, rg_core::ci::CACHES_PROTOCOL
+            ),
+        })),
+    )
+        .into_response()
 }
 
 fn artifacts_protocol_refusal(
@@ -3687,7 +3738,7 @@ pub async fn download_cache(
     };
     let mut expired_seen = false;
     let mut live = None;
-    for key_hash in scope.restore_hashes(key) {
+    for key_hash in scope.restore_hashes(&key) {
         // The row is the handle on the archive, not a hint about it: every
         // publication is written under its own name, so a file this lookup
         // cannot reach is residue rather than a cache.
@@ -3765,6 +3816,171 @@ pub async fn download_cache(
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    response
+}
+
+/// Request body for protocol-12 versioned cache restore/lookup with `restore-keys`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CacheRestoreRequest {
+    /// Primary cache key (1-512 UTF-8 bytes, no commas or control characters).
+    pub key: String,
+    /// Ordered fallback key prefixes to search when `key` misses (up to 16).
+    #[serde(default)]
+    pub restore_keys: Vec<String>,
+    /// 64-character lowercase hex SHA-256 of the normalized cache `paths` list.
+    pub version: String,
+    /// When true, return hit metadata headers with an empty body without
+    /// streaming the archive.
+    #[serde(default)]
+    pub lookup_only: bool,
+}
+
+fn validate_cache_version_hex(version: &str) -> Result<(), AppError> {
+    if version.len() != 64
+        || !version
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(AppError::bad_request(
+            "cache version must be a 64-character lowercase hex SHA-256 digest",
+        ));
+    }
+    Ok(())
+}
+
+/// Look up and (unless `lookup_only`) stream a protocol-12 versioned CI cache
+/// archive matching `key` (exact) or the first matching prefix in `restore_keys`.
+#[utoipa::path(
+    post,
+    path = "/runners/{id}/jobs/{job_id}/cache/restore",
+    tag = "Runners",
+    params(
+        ("id" = i64, Path, description = "Runner ID"),
+        ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+    ),
+    request_body = CacheRestoreRequest,
+    responses(
+        (status = 200, description = "Cache archive (or empty body when lookup_only=true), with x-plombir-git-cache-hit and x-plombir-git-cache-matched-key headers", content_type = "application/x-tar"),
+        (status = 400, description = "Malformed cache key, restore-keys, or version", body = serde_json::Value),
+        (status = 404, description = "Job has no cache configuration, or no matching cache entry found", body = serde_json::Value),
+    ),
+)]
+pub async fn restore_cache_versioned(
+    State(state): State<AppState>,
+    Path((runner_id, job_id)): Path<(i64, i64)>,
+    asked: Asked,
+    Json(body): Json<CacheRestoreRequest>,
+) -> impl IntoResponse {
+    let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    if !has_a_cache(&job) {
+        return AppError::not_found("job has no cache configuration").into_response();
+    }
+    if let Err(why) = rg_core::ci::check_actions_cache_key(&body.key) {
+        return AppError::bad_request(why).into_response();
+    }
+    if let Err(why) = rg_core::ci::check_actions_cache_restore_keys(&body.restore_keys) {
+        return AppError::bad_request(why).into_response();
+    }
+    if let Err(error) = validate_cache_version_hex(&body.version) {
+        return error.into_response();
+    }
+    let scope = match job_cache_scope(&state, pipeline_id).await {
+        Ok(scope) => scope,
+        Err(error) => return error.into_response(),
+    };
+    let found = match rg_core::ci_cache::find_versioned_cache_entry(
+        &state.db,
+        repo_id,
+        &scope,
+        &body.version,
+        &body.key,
+        &body.restore_keys,
+    )
+    .await
+    {
+        Ok(Some(found)) => found,
+        Ok(None) => return AppError::not_found("cache entry not found").into_response(),
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let entry = found.entry;
+    let path =
+        match rg_core::ci_cache::recorded_archive(&state.repo_root, repo_id, &entry.file_path) {
+            Some(path) => path,
+            None => {
+                return AppError::internal(anyhow::anyhow!(
+                    "CI cache entry {} names no archive file",
+                    entry.id
+                ))
+                .into_response();
+            }
+        };
+    let hit_header = if found.exact { "exact" } else { "prefix" };
+    let matched_encoded = urlencoding::encode(&found.matched_key);
+    let matched_header = match axum::http::HeaderValue::from_str(&matched_encoded) {
+        Ok(value) => value,
+        Err(error) => {
+            return AppError::internal(anyhow::anyhow!("encode matched cache key header: {error}"))
+                .into_response();
+        }
+    };
+
+    let mut response = if body.lookup_only {
+        if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return AppError::not_found("cache entry not found").into_response();
+        }
+        (StatusCode::OK, Body::empty()).into_response()
+    } else {
+        let file = StoredFile {
+            path: path.clone(),
+            sha256: entry.sha256.clone(),
+            packing: Packing::None,
+            what: format!("CI cache entry {}", entry.id),
+        };
+        match state
+            .checked_files
+            .send(file, &asked, state.http_idle_timeout_secs)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return AppError::not_found("cache entry not found").into_response();
+            }
+            Err(error) => {
+                return cache_path_error("CI cache archive", &path, &error).into_response();
+            }
+        }
+    };
+
+    let policy = match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo_id).await {
+        Ok(policy) => policy,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    if let Err(error) = rg_db::ops::ci_retention_ops::refresh_cache_entry(
+        &state.db,
+        &entry,
+        policy.cache_retention_days,
+    )
+    .await
+    {
+        return AppError::from(error).into_response();
+    }
+
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-plombir-git-cache-hit"),
+        axum::http::HeaderValue::from_static(hit_header),
+    );
+    headers.insert(
+        axum::http::HeaderName::from_static("x-plombir-git-cache-matched-key"),
+        matched_header,
     );
     response
 }
@@ -3934,12 +4150,35 @@ pub async fn upload_cache(
         Ok(key) => key,
         Err(error) => return error.into_response(),
     };
+    let version = match headers.get("x-plombir-git-cache-version") {
+        Some(value) => match value.to_str() {
+            Ok(version) => {
+                if let Err(error) = validate_cache_version_hex(version) {
+                    return error.into_response();
+                }
+                if let Err(why) = rg_core::ci::check_actions_cache_key(&key) {
+                    return AppError::bad_request(why).into_response();
+                }
+                Some(version.to_owned())
+            }
+            Err(_) => {
+                return AppError::bad_request("invalid x-plombir-git-cache-version header")
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     // Only ever this ref's entry: a branch must not write the entry the
     // default branch restores (card_b7a25458b98b).
-    let key_hash = match job_cache_scope(&state, pipeline_id).await {
-        Ok(scope) => scope.save_hash(key),
+    let scope = match job_cache_scope(&state, pipeline_id).await {
+        Ok(scope) => scope,
         Err(error) => return error.into_response(),
     };
+    let key_hash = match version.as_deref() {
+        Some(version) => scope.save_versioned_hash(version, &key),
+        None => scope.save_hash(&key),
+    };
+    let own_scope_hash = scope.own_scope_hash();
     let directory = rg_core::ci_cache::archive_dir(&state.repo_root, repo_id);
     if let Err(error) = tokio::fs::create_dir_all(&directory).await {
         return cache_path_error("CI cache directory", &directory, &error).into_response();
@@ -3977,7 +4216,14 @@ pub async fn upload_cache(
         );
         return StatusCode::NO_CONTENT.into_response();
     }
-    if let Err(error) = rg_core::ci_cache::publish_from_spool(
+    let meta = version
+        .as_deref()
+        .map(|version_hash| rg_db::ops::ci_retention_ops::CacheKeyMeta {
+            scope_hash: &own_scope_hash,
+            version_hash,
+            cache_key: &key,
+        });
+    if let Err(error) = rg_core::ci_cache::publish_from_spool_with_meta(
         &state.db,
         &state.repo_root,
         repo_id,
@@ -3986,6 +4232,7 @@ pub async fn upload_cache(
         size,
         &sha256,
         &state.storage_limits,
+        meta,
     )
     .await
     {
@@ -4169,11 +4416,24 @@ async fn cache_entry_for_download(
         .map_err(AppError::from)
 }
 
-fn cache_key_header(headers: &HeaderMap) -> Result<&str, AppError> {
-    let key = headers
+fn cache_key_header(headers: &HeaderMap) -> Result<std::borrow::Cow<'_, str>, AppError> {
+    let raw = headers
         .get("x-cache-key")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::bad_request("missing x-cache-key header"))?;
+    let encoded = headers
+        .get("x-plombir-git-cache-key-encoded")
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
+    let key = if encoded {
+        if raw.is_empty() || raw.len() > 512 * 3 {
+            return Err(AppError::bad_request("cache key must contain 1-512 bytes"));
+        }
+        urlencoding::decode(raw)
+            .map_err(|_| AppError::bad_request("invalid percent-encoded x-cache-key"))?
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     if key.is_empty() || key.len() > 512 {
         return Err(AppError::bad_request("cache key must contain 1-512 bytes"));
     }

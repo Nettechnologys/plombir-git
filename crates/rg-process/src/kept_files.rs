@@ -11,6 +11,11 @@ pub const MAX_ACTIONS_ARTIFACT_NAME_BYTES: usize = 255;
 const MAX_KEY_BYTES: usize = 512;
 /// The most paths of one artifact or of one cache.
 const MAX_PATHS: usize = 64;
+/// The most `restore-keys` prefixes allowed on one `actions/cache` step.
+pub const MAX_RESTORE_KEYS: usize = 16;
+/// The most `actions/cache` / `actions/cache/restore` / `actions/cache/save`
+/// steps allowed in one job.
+pub const MAX_CACHE_ACTIONS_PER_JOB: usize = 16;
 
 /// Why a native `.plombir-git-ci.yml` artifact cannot be published under `name`
 /// from `paths`.
@@ -138,6 +143,120 @@ pub fn check_cache(key: &str, paths: &[String]) -> Result<(), String> {
     check_paths("cache", paths)
 }
 
+/// Why `key` cannot be used as an Actions cache key or restore-key prefix:
+/// 1–512 bytes UTF-8, no commas (GitHub reserves `,` as a key separator) and
+/// no control characters (`\0`, `\r`, `\n`, etc.).
+pub fn check_actions_cache_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return Err(format!("cache key must contain 1-{MAX_KEY_BYTES} bytes"));
+    }
+    if key.contains(',') {
+        return Err(format!("cache key '{key}' must not contain commas"));
+    }
+    if let Some(bad) = key.chars().find(|ch| ch.is_control()) {
+        return Err(format!(
+            "cache key '{key}' contains forbidden control character {:?}",
+            bad
+        ));
+    }
+    Ok(())
+}
+
+/// Why `restore_keys` cannot be used on an `actions/cache` step.
+pub fn check_actions_cache_restore_keys(restore_keys: &[String]) -> Result<(), String> {
+    if restore_keys.len() > MAX_RESTORE_KEYS {
+        return Err(format!(
+            "cache accepts at most {MAX_RESTORE_KEYS} restore-keys, got {}",
+            restore_keys.len()
+        ));
+    }
+    for key in restore_keys {
+        check_actions_cache_key(key)?;
+    }
+    Ok(())
+}
+
+/// Why `key`, `restore_keys` and `paths` cannot be used on a protocol-12
+/// `actions/cache` step.
+pub fn check_actions_cache(
+    key: &str,
+    restore_keys: &[String],
+    paths: &[String],
+) -> Result<(), String> {
+    check_actions_cache_key(key)?;
+    check_actions_cache_restore_keys(restore_keys)?;
+    check_paths("cache", paths)
+}
+
+/// Deterministic SHA-256 fingerprint of a normalized cache `paths` list
+/// (GitHub Actions cache `version` analogue).
+///
+/// Two cache steps using the same `key` with different `path:` sets produce
+/// distinct version hashes and never collide on exact or prefix restores.
+/// Positive-only path lists are sorted and deduplicated so reordering two
+/// cached directories still hits; lists containing `!` negations preserve
+/// declaration order because negation order is semantically significant.
+pub fn cache_paths_version(paths: &[String]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut normalized = Vec::new();
+    let mut has_negation = false;
+    for raw in paths {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, body) = match trimmed.strip_prefix('!') {
+                Some(rest) => {
+                    has_negation = true;
+                    (true, rest.trim())
+                }
+                None => (false, trimmed),
+            };
+            if body.is_empty() {
+                continue;
+            }
+            let mut canonical = body;
+            while let Some(rest) = canonical.strip_prefix("./") {
+                canonical = rest;
+            }
+            let canonical = canonical.trim_end_matches('/');
+            let canonical = if canonical.is_empty() {
+                if body.starts_with('~') {
+                    "~"
+                } else {
+                    "."
+                }
+            } else {
+                canonical
+            };
+            if negated {
+                normalized.push(format!("!{canonical}"));
+            } else {
+                normalized.push(canonical.to_owned());
+            }
+        }
+    }
+    if !has_negation {
+        normalized.sort();
+        normalized.dedup();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"plombir-git-cache-paths-v1\0");
+    for item in &normalized {
+        hasher.update(item.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut out, "{byte:02x}").expect("writing hex into String cannot fail");
+    }
+    out
+}
+
 fn check_paths(what: &str, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() || paths.len() > MAX_PATHS {
         return Err(format!("{what} requires 1-{MAX_PATHS} paths"));
@@ -228,5 +347,42 @@ mod tests {
         for ok in ["SARIF file", "console", "com10", "lpt0", "a.b"] {
             assert_eq!(check_windows_artifact_dir_name(ok), Ok(()), "{ok:?}");
         }
+    }
+
+    #[test]
+    fn actions_cache_keys_and_path_versions_follow_rules() {
+        for ok in [
+            "Linux-cargo-abcdef",
+            "Linux-cargo-",
+            "my key with spaces",
+            "я/ключ_1-2",
+            &"k".repeat(512),
+        ] {
+            assert_eq!(check_actions_cache_key(ok), Ok(()), "{ok:?}");
+        }
+        let too_long = "k".repeat(513);
+        for bad in ["", "a,b", "a\nb", "a\rb", "a\0b", "a\tb", &too_long] {
+            assert!(check_actions_cache_key(bad).is_err(), "{bad:?}");
+        }
+        let too_many: Vec<String> = (0..=MAX_RESTORE_KEYS).map(|i| format!("k-{i}")).collect();
+        assert!(check_actions_cache_restore_keys(&too_many).is_err());
+
+        // Path version normalization: trailing slashes, leading `./`, comments, and
+        // order of positive paths produce the same version; different paths or
+        // negation order produce distinct versions.
+        let v1 = cache_paths_version(&["target/".into(), "~/.cargo/bin".into()]);
+        let v2 = cache_paths_version(&[
+            "# comment".into(),
+            "~/.cargo/bin/".into(),
+            "./target".into(),
+        ]);
+        let v3 = cache_paths_version(&["node_modules".into()]);
+        assert_eq!(v1, v2);
+        assert_eq!(v1.len(), 64);
+        assert_ne!(v1, v3);
+
+        let neg1 = cache_paths_version(&["dist/**".into(), "!dist/tmp".into()]);
+        let neg2 = cache_paths_version(&["!dist/tmp".into(), "dist/**".into()]);
+        assert_ne!(neg1, neg2);
     }
 }
