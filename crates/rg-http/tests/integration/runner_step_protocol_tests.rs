@@ -11337,7 +11337,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - run: mkdir -p .git node_modules && echo kept > node_modules/value
+      - run: |
+          test -e .git || mkdir .git
+          mkdir -p node_modules && echo kept > node_modules/value
       - uses: actions/cache@v4
         with: {path: PATH_HERE, key: later}
       - uses: actions/cache/save@v4
