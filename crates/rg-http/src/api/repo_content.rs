@@ -2349,12 +2349,27 @@ pub async fn create_or_update_file(
     }: RepoWrite,
     request: axum::extract::Request,
 ) -> impl IntoResponse {
+    let grant = request
+        .extensions()
+        .get::<crate::agent_scope::TokenGrant>()
+        .cloned();
     // The room is kept until the file is committed.
-    let (req, _room) =
+    let (mut req, _room) =
         match super::body_room::read_edit::<CreateOrUpdateFileRequest>(request, actor_id).await {
             Ok(read) => read,
             Err(answer) => return answer,
         };
+    if let Err(response) = crate::agent_mask::apply_file_edit_mask(
+        &state,
+        grant.as_ref(),
+        &path,
+        req.branch.as_deref(),
+        &mut req.message,
+    )
+    .await
+    {
+        return response;
+    }
     // The body of this route may carry a NUL, in the file (see `crate::nul`);
     // the message is text like any other.
     if req.message.contains('\0') {
@@ -2471,8 +2486,20 @@ pub async fn delete_file(
         repo: repo_model,
         actor_id,
     }: RepoWrite,
-    Query(params): Query<DeleteFileQuery>,
+    grant: Option<axum::Extension<crate::agent_scope::TokenGrant>>,
+    Query(mut params): Query<DeleteFileQuery>,
 ) -> impl IntoResponse {
+    if let Err(response) = crate::agent_mask::apply_file_edit_mask(
+        &state,
+        grant.as_ref().map(|axum::Extension(grant)| grant),
+        &path,
+        params.branch.as_deref(),
+        &mut params.message,
+    )
+    .await
+    {
+        return response;
+    }
     // Validate owner/repo
     if let Err(e) = rg_core::platform::validate_repo_path(&owner) {
         return AppError::bad_request(e.to_string()).into_response();

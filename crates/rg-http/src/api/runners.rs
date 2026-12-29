@@ -3728,6 +3728,13 @@ pub async fn report_step(
         )
         .into_response();
     }
+    // A step report only lands while the job is `running`; once the job has
+    // settled, its mask snapshot is already cleared and reading it here would
+    // turn a late-step 409 into a 500.
+    if job.status != "running" {
+        return AppError::conflict("the job is no longer running, or has no such step")
+            .into_response();
+    }
     let log = match report.log.as_deref() {
         Some(log) if ended => match sanitized_runner_log(&state, &job, log).await {
             Ok(log) => Some(log),
@@ -4843,9 +4850,7 @@ async fn decrypted_repo_secrets(
 }
 
 fn encrypt_job_mask(state: &AppState, secrets: &[String]) -> anyhow::Result<String> {
-    let values = serde_json::to_string(secrets)?;
-    let key = rg_core::auth::encryption::derive_key(&state.encryption_key);
-    rg_core::auth::encryption::encrypt(&values, &key)
+    rg_core::agent::job::seal_mask_snapshot(secrets, &state.encryption_key)
 }
 
 fn decrypt_job_mask(
@@ -4856,9 +4861,7 @@ fn decrypt_job_mask(
         .mask_secrets_encrypted
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("job has no issued secret snapshot"))?;
-    let key = rg_core::auth::encryption::derive_key(&state.encryption_key);
-    let values = rg_core::auth::encryption::decrypt(snapshot, &key)?;
-    Ok(serde_json::from_str(&values)?)
+    rg_core::agent::job::open_mask_snapshot(snapshot, &state.encryption_key)
 }
 
 /// Every secret value of the job's repository, in every scope, for masking
@@ -4930,9 +4933,13 @@ pub async fn finish_job(
     };
 
     // What a job leaves for the jobs that need it, however it ended — recorded
-    // while it is still `running`, so it is in place before the roll-up below
-    // can release the next stage.
-    if !req.outputs.is_empty() {
+    // while it is still active, so it is in place before the roll-up below can
+    // release the next stage. Once the attempt has already settled (canceled,
+    // lost, or completed on an earlier call whose answer the runner never saw),
+    // its mask snapshot is already cleared and its outputs are ignored here —
+    // the report still goes to `finish_runner_job` for stop confirmation,
+    // runner release, and idempotent replay or 409 conflict.
+    if !req.outputs.is_empty() && rg_db::ops::pipeline_ops::is_active_pipeline_work(&job.status) {
         // The address of the environment travels with them and is none of them.
         let outputs = req.outputs.iter();
         let size = outputs

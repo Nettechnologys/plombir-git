@@ -86,10 +86,10 @@ const CIPHERTEXT_PRODUCERS = [
     why: 'a CI secret is sealed on the way in and only ever opened by a job',
   },
   {
-    file: 'crates/rg-http/src/api/runners.rs',
+    file: 'crates/rg-core/src/agent/job.rs',
     sites: 1,
     writes: ['pipeline_jobs.mask_secrets_encrypted'],
-    why: 'runner poll seals the exact secret values it sends, retaining the mask until the job finishes even if those secrets rotate',
+    why: 'external runner poll and embedded runner hand-out both seal the exact secret values issued to the job, retaining the mask until the job finishes even if those secrets rotate',
   },
   {
     file: 'crates/rg-http/src/api/admin.rs',

@@ -13,6 +13,7 @@ pub mod branch_ci;
 pub mod egress;
 pub mod iteration;
 pub mod job;
+pub mod mask;
 pub mod profile;
 pub mod question;
 pub mod run;
