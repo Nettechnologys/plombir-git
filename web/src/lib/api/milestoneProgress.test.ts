@@ -69,6 +69,14 @@ describe('milestone counters and filtered links', () => {
 		);
 		expect(hrefs).toContain('/alice/demo/issues?milestone_id=7');
 		expect(hrefs).toContain('/alice/demo/pulls?milestone_id=7');
+
+		const progressbar = rendered.container.querySelector('[role="progressbar"]');
+		expect(progressbar?.getAttribute('aria-label')).toBe('v1.0: 75% complete');
+		const filterLinks = Array.from(rendered.container.querySelectorAll('a.milestone-filter-link'));
+		expect(filterLinks.map((a) => a.getAttribute('aria-label'))).toEqual([
+			'Issues for v1.0',
+			'Pull requests for v1.0',
+		]);
 	});
 
 	it('forwards milestone_id on the issues page and keeps it across state tabs and pagination', async () => {

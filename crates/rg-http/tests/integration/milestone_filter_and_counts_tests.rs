@@ -154,22 +154,27 @@ impl Fixture {
         .expect("seed pull request");
     }
 
-    async fn get_json(&self, path: &str) -> (u16, Value) {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base))
-            .bearer_auth(&self.owner)
-            .send()
-            .await
-            .unwrap();
+    async fn get_raw(&self, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut req = self.http.get(format!("{}{path}", self.base));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await.unwrap();
         let status = resp.status().as_u16();
-        let body: Value = resp.json().await.unwrap();
+        let body = resp.text().await.unwrap();
         (status, body)
     }
 
-    async fn mcp_call(&self, name: &str, arguments: Value) -> Value {
-        let resp: Value = self
-            .http
+    async fn get_json(&self, path: &str) -> (u16, Value) {
+        let (status, text) = self.get_raw(path, Some(&self.owner)).await;
+        let body: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+            panic!("expected JSON from {path} (status {status}): {e}; body={text:?}")
+        });
+        (status, body)
+    }
+
+    async fn mcp_raw(&self, name: &str, arguments: Value) -> Value {
+        self.http
             .post(format!("{}/api/v1/mcp", self.base))
             .bearer_auth(&self.owner)
             .json(&json!({
@@ -183,7 +188,11 @@ impl Fixture {
             .unwrap()
             .json()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn mcp_call(&self, name: &str, arguments: Value) -> Value {
+        let resp = self.mcp_raw(name, arguments).await;
         assert_eq!(resp["result"]["isError"], false, "{resp}");
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
             .expect("MCP response text is JSON")
@@ -408,4 +417,254 @@ async fn milestone_responses_combine_issue_and_pr_open_and_closed_counts() {
     assert_eq!(patched["title"], "Release 1.0");
     assert_eq!(patched["open_issues"], 4, "{patched}");
     assert_eq!(patched["closed_issues"], 3, "{patched}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn milestone_filter_boundary_and_invalid_values_on_rest_ai_and_mcp() {
+    let f = Fixture::create().await;
+    let m1 = f.create_milestone("app", "v1.0").await;
+    let m1_id = m1["id"].as_i64().unwrap();
+    f.create_issue("app", "open in m1", Some(m1_id), None).await;
+    f.seed_pr(f.repo_id, 1, "pr open in m1", "open", Some(m1_id))
+        .await;
+
+    // `?milestone_id=0` -> 200 empty across REST, ai.rs, and MCP.
+    for path in [
+        "/api/v1/repos/msowner/app/issues?milestone_id=0",
+        "/api/v1/repos/msowner/app/pulls?milestone_id=0",
+    ] {
+        let (status, body) = f.get_json(path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(body["pagination"]["total"], 0, "{path}: {body}");
+        assert!(
+            body["data"].as_array().unwrap().is_empty(),
+            "{path}: {body}"
+        );
+    }
+    for path in [
+        "/api/v1/ai/repos/msowner/app/issues?milestone_id=0",
+        "/api/v1/ai/repos/msowner/app/prs?milestone_id=0",
+    ] {
+        let (status, body) = f.get_json(path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(body.as_array().unwrap().is_empty(), "{path}: {body}");
+    }
+    for tool in ["ai_list_issues", "ai_list_prs"] {
+        let empty = f
+            .mcp_call(
+                tool,
+                json!({ "owner": "msowner", "repo": "app", "milestone_id": 0 }),
+            )
+            .await;
+        assert!(empty.as_array().unwrap().is_empty(), "{tool}: {empty}");
+    }
+
+    // `?milestone_id=` and `?milestone_id=abc` -> 400 on REST and ai.rs.
+    for path in [
+        "/api/v1/repos/msowner/app/issues?milestone_id=",
+        "/api/v1/repos/msowner/app/issues?milestone_id=abc",
+        "/api/v1/repos/msowner/app/pulls?milestone_id=",
+        "/api/v1/repos/msowner/app/pulls?milestone_id=abc",
+        "/api/v1/ai/repos/msowner/app/issues?milestone_id=",
+        "/api/v1/ai/repos/msowner/app/issues?milestone_id=abc",
+        "/api/v1/ai/repos/msowner/app/prs?milestone_id=",
+        "/api/v1/ai/repos/msowner/app/prs?milestone_id=abc",
+    ] {
+        let (status, body) = f.get_raw(path, Some(&f.owner)).await;
+        assert_eq!(status, 400, "{path}: {body}");
+    }
+
+    // MCP `ai_list_issues` and `ai_list_prs`: null / absent = unfiltered,
+    // non-integer = isError naming `milestone_id`.
+    for tool in ["ai_list_issues", "ai_list_prs"] {
+        for args in [
+            json!({ "owner": "msowner", "repo": "app" }),
+            json!({ "owner": "msowner", "repo": "app", "milestone_id": null }),
+        ] {
+            let items = f.mcp_call(tool, args.clone()).await;
+            assert_eq!(items.as_array().unwrap().len(), 1, "{tool} {args}: {items}");
+        }
+        for bad in [json!("7"), json!("abc"), json!(""), json!(7.5), json!(true)] {
+            let resp = f
+                .mcp_raw(
+                    tool,
+                    json!({ "owner": "msowner", "repo": "app", "milestone_id": bad }),
+                )
+                .await;
+            assert_eq!(resp["result"]["isError"], true, "{tool} {bad}: {resp}");
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.contains("milestone_id"),
+                "{tool} {bad} error must name milestone_id: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn milestone_counts_decrement_after_deleting_issues_and_prs() {
+    let f = Fixture::create().await;
+    let m1 = f.create_milestone("app", "Release del").await;
+    let m1_id = m1["id"].as_i64().unwrap();
+
+    let open_i1 = f.create_issue("app", "open 1", Some(m1_id), None).await;
+    let _open_i2 = f.create_issue("app", "open 2", Some(m1_id), None).await;
+    let closed_i = f.create_issue("app", "closed 1", Some(m1_id), None).await;
+    f.set_issue_state("app", closed_i["number"].as_i64().unwrap(), "closed")
+        .await;
+    f.seed_pr(f.repo_id, 1, "pr open", "open", Some(m1_id))
+        .await;
+    f.seed_pr(f.repo_id, 2, "pr closed", "closed", Some(m1_id))
+        .await;
+
+    let assert_counts = |expected_open: i64, expected_closed: i64| {
+        let f = &f;
+        async move {
+            let (s_single, single) = f
+                .get_json(&format!("/api/v1/repos/msowner/app/milestones/{m1_id}"))
+                .await;
+            assert_eq!(s_single, 200, "{single}");
+            assert_eq!(single["open_issues"], expected_open, "{single}");
+            assert_eq!(single["closed_issues"], expected_closed, "{single}");
+
+            let (s_list, list) = f.get_json("/api/v1/repos/msowner/app/milestones").await;
+            assert_eq!(s_list, 200, "{list}");
+            let row = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == m1_id)
+                .unwrap();
+            assert_eq!(row["open_issues"], expected_open, "{row}");
+            assert_eq!(row["closed_issues"], expected_closed, "{row}");
+        }
+    };
+
+    assert_counts(3, 2).await;
+
+    // Delete an open issue.
+    let resp = f
+        .http
+        .delete(format!(
+            "{}/api/v1/repos/msowner/app/issues/{}",
+            f.base,
+            open_i1["number"].as_i64().unwrap()
+        ))
+        .bearer_auth(&f.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_counts(2, 2).await;
+
+    // Delete a closed issue.
+    let resp = f
+        .http
+        .delete(format!(
+            "{}/api/v1/repos/msowner/app/issues/{}",
+            f.base,
+            closed_i["number"].as_i64().unwrap()
+        ))
+        .bearer_auth(&f.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_counts(2, 1).await;
+
+    // Delete an open PR.
+    let resp = f
+        .http
+        .delete(format!("{}/api/v1/repos/msowner/app/pulls/1", f.base))
+        .bearer_auth(&f.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_counts(1, 1).await;
+
+    // Delete a closed PR.
+    let resp = f
+        .http
+        .delete(format!("{}/api/v1/repos/msowner/app/pulls/2", f.base))
+        .bearer_auth(&f.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_counts(1, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_repo_milestones_are_hidden_from_outsiders() {
+    let f = Fixture::create().await;
+    let (outsider, _) = register_full(&f.base, "msoutsider", "msoutsider@example.test").await;
+
+    let resp = f
+        .http
+        .post(format!("{}/api/v1/repos", f.base))
+        .bearer_auth(&f.owner)
+        .json(&json!({ "name": "secret-ms", "is_private": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let secret_repo_id = resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap();
+
+    let ms = f.create_milestone("secret-ms", "Secret Milestone").await;
+    let ms_id = ms["id"].as_i64().unwrap();
+    f.create_issue("secret-ms", "secret issue", Some(ms_id), None)
+        .await;
+    f.seed_pr(secret_repo_id, 1, "secret pr", "open", Some(ms_id))
+        .await;
+
+    // Owner sees the private milestone and its counts.
+    let (status, owner_ms) = f
+        .get_json(&format!(
+            "/api/v1/repos/msowner/secret-ms/milestones/{ms_id}"
+        ))
+        .await;
+    assert_eq!(status, 200, "{owner_ms}");
+    assert_eq!(owner_ms["open_issues"], 2, "{owner_ms}");
+
+    // Outsider and anonymous cannot read the private repo's milestones or counts.
+    for path in [
+        "/api/v1/repos/msowner/secret-ms/milestones".to_string(),
+        format!("/api/v1/repos/msowner/secret-ms/milestones/{ms_id}"),
+    ] {
+        let (status, body) = f.get_raw(&path, Some(&outsider)).await;
+        assert!(
+            status == 403 || status == 404,
+            "outsider {path} expected 403/404, got {status}: {body}"
+        );
+        assert!(
+            !body.contains("Secret Milestone") && !body.contains("open_issues"),
+            "outsider {path} leaked private milestone data: {body}"
+        );
+
+        let (anon_status, anon_body) = f.get_raw(&path, None).await;
+        assert!(
+            anon_status == 401 || anon_status == 403 || anon_status == 404,
+            "anonymous {path} expected 401/403/404, got {anon_status}: {anon_body}"
+        );
+        assert!(
+            !anon_body.contains("Secret Milestone") && !anon_body.contains("open_issues"),
+            "anonymous {path} leaked private milestone data: {anon_body}"
+        );
+    }
+
+    // Outsider also cannot probe the private milestone's id via a public repo.
+    let (status, body) = f
+        .get_raw(
+            &format!("/api/v1/repos/msowner/app/milestones/{ms_id}"),
+            Some(&outsider),
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(
+        !body.contains("Secret Milestone") && !body.contains("open_issues"),
+        "cross-repo probe leaked private milestone data: {body}"
+    );
 }

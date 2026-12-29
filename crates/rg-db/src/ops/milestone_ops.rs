@@ -32,6 +32,10 @@ const COUNTS_CHUNK_SIZE: usize = 500;
 /// `closed` pull requests count as closed. `COUNT(CASE ...)` yields a native
 /// 64-bit integer on SQLite, PostgreSQL, and MySQL alike without dialect casts.
 pub fn counts_statement(backend: DbBackend, repo_id: i64, milestone_ids: &[i64]) -> Statement {
+    assert!(
+        !milestone_ids.is_empty(),
+        "milestone_ops::counts_statement requires at least one milestone id"
+    );
     let id_list = milestone_ids
         .iter()
         .map(i64::to_string)
@@ -268,4 +272,15 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
         Ok(true)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "at least one milestone id")]
+    fn counts_statement_rejects_empty_milestone_ids() {
+        let _ = counts_statement(DbBackend::Sqlite, 1, &[]);
+    }
 }

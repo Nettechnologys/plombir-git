@@ -338,7 +338,7 @@
                 aria-valuenow={progress.percent}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-label={t('milestones.progress', { percent: progress.percent })}
+                aria-label={t('milestones.progress_label', { title: milestone.title, percent: progress.percent })}
               >
                 <div class="progress-fill" style={`width: ${progress.percent}%`}></div>
               </div>
@@ -346,10 +346,10 @@
                 <span class="progress-percent">{t('milestones.progress', { percent: progress.percent })}</span>
                 <span>{t('milestones.open_count', { count: progress.open })}</span>
                 <span>{t('milestones.closed_count', { count: progress.closed })}</span>
-                <a class="milestone-filter-link" href={milestoneIssuesHref(milestone.id)}>
+                <a class="milestone-filter-link" href={milestoneIssuesHref(milestone.id)} aria-label={t('milestones.view_issues_for', { title: milestone.title })}>
                   {t('milestones.view_issues')}
                 </a>
-                <a class="milestone-filter-link" href={milestonePullsHref(milestone.id)}>
+                <a class="milestone-filter-link" href={milestonePullsHref(milestone.id)} aria-label={t('milestones.view_pulls_for', { title: milestone.title })}>
                   {t('milestones.view_pulls')}
                 </a>
               </div>
