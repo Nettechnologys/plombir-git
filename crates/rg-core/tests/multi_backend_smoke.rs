@@ -8370,7 +8370,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             true,
             move |_tx, _current| {
                 Box::pin(async move {
-                    let _ = locked_tx.send(());
+                    locked_tx.send(()).expect("notify race partner");
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     Ok(())
                 })
