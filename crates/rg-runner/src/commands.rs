@@ -1802,28 +1802,25 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             }
                         }
                         if end.exit_code == 0 && !taken.caches.is_empty() {
-                            let mut seen_saves = std::collections::HashSet::new();
-                            for (key, paths) in taken.caches.iter().rev() {
-                                let version = rg_process::kept_files::cache_paths_version(paths);
-                                if !seen_saves.insert((key.clone(), version.clone())) {
-                                    continue;
+                            let http = crate::api::HttpCaches {
+                                client,
+                                server,
+                                runner_id,
+                                job: claimed,
+                                token,
+                                workspace: &workspace,
+                                packing,
+                            };
+                            for (key, error) in http.save_pending(&taken.caches).await {
+                                let unsaved = unsaved_cache(job.job_id, key, &error);
+                                if !log.is_empty() {
+                                    log.push('\n');
                                 }
-                                if let Err(error) = save_cache_versioned(
-                                    client, server, runner_id, claimed, token, key, paths,
-                                    &version, &workspace, packing,
-                                )
-                                .await
-                                {
-                                    let unsaved = unsaved_cache(job.job_id, key, &error);
-                                    if !log.is_empty() {
-                                        log.push('\n');
-                                    }
-                                    log.push_str(&unsaved.said);
-                                    if unsaved.fails_the_job {
-                                        end = JobEnd::of(1, end.outputs);
-                                        held.ended(&end);
-                                        break;
-                                    }
+                                log.push_str(&unsaved.said);
+                                if unsaved.fails_the_job {
+                                    end = JobEnd::of(1, end.outputs);
+                                    held.ended(&end);
+                                    break;
                                 }
                             }
                         }

@@ -998,6 +998,45 @@ pub(crate) struct HttpCaches<'a> {
     pub(crate) packing: PackingLimits,
 }
 
+impl HttpCaches<'_> {
+    /// Save in post-step order. A conflict means that ownership ended, so
+    /// even packing the remaining paths would race workspace cleanup.
+    pub(crate) async fn save_pending<'a>(
+        &self,
+        caches: &'a [(String, Vec<String>)],
+    ) -> Vec<(&'a str, anyhow::Error)> {
+        let mut errors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (key, paths) in caches.iter().rev() {
+            let version = rg_process::kept_files::cache_paths_version(paths);
+            if !seen.insert((key, version.clone())) {
+                continue;
+            }
+            if let Err(error) = save_cache_versioned(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                key,
+                paths,
+                &version,
+                self.workspace,
+                self.packing,
+            )
+            .await
+            {
+                let canceled = error.is::<Canceled>();
+                errors.push((key.as_str(), error));
+                if canceled {
+                    break;
+                }
+            }
+        }
+        errors
+    }
+}
+
 impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
     fn restore<'a>(
         &'a self,
@@ -3042,6 +3081,34 @@ mod archive_upload_tests {
     /// gives the route's transport ceiling nothing to refuse in advance: an
     /// over-ceiling upload would then have to travel in full before the server
     /// could say no.
+    #[tokio::test]
+    async fn cache_post_job_conflict_stops_later_saves() {
+        let server = spawn_fake_server("409 Conflict", "job is no longer active").await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("job-7");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("lock"), b"bytes").unwrap();
+        let client = reqwest::Client::new();
+        let http = HttpCaches {
+            client: &client,
+            server: &server.url,
+            runner_id: 4,
+            job: 7.into(),
+            token: "token",
+            workspace: &workspace,
+            packing: of_size(None),
+        };
+        let pending = vec![
+            ("first".into(), vec!["lock".into()]),
+            ("last".into(), vec!["lock".into()]),
+        ];
+        let errors = http.save_pending(&pending).await;
+        assert_eq!(server.requests(), 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "last");
+        assert!(errors[0].1.is::<Canceled>(), "{}", errors[0].1);
+    }
+
     #[tokio::test]
     async fn a_saved_cache_is_streamed_with_its_length_declared() {
         let server = spawn_recording_server().await;

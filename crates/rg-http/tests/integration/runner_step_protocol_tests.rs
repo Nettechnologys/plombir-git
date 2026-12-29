@@ -10566,6 +10566,51 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
         .unwrap();
     assert_eq!(start2.status(), StatusCode::OK);
 
+    let cache_dir = rg_core::ci_cache::archive_dir(&repo_root, repo_id);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache_hash = "a".repeat(64);
+    let version = "b".repeat(64);
+    let scope = "c".repeat(64);
+    let meta = || rg_db::ops::ci_retention_ops::CacheKeyMeta {
+        scope_hash: &scope,
+        version_hash: &version,
+        cache_key: "late",
+    };
+    let spool = || {
+        let spool = rg_core::ci_cache::spool_in(&cache_dir).unwrap();
+        std::fs::write(spool.path(), b"data").unwrap();
+        spool.into_temp_path()
+    };
+    let publish = |attempt| {
+        rg_core::ci_cache::publish_cache_for_job(
+            &db,
+            &repo_root,
+            repo_id,
+            &cache_hash,
+            spool(),
+            4,
+            "digest",
+            &quota,
+            Some(meta()),
+            Some((job_id, attempt)),
+        )
+    };
+    let late = publish(attempt1).await.unwrap_err();
+    assert!(
+        late.is::<rg_db::ops::ci_retention_ops::StaleCacheAttempt>(),
+        "{late:#}"
+    );
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0);
+    let (entry, saved) = publish(attempt2).await.unwrap();
+    assert!(saved);
+    assert!(!publish(attempt2).await.unwrap().1);
+    std::fs::remove_file(entry.file_path).unwrap();
+    assert!(publish(attempt2).await.unwrap().1);
+    rg_db::ops::ci_retention_ops::expire_cache_scope(&db, repo_id, &scope)
+        .await
+        .unwrap();
+    assert!(publish(attempt2).await.unwrap().1);
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1);
     let big_file2 = dir.path().join("big2.tar");
     std::fs::write(&big_file2, vec![b'B'; 700 * 1024]).unwrap();
     let staged2 = rg_runner::api::stage_artifact(

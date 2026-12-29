@@ -11831,6 +11831,38 @@ jobs:
     /// job, and one that names nothing is refused by that name at parse time —
     /// GitHub would hand the step an empty string instead.
     #[test]
+    fn cache_runtime_references_inside_functions_and_bracket_outputs() {
+        for expr in [
+            "format('{0}', steps.later.outputs.key)",
+            "format('{0}', needs.missing.outputs.key)",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - uses: actions/cache@v4\n        with:\n          key: ${{ EXPR }}\n          path: out\n      - id: later\n        run: echo ok\n".replace("EXPR",expr);
+            let error = GiteaWorkflow::parse(&yaml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("with.key"), "{error}");
+        }
+        for reference in [
+            "steps['c'].outputs.cache-matched-key",
+            "steps.c.outputs['cache-primary-key']",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - id: c\n        uses: actions/cache@v4\n        with: {path: out, key: test}\n      - if: REF != ''\n        run: echo ok\n".replace("REF",reference);
+            let wf = GiteaWorkflow::parse(&yaml).unwrap();
+            wf.validate_supported_actions().unwrap();
+            let config = wf.to_ci_config(&test_context());
+            assert!(config.jobs["build"]
+                .action_templates
+                .as_ref()
+                .unwrap()
+                .variant_actions
+                .iter()
+                .any(|a| a.cache_action.is_some()));
+        }
+    }
+
+    #[test]
     fn runtime_references_must_name_a_step_or_job_that_has_a_value() {
         for (jobs, named) in [
             (
