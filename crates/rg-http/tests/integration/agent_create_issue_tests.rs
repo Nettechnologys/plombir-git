@@ -113,7 +113,6 @@ struct LiveRun {
     attempt_id: i64,
     pipeline_id: i64,
     mcp_token: String,
-    rest_token: String,
 }
 
 struct Fixture {
@@ -454,36 +453,46 @@ impl Fixture {
             .expect("PLOMBIR_AGENT_TOKEN issued")
             .to_string();
 
-        // Direct-REST run token tied to the same attempt (`mcp_tools: None`,
-        // `repository_ids: None`) so REST boundary checks inside the handler
-        // and core service are tested directly without hiding behind mcp_only
-        // or repo_restricted middleware.
-        let rest_token = rg_core::auth::access_token::issue(
-            &self.db,
-            rg_core::auth::access_token::NewAccessToken {
-                user_id: self.bot.id,
-                name: format!("direct-rest-run-{}", run.id),
-                scopes: "repo".to_string(),
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-                repository_ids: None,
-                mcp_tools: None,
-                deny_protected_merge: true,
-                write_ref_prefix: Some(format!("refs/heads/agent/{BOT}/")),
-                allow_git: true,
-                agent_run_attempt_id: Some(attempt.id),
-            },
-        )
-        .await
-        .unwrap()
-        .raw;
-
         LiveRun {
             run_id: run.id,
             attempt_id: attempt.id,
             pipeline_id,
             mcp_token,
-            rest_token,
         }
+    }
+
+    /// Replace the single token of `attempt_id` with one carrying custom
+    /// `mcp_tools` / `repository_ids` narrowing (`None` removes the MCP-only /
+    /// repo middleware wall so tests can hit REST handlers directly).
+    async fn replace_attempt_token(
+        &self,
+        attempt_id: i64,
+        mcp_tools: Option<String>,
+        repository_ids: Option<Vec<i64>>,
+    ) -> String {
+        rg_db::entities::access_token::Entity::delete_many()
+            .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt_id))
+            .exec(&self.db)
+            .await
+            .unwrap();
+        rg_core::auth::access_token::issue(
+            &self.db,
+            rg_core::auth::access_token::NewAccessToken {
+                user_id: self.bot.id,
+                name: format!("test-attempt-{attempt_id}"),
+                scopes: "repo".to_string(),
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                repository_ids,
+                mcp_tools,
+                deny_protected_merge: true,
+                write_ref_prefix: Some(format!("refs/heads/agent/{BOT}/")),
+                allow_git: true,
+                agent_run_attempt_id: Some(attempt_id),
+            },
+        )
+        .await
+        .unwrap()
+        .raw
     }
 
     async fn mcp_list_tools(&self, token: &str) -> Vec<String> {
@@ -684,8 +693,7 @@ async fn live_profile_gating_on_mcp_and_rest() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], -32003);
 
-    // Direct REST with real run token refused (mcp_only), and with direct-REST
-    // run token refused by the live profile gate.
+    // Direct REST with real run token refused (mcp_only).
     let (status, _) = f
         .rest_create_issue(
             &run.mcp_token,
@@ -694,17 +702,9 @@ async fn live_profile_gating_on_mcp_and_rest() {
         )
         .await;
     assert_eq!(status, 403);
-    let (status, body) = f
-        .rest_create_issue(
-            &run.rest_token,
-            "app",
-            serde_json::json!({ "title": "Should fail rest" }),
-        )
-        .await;
-    assert_eq!(status, 403, "{body}");
     assert_eq!(f.issue_count(f.repo_id).await, 1);
 
-    // 2. Toggle ON mid-run: same token now sees and calls create_issue via MCP and REST.
+    // 2. Toggle ON mid-run: same real run token now sees and calls create_issue via MCP.
     f.put_profile_http(BOT, true, Some(5), None).await;
     let tools = f.mcp_list_tools(&run.mcp_token).await;
     assert!(
@@ -724,17 +724,9 @@ async fn live_profile_gating_on_mcp_and_rest() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["isError"], false, "{body}");
-    let (status, body) = f
-        .rest_create_issue(
-            &run.rest_token,
-            "app",
-            serde_json::json!({ "title": "Created via REST" }),
-        )
-        .await;
-    assert_eq!(status, 201, "{body}");
-    assert_eq!(f.issue_count(f.repo_id).await, 3);
+    assert_eq!(f.issue_count(f.repo_id).await, 2);
 
-    // 3. Toggle OFF mid-run: same token is immediately refused again.
+    // 3. Toggle OFF mid-run: same real run token is immediately refused again.
     f.put_profile_http(BOT, false, Some(5), None).await;
     let tools = f.mcp_list_tools(&run.mcp_token).await;
     assert!(
@@ -748,11 +740,36 @@ async fn live_profile_gating_on_mcp_and_rest() {
         )
         .await;
     assert_eq!(status, 403, "{body}");
+
+    // 4. Same live profile boundary on direct REST (`mcp_tools: None` run token).
+    let rest_token = f.replace_attempt_token(run.attempt_id, None, None).await;
     let (status, body) = f
         .rest_create_issue(
-            &run.rest_token,
+            &rest_token,
             "app",
-            serde_json::json!({ "title": "Denied rest again" }),
+            serde_json::json!({ "title": "Denied rest while off" }),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(f.issue_count(f.repo_id).await, 2);
+
+    f.put_profile_http(BOT, true, Some(5), None).await;
+    let (status, body) = f
+        .rest_create_issue(
+            &rest_token,
+            "app",
+            serde_json::json!({ "title": "Created via REST" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(f.issue_count(f.repo_id).await, 3);
+
+    f.put_profile_http(BOT, false, Some(5), None).await;
+    let (status, body) = f
+        .rest_create_issue(
+            &rest_token,
+            "app",
+            serde_json::json!({ "title": "Denied rest after toggle off" }),
         )
         .await;
     assert_eq!(status, 403, "{body}");
@@ -767,7 +784,7 @@ async fn own_repo_and_existing_labels_and_milestone_only() {
     f.put_profile_http(BOT, true, Some(2), None).await;
     let run = f.start_run().await;
 
-    // Another repository (even though bot has write access and profile lists it) is refused.
+    // 1. MCP boundary with the real run token.
     let (status, body) = f
         .mcp_call_create_issue(
             &run.mcp_token,
@@ -776,17 +793,6 @@ async fn own_repo_and_existing_labels_and_milestone_only() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["isError"], true, "{body}");
-    let (status, body) = f
-        .rest_create_issue(
-            &run.rest_token,
-            "other",
-            serde_json::json!({ "title": "Cross repo REST" }),
-        )
-        .await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(f.issue_count(f.other_repo_id).await, 0);
-
-    // Unknown label refused on MCP and REST; nothing created.
     let (_, body) = f
         .mcp_call_create_issue(
             &run.mcp_token,
@@ -799,19 +805,6 @@ async fn own_repo_and_existing_labels_and_milestone_only() {
         )
         .await;
     assert_eq!(body["result"]["isError"], true, "{body}");
-    let (status, _) = f
-        .rest_create_issue(
-            &run.rest_token,
-            "app",
-            serde_json::json!({
-                "title": "Unknown label REST",
-                "labels": ["no-such-label"],
-            }),
-        )
-        .await;
-    assert_eq!(status, 400);
-
-    // Unknown milestone and another repo's milestone refused on MCP and REST; nothing created.
     for bad_ms in [999_999_i64, f.other_milestone_id] {
         let (_, body) = f
             .mcp_call_create_issue(
@@ -825,21 +818,11 @@ async fn own_repo_and_existing_labels_and_milestone_only() {
             )
             .await;
         assert_eq!(body["result"]["isError"], true, "{body}");
-        let (status, _) = f
-            .rest_create_issue(
-                &run.rest_token,
-                "app",
-                serde_json::json!({
-                    "title": "Bad milestone REST",
-                    "milestone_id": bad_ms,
-                }),
-            )
-            .await;
-        assert_eq!(status, 404);
     }
     assert_eq!(f.issue_count(f.repo_id).await, 1);
+    assert_eq!(f.issue_count(f.other_repo_id).await, 0);
 
-    // Existing labels + existing milestone succeed on both MCP and REST (quota still intact at 2).
+    // Valid MCP issue with existing labels + milestone succeeds (uses 1 of 2 quota).
     let (_, body) = f
         .mcp_call_create_issue(
             &run.mcp_token,
@@ -853,9 +836,50 @@ async fn own_repo_and_existing_labels_and_milestone_only() {
         )
         .await;
     assert_eq!(body["result"]["isError"], false, "{body}");
+    assert_eq!(f.issue_count(f.repo_id).await, 2);
+
+    // 2. REST boundary with direct-REST run token (`mcp_tools: None`, `repository_ids: None`).
+    let rest_token = f.replace_attempt_token(run.attempt_id, None, None).await;
+    let (status, body) = f
+        .rest_create_issue(
+            &rest_token,
+            "other",
+            serde_json::json!({ "title": "Cross repo REST" }),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(f.issue_count(f.other_repo_id).await, 0);
+
+    let (status, _) = f
+        .rest_create_issue(
+            &rest_token,
+            "app",
+            serde_json::json!({
+                "title": "Unknown label REST",
+                "labels": ["no-such-label"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 400);
+    for bad_ms in [999_999_i64, f.other_milestone_id] {
+        let (status, _) = f
+            .rest_create_issue(
+                &rest_token,
+                "app",
+                serde_json::json!({
+                    "title": "Bad milestone REST",
+                    "milestone_id": bad_ms,
+                }),
+            )
+            .await;
+        assert_eq!(status, 404);
+    }
+    assert_eq!(f.issue_count(f.repo_id).await, 2);
+
+    // Valid REST issue with existing label + milestone succeeds (uses 2 of 2 quota).
     let (status, created) = f
         .rest_create_issue(
-            &run.rest_token,
+            &rest_token,
             "app",
             serde_json::json!({
                 "title": "Valid REST issue",
@@ -877,17 +901,22 @@ async fn per_run_limit_enforced_concurrently_and_without_refund_on_delete() {
     f.put_profile_http(BOT, true, Some(2), None).await;
     let run = f.start_run().await;
 
-    // 6 concurrent calls (mix of MCP and REST) racing for 2 slots.
+    // A run token with `mcp_tools: None` can hit BOTH MCP and REST concurrently,
+    // exercising the same transaction lock from both doors at once.
+    let shared_token = f
+        .replace_attempt_token(run.attempt_id, None, Some(vec![f.repo_id]))
+        .await;
+
+    // 6 concurrent calls (3 MCP + 3 REST) racing for 2 slots.
     let futs = (0..6).map(|i| {
         let http = f.http.clone();
         let base = f.base.clone();
-        let mcp_token = run.mcp_token.clone();
-        let rest_token = run.rest_token.clone();
+        let token = shared_token.clone();
         async move {
             if i % 2 == 0 {
                 let resp = http
                     .post(format!("{base}/api/v1/mcp"))
-                    .bearer_auth(&mcp_token)
+                    .bearer_auth(&token)
                     .json(&serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": i,
@@ -909,7 +938,7 @@ async fn per_run_limit_enforced_concurrently_and_without_refund_on_delete() {
             } else {
                 let resp = http
                     .post(format!("{base}/api/v1/repos/alice/app/issues"))
-                    .bearer_auth(&rest_token)
+                    .bearer_auth(&token)
                     .json(&serde_json::json!({ "title": format!("Concurrent REST {i}") }))
                     .send()
                     .await
@@ -936,7 +965,7 @@ async fn per_run_limit_enforced_concurrently_and_without_refund_on_delete() {
 
     let (_, body) = f
         .mcp_call_create_issue(
-            &run.mcp_token,
+            &shared_token,
             serde_json::json!({ "owner": "alice", "repo": "app", "title": "Over limit MCP" }),
         )
         .await;
@@ -944,7 +973,7 @@ async fn per_run_limit_enforced_concurrently_and_without_refund_on_delete() {
     assert!(body.to_string().contains("limit of 2"), "{body}");
     let (status, body) = f
         .rest_create_issue(
-            &run.rest_token,
+            &shared_token,
             "app",
             serde_json::json!({ "title": "Over limit REST" }),
         )
@@ -960,7 +989,7 @@ async fn agent_cannot_assign_and_created_issue_starts_no_agent() {
     f.put_profile_http(BOT, true, Some(5), None).await;
     let run = f.start_run().await;
 
-    // Assignee attempts via MCP and REST are refused.
+    // Assignee attempts via MCP are refused.
     for payload in [
         serde_json::json!({
             "owner": "alice",
@@ -978,15 +1007,6 @@ async fn agent_cannot_assign_and_created_issue_starts_no_agent() {
         let (_, body) = f.mcp_call_create_issue(&run.mcp_token, payload).await;
         assert_eq!(body["result"]["isError"], true, "{body}");
     }
-    for payload in [
-        serde_json::json!({ "title": "REST assign name", "assignee": SECOND_BOT }),
-        serde_json::json!({ "title": "REST assign id", "assignee_id": f.second_bot.id }),
-        serde_json::json!({ "title": "REST assign null", "assignee": null }),
-    ] {
-        let (status, body) = f.rest_create_issue(&run.rest_token, "app", payload).await;
-        assert_eq!(status, 403, "{body}");
-    }
-    assert_eq!(f.issue_count(f.repo_id).await, 1);
 
     // Mentioning @second-agent and @alice-agent creates the issue without starting any run.
     let (_, body) = f
@@ -1001,6 +1021,17 @@ async fn agent_cannot_assign_and_created_issue_starts_no_agent() {
         )
         .await;
     assert_eq!(body["result"]["isError"], false, "{body}");
+
+    // Same assignee refusal on direct REST (including explicit null).
+    let rest_token = f.replace_attempt_token(run.attempt_id, None, None).await;
+    for payload in [
+        serde_json::json!({ "title": "REST assign name", "assignee": SECOND_BOT }),
+        serde_json::json!({ "title": "REST assign id", "assignee_id": f.second_bot.id }),
+        serde_json::json!({ "title": "REST assign null", "assignee": null }),
+    ] {
+        let (status, body) = f.rest_create_issue(&rest_token, "app", payload).await;
+        assert_eq!(status, 403, "{body}");
+    }
 
     let all_runs = rg_db::entities::agent_run::Entity::find()
         .all(&f.db)
@@ -1153,42 +1184,13 @@ async fn cancelled_or_finished_run_cannot_create_issues() {
     assert_eq!(resp.status(), 401);
 
     // Simulate a token still valid in middleware while the run row is already ended -> 409 Conflict!
-    let stale_rest = rg_core::auth::access_token::issue(
-        &f.db,
-        rg_core::auth::access_token::NewAccessToken {
-            user_id: f.bot.id,
-            name: "stale-after-cancel-rest".into(),
-            scopes: "repo".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            repository_ids: Some(vec![f.repo_id]),
-            mcp_tools: None,
-            deny_protected_merge: true,
-            write_ref_prefix: Some(format!("refs/heads/agent/{BOT}/")),
-            allow_git: true,
-            agent_run_attempt_id: Some(run.attempt_id),
-        },
-    )
-    .await
-    .unwrap()
-    .raw;
-    let stale_mcp = rg_core::auth::access_token::issue(
-        &f.db,
-        rg_core::auth::access_token::NewAccessToken {
-            user_id: f.bot.id,
-            name: "stale-after-cancel-mcp".into(),
-            scopes: "repo".into(),
-            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-            repository_ids: Some(vec![f.repo_id]),
-            mcp_tools: Some(rg_core::agent::run::RUN_MCP_TOOLS.join(",")),
-            deny_protected_merge: true,
-            write_ref_prefix: Some(format!("refs/heads/agent/{BOT}/")),
-            allow_git: true,
-            agent_run_attempt_id: Some(run.attempt_id),
-        },
-    )
-    .await
-    .unwrap()
-    .raw;
+    let stale_mcp = f
+        .replace_attempt_token(
+            run.attempt_id,
+            Some(rg_core::agent::run::RUN_MCP_TOOLS.join(",")),
+            Some(vec![f.repo_id]),
+        )
+        .await;
 
     assert!(
         !f.mcp_list_tools(&stale_mcp)
@@ -1206,6 +1208,9 @@ async fn cancelled_or_finished_run_cannot_create_issues() {
     assert_eq!(body["result"]["isError"], true, "{body}");
     assert!(body.to_string().contains("ended"), "{body}");
 
+    let stale_rest = f
+        .replace_attempt_token(run.attempt_id, None, Some(vec![f.repo_id]))
+        .await;
     let (status, body) = f
         .rest_create_issue(
             &stale_rest,
