@@ -575,6 +575,35 @@ pub(crate) struct VariantAction {
     /// the action becomes [`rg_process::ci_steps::BuiltIn::Download`].
     #[serde(default)]
     pub(crate) download: Option<DownloadActionSpec>,
+    /// Protocol-12 `actions/cache`, `actions/cache/restore`, or
+    /// `actions/cache/save` declaration. When `Some`, the action becomes
+    /// [`rg_process::ci_steps::BuiltIn::CacheRestore`] or
+    /// [`rg_process::ci_steps::BuiltIn::CacheSave`].
+    #[serde(default)]
+    pub(crate) cache_action: Option<CacheActionSpec>,
+}
+
+/// Declaration of a protocol-12 `actions/cache`, `actions/cache/restore`, or
+/// `actions/cache/save` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CacheActionSpec {
+    Restore {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restore_keys: Vec<String>,
+        paths: Vec<String>,
+        #[serde(default)]
+        save_on_success: bool,
+        #[serde(default)]
+        fail_on_cache_miss: bool,
+        #[serde(default)]
+        lookup_only: bool,
+    },
+    Save {
+        key: String,
+        paths: Vec<String>,
+    },
 }
 
 /// Options for a protocol-11 in-step `actions/upload-artifact`.
