@@ -1868,8 +1868,9 @@ mod number_allocation_tests {
         let (issue, _) = insert_with_repo_number_gated(
             &db,
             repo_id,
-            issue_model(repo_id, user_id, "mine"),
             None,
+            issue_model(repo_id, user_id, "mine"),
+            CreateLabels::None,
             None,
             Utc::now(),
             |attempt| {
@@ -2662,13 +2663,15 @@ mod issue_write_rights_tests {
 
         // 2) Restore writer, then revoke between `plan_assignment` and
         // `update_issue`'s write tx → 403, issue stays unassigned, 0 agent_runs.
+        let restore_tx = f.db.begin().await.expect("begin restore tx");
         rg_db::ops::repo_collaborator_ops::update_permission_in(
-            &f.db,
+            &restore_tx,
             f.collab.id,
             "write".to_string(),
         )
         .await
         .expect("restore writer write access");
+        restore_tx.commit().await.expect("commit restore tx");
         crate::repo::service::invalidate_perm_cache_repo(&f.db, f.repo.id);
 
         let db = f.db.clone();

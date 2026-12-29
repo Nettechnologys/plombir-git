@@ -12352,7 +12352,7 @@ mod pr_labels_round1_tests {
     /// event dispatch may replace or drop them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn update_pr_events_use_committed_snapshot_despite_concurrent_delete_or_edit() {
-        use rg_db::entities::{notification, watch, webhook};
+        use rg_db::entities::{notification, repo_watch, webhook};
         use sea_orm::ActiveModelTrait;
 
         let f = PrFixture::create().await;
@@ -12376,11 +12376,13 @@ mod pr_labels_round1_tests {
         .expect("insert webhook");
 
         // Writer watches the repo so owner's PR transitions create notifications.
-        watch::ActiveModel {
+        repo_watch::ActiveModel {
             id: sea_orm::NotSet,
             user_id: Set(f.writer.id),
             repo_id: Set(f.repo.id),
+            watch_state: Set("watching".to_string()),
             created_at: Set(now),
+            updated_at: Set(now),
         }
         .insert(&f.db)
         .await
@@ -12463,7 +12465,8 @@ mod pr_labels_round1_tests {
             )
             .await
             .expect("update_pr succeeds despite concurrent title overwrite");
-        tracker.drain().await;
+        tracker.close();
+        tracker.wait().await;
 
         assert_eq!(updated1.pull_request.title, "Committed Close Title");
         assert!(updated1.closed);
