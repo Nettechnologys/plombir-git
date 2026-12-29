@@ -199,7 +199,7 @@ runFixture(
     'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture --exact migrations::m20261007_000003_issue_comments_reference_their_issue::tests::the_reference_installs_over_orphans_on_a_server_database',
   ),
   0,
-  'ignored tests: 176 #[ignore] test(s) — 163 run by regression.yml',
+  'ignored tests: 178 #[ignore] test(s) — 165 run by regression.yml',
 );
 
 runFixture(

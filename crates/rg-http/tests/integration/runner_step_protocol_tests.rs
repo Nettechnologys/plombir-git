@@ -7641,7 +7641,9 @@ jobs:
     needs: cargo_cold
     runs-on: ubuntu-latest
     steps:
-      - run: echo "cargo-lock-v1" > Cargo.lock
+      - run: |
+          rm -rf target
+          echo "cargo-lock-v1" > Cargo.lock
       - id: cache
         uses: actions/cache@v4
         with:
@@ -7656,7 +7658,9 @@ jobs:
     needs: cargo_exact
     runs-on: ubuntu-latest
     steps:
-      - run: echo "cargo-lock-v2" > Cargo.lock
+      - run: |
+          rm -rf target
+          echo "cargo-lock-v2" > Cargo.lock
       - id: cache
         uses: actions/cache@v4
         with:
@@ -7723,6 +7727,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
+          rm -rf ~/.npm ~/.cache/pip ~/go/pkg/mod dir-a dir-b dir-c empty-hash-dir
           echo "pkg-v2" > package-lock.json
           echo "req-v1" > requirements.txt
           echo "go-v2" > go.sum
@@ -7795,6 +7800,7 @@ jobs:
     needs: split_save
     runs-on: ubuntu-latest
     steps:
+      - run: rm -rf split-dir
       - id: r
         uses: actions/cache/restore@v4
         with:
@@ -8152,7 +8158,9 @@ jobs:
     container:
       image: alpine:3.20
     steps:
-      - run: echo "lock-v2" > Cargo.lock
+      - run: |
+          rm -rf ~/.cargo/cache target
+          echo "lock-v2" > Cargo.lock
       - id: c
         uses: actions/cache@v4
         with:
