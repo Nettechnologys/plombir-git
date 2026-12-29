@@ -2195,6 +2195,11 @@ async fn create_variant_jobs(
                 // promoted row upload, upgrade it in place into `BuiltIn::Upload`
                 // so it keeps its position, condition, id and runtime
                 // expressions, runs on protocol 11, and is never published twice.
+                let upload_opts = job_config
+                    .action_templates
+                    .as_ref()
+                    .and_then(|templates| templates.artifact_upload)
+                    .unwrap_or_default();
                 let mut upgraded = false;
                 for action in &mut context.actions {
                     let needs_upgrade = matches!(
@@ -2215,10 +2220,10 @@ async fn create_variant_jobs(
                             action.does = rg_process::ci_steps::BuiltIn::Upload {
                                 name: dyn_name,
                                 paths: dyn_paths,
-                                if_no_files_found: Default::default(),
-                                retention_days: None,
-                                overwrite: false,
-                                include_hidden_files: true,
+                                if_no_files_found: upload_opts.if_no_files_found,
+                                retention_days: upload_opts.retention_days,
+                                overwrite: upload_opts.overwrite,
+                                include_hidden_files: upload_opts.include_hidden_files,
                             };
                             action.answered_before = false;
                             upgraded = true;
@@ -2236,10 +2241,10 @@ async fn create_variant_jobs(
                         does: rg_process::ci_steps::BuiltIn::Upload {
                             name,
                             paths,
-                            if_no_files_found: Default::default(),
-                            retention_days: None,
-                            overwrite: false,
-                            include_hidden_files: true,
+                            if_no_files_found: upload_opts.if_no_files_found,
+                            retention_days: upload_opts.retention_days,
+                            overwrite: upload_opts.overwrite,
+                            include_hidden_files: upload_opts.include_hidden_files,
                         },
                         answered_before: false,
                     });

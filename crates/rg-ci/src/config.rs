@@ -517,6 +517,11 @@ pub(crate) struct ActionJobTemplates {
     /// for the reason [`Self::artifact_name`] has it.
     #[serde(default)]
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+    /// Options from the step when a single trailing `actions/upload-artifact`
+    /// stays on the row template and may later be promoted into
+    /// `BuiltIn::Upload` during matrix expansion (Round 3 H4).
+    #[serde(default)]
+    pub(crate) artifact_upload: Option<UploadActionOptions>,
     /// `actions/cache`'s `path:` lines, likewise; `cache.paths` is empty then.
     #[serde(default)]
     pub(crate) cache_paths: Option<Vec<ActionTemplate>>,
@@ -645,6 +650,7 @@ impl ActionJobTemplates {
             && self.environment.is_none()
             && self.artifact_name.is_none()
             && self.artifact_paths.is_none()
+            && self.artifact_upload.is_none()
             && self.cache_paths.is_none()
             && self.display_name.is_none()
             && self.allow_failure.is_none()
