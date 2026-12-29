@@ -6916,6 +6916,13 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
     use sea_orm::EntityTrait;
 
     let (db, dir) = crate::common::setup_test_db().await;
+    // Give the external runner its own workspace ids, as in run_within.
+    db.execute_unprepared(&format!(
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('pipeline_jobs', {})",
+        3_000_000 + i64::from(std::process::id()) * 10
+    ))
+    .await
+    .unwrap();
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
     let mut state = crate::common::build_test_app_state_with(
@@ -6946,7 +6953,7 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
         .as_i64()
         .unwrap();
 
-    // Commit real local JS + composite actions and two workflows so `CiEngine`
+    // Commit real local JS + composite actions and one workflow so `CiEngine`
     // itself runs `expand_actions` + `to_ci_config` and writes the jobs.
     let js_action = "\
 outputs:
@@ -6969,7 +6976,7 @@ runs:
       if: failure()
       run: echo caught
 ";
-    let js_workflow = "\
+    let workflow = "\
 on: workflow_dispatch
 jobs:
   js-coe:
@@ -6979,10 +6986,6 @@ jobs:
         uses: ./.github/actions/js
         continue-on-error: true
       - run: echo \"val=${{ steps.js.outputs.val }}\"
-";
-    let comp_workflow = "\
-on: workflow_dispatch
-jobs:
   comp-coe:
     runs-on: ubuntu-latest
     steps:
@@ -7011,8 +7014,7 @@ jobs:
         (".github/actions/js/pre.js", "console.log('pre');\n"),
         (".github/actions/js/main.js", "console.log('main');\n"),
         (".github/actions/comp/action.yml", comp_action),
-        (".gitea/workflows/js.yml", js_workflow),
-        (".gitea/workflows/comp.yml", comp_workflow),
+        (".gitea/workflows/ci.yml", workflow),
     ] {
         let res = client
             .post(format!("{base}/api/v1/repos/coe-proto/coe/contents/{path}"))
@@ -7048,7 +7050,9 @@ jobs:
         let proto = protocol.to_string();
         async move {
             client
-                .get(format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1"))
+                .get(format!(
+                    "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=10"
+                ))
                 .bearer_auth(token)
                 .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, proto)
                 .send()
@@ -7057,7 +7061,7 @@ jobs:
         }
     };
 
-    // Trigger real workflow_dispatch -> expands both workflows into real jobs.
+    // Put the three calls in the same stage so none waits on another workflow.
     let dispatched = client
         .post(format!("{base}/api/v1/repos/coe-proto/coe/pipelines"))
         .bearer_auth(&owner_token)
@@ -7080,14 +7084,39 @@ jobs:
         .iter()
         .find(|j| j.name.ends_with("builtin-coe"))
         .unwrap();
+    assert_eq!(js_job.stage_id, builtin.stage_id);
+    assert_eq!(comp_job.stage_id, builtin.stage_id);
+    assert_eq!(builtin.status, "pending", "{:?}", builtin.log);
     // Poll each job separately to check its minimum protocol.
     db.execute_unprepared(&format!(
         "UPDATE pipeline_jobs SET status = 'manual' WHERE id IN ({}, {})",
-        comp_job.id, builtin.id
+        comp_job.id, js_job.id
     ))
     .await
     .unwrap();
 
+    for protocol in ["9", "10", "11", "12"] {
+        let response = poll_proto(protocol).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "{protocol}"
+        );
+        assert!(response.text().await.unwrap().contains("13"));
+    }
+    let response = poll_proto("13").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], builtin.id);
+    assert_eq!(body["actions"][0]["continue_on_error"], true);
+    serde_json::from_value::<rg_runner::api::PollJobResponse>(body).unwrap();
+
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        js_job.id
+    ))
+    .await
+    .unwrap();
     // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 on real expanded JS job.
     let old = poll_proto(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()).await;
     assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
@@ -7110,49 +7139,11 @@ jobs:
     let body_p9 = claimed_p9.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body_p9["job_id"].as_i64(), Some(comp_job.id));
 
+    // Run the same composite end-to-end through the external runner.
+    let run_job_id = comp_job.id;
     db.execute_unprepared(&format!(
-        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
-        builtin.id
-    ))
-    .await
-    .unwrap();
-    for protocol in ["9", "10", "11", "12"] {
-        let response = poll_proto(protocol).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::UPGRADE_REQUIRED,
-            "{protocol}"
-        );
-        assert!(response.text().await.unwrap().contains("13"));
-    }
-    let response = poll_proto("13").await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(body["job_id"], builtin.id);
-    assert_eq!(body["actions"][0]["continue_on_error"], true);
-    serde_json::from_value::<rg_runner::api::PollJobResponse>(body).unwrap();
-
-    // Re-queue the real expanded `comp-coe` job under a process-unique id and
-    // run it end-to-end through the real external runner (`rg-runner`).
-    let run_job_id = 3_000_000 + i64::from(std::process::id());
-    db.execute_unprepared("PRAGMA foreign_keys = OFF")
-        .await
-        .unwrap();
-    db.execute_unprepared(&format!(
-        "UPDATE pipeline_steps SET job_id = {run_job_id} WHERE job_id = {}",
-        comp_job.id
-    ))
-    .await
-    .unwrap();
-    db.execute_unprepared(&format!(
-        "UPDATE pipeline_jobs SET id = {run_job_id}, status = 'pending', runner_id = NULL, started_at = NULL WHERE id = {}",
-        comp_job.id
-    ))
-    .await
-    .unwrap();
-    db.execute_unprepared("PRAGMA foreign_keys = ON")
-        .await
-        .unwrap();
+        "UPDATE pipeline_jobs SET status = 'pending', runner_id = NULL, started_at = NULL WHERE id = {run_job_id}"
+    )).await.unwrap();
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
