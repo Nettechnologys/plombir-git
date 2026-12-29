@@ -60,7 +60,7 @@ async fn the_upgrade_reads_the_mark_it_added_on_a_pool_of_several_connections() 
         .expect("the upgrade over a populated database");
 
     let keys: Vec<(i64, Option<String>)> = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT id, name_key FROM repositories ORDER BY id".to_string(),
         ))

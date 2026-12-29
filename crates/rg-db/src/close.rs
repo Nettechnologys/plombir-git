@@ -7,12 +7,19 @@
 
 use std::time::Duration;
 
-use sea_orm::{ConnectionTrait as _, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{sqlx, DatabaseBackend, DatabaseConnection};
+use tokio::time::Instant;
 
-/// How long moving the WAL into the database, and then closing it, may each
-/// take. A supervisor kills a process that takes too long to stop, and nothing
-/// is lost when this does not finish.
-const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long all of it may take: moving the WAL into the database and closing
+/// the pools. A supervisor kills a process that takes too long to stop, and
+/// nothing is lost when this does not finish. What keeps the first step waiting
+/// is a connection in use, and the second one waits for the same connection, so
+/// they share the time instead of having it twice.
+const TIME_LIMIT: Duration = Duration::from_secs(5);
+
+/// What the first step leaves of [`TIME_LIMIT`] to the second. A pool that nobody
+/// uses closes in far less, but not in no time at all.
+const TIME_TO_CLOSE: Duration = Duration::from_secs(1);
 
 /// Close the pools of one database: `db`, and `writer` if writes have a pool of
 /// their own. On SQLite everything is in the database file afterwards.
@@ -21,14 +28,15 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// the work that uses them. A statement still running is waited for.
 pub async fn close(db: &DatabaseConnection, writer: Option<&DatabaseConnection>) {
     let writer = writer.unwrap_or(db);
+    let deadline = Instant::now() + TIME_LIMIT;
     if writer.get_database_backend() == DatabaseBackend::Sqlite {
-        empty_the_wal(writer).await;
+        empty_the_wal(writer, deadline - TIME_TO_CLOSE).await;
     }
     // At the same time: one that is stuck must not keep the other open.
     let closing = async { tokio::join!(close_pool(db), close_pool(writer)) };
-    if tokio::time::timeout(STEP_TIMEOUT, closing).await.is_err() {
+    if tokio::time::timeout_at(deadline, closing).await.is_err() {
         tracing::warn!(
-            timeout_secs = STEP_TIMEOUT.as_secs(),
+            timeout_secs = TIME_LIMIT.as_secs(),
             "the database is still in use at the end of the process; leaving it open"
         );
     }
@@ -45,15 +53,24 @@ async fn close_pool(db: &DatabaseConnection) {
 /// SQLite does it by itself when the last connection closes. This is for the
 /// stop that cannot wait for that: one stuck reader is enough to keep a
 /// connection open.
-async fn empty_the_wal(db: &DatabaseConnection) {
-    let checkpoint = db.query_one(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "PRAGMA wal_checkpoint(TRUNCATE)",
-    ));
-    let busy = match tokio::time::timeout(STEP_TIMEOUT, checkpoint).await {
-        Ok(Ok(Some(row))) => row.try_get_by_index::<i32>(0).map(|busy| busy != 0),
-        Ok(Ok(None)) => Ok(false),
-        Ok(Err(error)) => Err(error),
+async fn empty_the_wal(db: &DatabaseConnection, deadline: Instant) {
+    let checkpoint = async {
+        let mut connection = db.get_sqlite_connection_pool().acquire().await?;
+        // SQLite waits for the readers on its own thread, where nothing stops it at
+        // the deadline: the connection would still be in use when it is to be closed.
+        let patience = deadline.saturating_duration_since(Instant::now());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA busy_timeout = {}",
+            patience.as_millis()
+        )))
+        .execute(&mut *connection)
+        .await?;
+        sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *connection)
+            .await
+    };
+    let busy = match tokio::time::timeout_at(deadline, checkpoint).await {
+        Ok(checkpoint) => checkpoint.map(|busy| busy != 0),
         Err(_) => Ok(true),
     };
     match busy {
@@ -68,6 +85,8 @@ async fn empty_the_wal(db: &DatabaseConnection) {
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{ConnectionTrait as _, Statement};
+
     use super::*;
 
     async fn open_database(url: &str) -> DatabaseConnection {
@@ -116,6 +135,108 @@ mod tests {
         drop(stuck);
     }
 
+    /// A read still under way keeps the WAL from being emptied and its
+    /// connection from being closed. The stop waits for it once, not twice.
+    #[tokio::test]
+    async fn a_read_under_way_holds_up_the_stop_only_once() {
+        use sea_orm::TransactionTrait as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stop.db");
+        let db = open_database(&format!("sqlite://{}?mode=rwc", path.display())).await;
+        db.execute_unprepared("CREATE TABLE t (n INTEGER)")
+            .await
+            .unwrap();
+        let reading = db.begin().await.unwrap();
+        reading
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM t",
+            ))
+            .await
+            .unwrap();
+        db.execute_unprepared("INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        close(&db, None).await;
+
+        let took = started.elapsed();
+        assert!(
+            took < TIME_LIMIT + Duration::from_secs(3),
+            "closing took {took:?}"
+        );
+        assert!(
+            db.execute_unprepared("SELECT 1").await.is_err(),
+            "the pool still hands out connections"
+        );
+        drop(reading);
+    }
+
+    /// Whichever of the two pools is in use and takes all the time there is for the
+    /// WAL, the other one is closed: its connections too, not only its door.
+    #[tokio::test]
+    async fn a_pool_in_use_does_not_keep_the_other_one_open() {
+        use sea_orm::TransactionTrait as _;
+        let stop = |writing: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite://{}?mode=rwc", dir.path().join("stop.db").display());
+            let db = open_database(&url).await;
+            let writer = crate::open_write_pool(
+                &url,
+                crate::TEST_CONNECT_TIMEOUT_SECS,
+                crate::DEFAULT_IDLE_TIMEOUT_SECS,
+                &db,
+            )
+            .await
+            .unwrap();
+            writer
+                .execute_unprepared("CREATE TABLE t (n INTEGER)")
+                .await
+                .unwrap();
+            let (in_use, free) = if writing {
+                (&writer, &db)
+            } else {
+                (&db, &writer)
+            };
+            let working = in_use.begin().await.unwrap();
+            working
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT COUNT(*) FROM t",
+                ))
+                .await
+                .unwrap();
+            if !writing {
+                writer
+                    .execute_unprepared("INSERT INTO t VALUES (1)")
+                    .await
+                    .unwrap();
+            }
+            assert_ne!(free.get_sqlite_connection_pool().size(), 0);
+
+            let started = Instant::now();
+            close(&db, Some(&writer)).await;
+
+            let took = started.elapsed();
+            assert!(
+                took >= TIME_LIMIT - TIME_TO_CLOSE,
+                "nothing was in the way, writing: {writing}, {took:?}"
+            );
+            assert!(
+                took < TIME_LIMIT + Duration::from_secs(1),
+                "closing took {took:?}, writing: {writing}"
+            );
+            assert_eq!(
+                free.get_sqlite_connection_pool().size(),
+                0,
+                "connections of the free pool are still open, writing: {writing}"
+            );
+            drop(working);
+        };
+        tokio::join!(stop(true), stop(false));
+    }
+
     #[tokio::test]
     async fn a_large_write_does_not_leave_a_large_wal_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -125,7 +246,7 @@ mod tests {
         ))
         .await;
         let limit: i64 = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "PRAGMA journal_size_limit",
             ))

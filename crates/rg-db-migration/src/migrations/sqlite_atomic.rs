@@ -143,7 +143,7 @@ pub(super) async fn record_in_rebuild(
 }
 
 async fn record<C: ConnectionTrait>(db: &C, version: &str) -> Result<(), DbErr> {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         RECORD,
         [version.into(), unix_seconds().into()],
@@ -154,7 +154,7 @@ async fn record<C: ConnectionTrait>(db: &C, version: &str) -> Result<(), DbErr> 
 
 async fn is_recorded(db: &DatabaseConnection, version: &str) -> Result<bool, DbErr> {
     Ok(db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT 1 FROM seaql_migrations WHERE version = ?",
             [version.into()],

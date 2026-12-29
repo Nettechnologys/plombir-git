@@ -65,7 +65,7 @@
 use std::future::Future;
 
 use sea_orm::sqlx::{Executor as _, Row as _, Sqlite};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::SchemaManagerConnection;
 
@@ -110,6 +110,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => sqlite_rebuild(manager, Shape::NamespaceKey).await,
             DatabaseBackend::Postgres => postgres_up(manager).await,
             DatabaseBackend::MySql => mysql_up(manager).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 
@@ -118,6 +119,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => sqlite_rebuild(manager, Shape::OwnerAccount).await,
             DatabaseBackend::Postgres => postgres_down(manager).await,
             DatabaseBackend::MySql => mysql_down(manager).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 }
@@ -200,15 +202,15 @@ where
     Fut: Future<Output = Result<(), DbErr>>,
 {
     let pool = match manager.get_connection() {
-        SchemaManagerConnection::Connection(
-            db @ DatabaseConnection::SqlxSqlitePoolConnection(_),
-        ) => db.get_sqlite_connection_pool(),
+        SchemaManagerConnection::Connection(db) if super::is_sqlite_pool(db) => {
+            db.get_sqlite_connection_pool()
+        }
         SchemaManagerConnection::Connection(_) => {
             return Err(DbErr::Migration(
                 "m20260730_000001: SQLite rebuild received a non-SQLite connection".to_string(),
             ));
         }
-        SchemaManagerConnection::Transaction(_) => {
+        SchemaManagerConnection::Transaction(_) | SchemaManagerConnection::OwnedTransaction(_) => {
             return Err(DbErr::Migration(
                 "m20260730_000001: SQLite rebuild requires a non-transactional migration \
                  connection so its connection-local PRAGMAs can be set before BEGIN; list \
@@ -588,7 +590,7 @@ async fn sqlite_execute(
     sql: &str,
 ) -> Result<(), DbErr> {
     (&mut **connection)
-        .execute(sql)
+        .execute(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
         .await
         .map(|_| ())
         .map_err(|error| sqlite_error(action, error))
@@ -600,7 +602,7 @@ async fn sqlite_scalar(
     sql: &str,
 ) -> Result<Option<i64>, DbErr> {
     (&mut **connection)
-        .fetch_optional(sql)
+        .fetch_optional(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
         .await
         .map_err(|error| sqlite_error(action, error))?
         .map(|row| {
@@ -616,7 +618,7 @@ async fn sqlite_optional_string(
     sql: &str,
 ) -> Result<Option<String>, DbErr> {
     (&mut **connection)
-        .fetch_optional(sql)
+        .fetch_optional(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
         .await
         .map_err(|error| sqlite_error(action, error))?
         .map(|row| {
@@ -763,7 +765,7 @@ async fn postgres_unique_constraint(
 ) -> Result<Option<String>, DbErr> {
     let row = manager
         .get_connection()
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"
             SELECT con.conname AS conname
@@ -926,7 +928,7 @@ async fn mysql_index_matching(
 
     let row = manager
         .get_connection()
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::MySql,
             &sql,
             values,
@@ -942,7 +944,7 @@ async fn mysql_index_matching(
 async fn mysql_column_exists(manager: &SchemaManager<'_>, column: &str) -> Result<bool, DbErr> {
     let row = manager
         .get_connection()
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::MySql,
             "SELECT COLUMN_NAME AS col
              FROM information_schema.COLUMNS

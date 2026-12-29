@@ -275,6 +275,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
             DatabaseBackend::Sqlite => "EXPLAIN QUERY PLAN ",
             DatabaseBackend::Postgres => "EXPLAIN ",
             DatabaseBackend::MySql => "EXPLAIN FORMAT=JSON ",
+            _ => unreachable!("no other database is supported"),
         },
     );
     let rows = if backend == DatabaseBackend::Postgres {
@@ -282,11 +283,11 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
         tx.execute_unprepared("SET LOCAL enable_seqscan = off")
             .await
             .unwrap();
-        let rows = tx.query_all(statement).await.unwrap();
+        let rows = tx.query_all_raw(statement).await.unwrap();
         tx.rollback().await.unwrap();
         rows
     } else {
-        db.query_all(statement).await.unwrap()
+        db.query_all_raw(statement).await.unwrap()
     };
     let index = "idx_ci_cache_entries_prefix_lookup";
     if backend == DatabaseBackend::MySql {

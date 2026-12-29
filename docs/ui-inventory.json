@@ -1585,6 +1585,14 @@
     },
     {
       "method": "POST",
+      "url": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-question",
+      "access": "RepoAuthRead",
+      "handler": "api::agent_runs::ask_question",
+      "testedIn": [],
+      "reachedFromUi": false
+    },
+    {
+      "method": "POST",
       "url": "/api/v1/repos/{owner}/{name}/issues/{number}/comments",
       "access": "RepoAuthRead",
       "handler": "api::issues::add_comment",
@@ -10847,9 +10855,19 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "i18n:agent_runs.question_waiting",
+          "line": 724,
+          "via": null,
+          "href": "`/${owner}/${repo}/issues/${run.issue_number}#comment-${run.question.comment_id}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:agent_runs.cancelling",
-          "line": 726,
+          "line": 735,
           "via": null,
           "href": null,
           "handler": "() => cancelRun(run)",
@@ -10977,7 +10995,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 764,
+          "line": 773,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -10987,7 +11005,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 765,
+          "line": 774,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -10997,7 +11015,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 771,
+          "line": 780,
           "via": null,
           "href": null,
           "handler": null,
@@ -11007,7 +11025,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 776,
+          "line": 785,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -11134,7 +11152,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 779,
+          "line": 788,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -11144,7 +11162,7 @@
         {
           "tag": "form",
           "label": "setIssueState(issue?.state === 'open' ? 'closed' : 'open')} ",
-          "line": 794,
+          "line": 803,
           "via": null,
           "href": null,
           "handler": "handleComment",
@@ -11292,7 +11310,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 795,
+          "line": 804,
           "via": null,
           "href": null,
           "handler": null,
@@ -11302,7 +11320,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.comment",
-          "line": 797,
+          "line": 806,
           "via": null,
           "href": null,
           "handler": null,
@@ -11312,7 +11330,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.close_issue",
-          "line": 799,
+          "line": 808,
           "via": null,
           "href": null,
           "handler": "() => setIssueState(issue?.state === 'open' ? 'closed' : 'open')",
@@ -11440,7 +11458,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.delete.button",
-          "line": 811,
+          "line": 820,
           "via": null,
           "href": null,
           "handler": "() => { issueDeleteOpen = true; issueDeleteError = ''; }",
@@ -11450,7 +11468,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 830,
+          "line": 839,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -11578,7 +11596,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 833,
+          "line": 842,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -11588,7 +11606,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 846,
+          "line": 855,
           "via": null,
           "href": null,
           "handler": "confirmDeleteIssue",
@@ -11617,7 +11635,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 849,
+          "line": 858,
           "via": null,
           "href": null,
           "handler": "closeDeleteIssue",
@@ -23906,7 +23924,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.lfs_locks.force_unlock",
-          "line": 130,
+          "line": 131,
           "via": null,
           "href": null,
           "handler": "() => forceUnlock(lock)",
@@ -23931,7 +23949,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.lfs_locks.more",
-          "line": 143,
+          "line": 145,
           "via": null,
           "href": null,
           "handler": "loadMore",
@@ -24085,7 +24103,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.lfs_storage.remove",
-          "line": 251,
+          "line": 252,
           "via": null,
           "href": null,
           "handler": "() => remove([object.oid])",
@@ -24148,7 +24166,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.lfs_storage.more",
-          "line": 263,
+          "line": 265,
           "via": null,
           "href": null,
           "handler": "loadMore",
@@ -32857,7 +32875,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 119,
+          "line": 120,
           "via": null,
           "href": "`/${run.repository}`",
           "handler": null,
@@ -32867,7 +32885,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 121,
+          "line": 122,
           "via": null,
           "href": "`/${run.repository}/issues/${run.issue_number}`",
           "handler": null,
@@ -32877,7 +32895,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 129,
+          "line": 130,
           "via": null,
           "href": "`/${run.repository}/pulls/${run.pull_request_number}`",
           "handler": null,
@@ -32886,8 +32904,18 @@
         },
         {
           "tag": "a",
+          "label": "i18n:agent_runs.question_waiting",
+          "line": 136,
+          "via": null,
+          "href": "`/${run.repository}/issues/${run.issue_number}#comment-${run.question.comment_id}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
           "label": "i18n:agent_runs.live_log",
-          "line": 138,
+          "line": 148,
           "via": null,
           "href": "agentRunLogHref(run.repository, run.pipeline_id)",
           "handler": null,
@@ -32897,7 +32925,7 @@
         {
           "tag": "button",
           "label": "i18n:agent_runs.cancelling",
-          "line": 148,
+          "line": 158,
           "via": null,
           "href": null,
           "handler": "() => cancelRun(run)",

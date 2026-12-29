@@ -129,7 +129,7 @@ mod tests {
 
         for id in [1, 2] {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DbBackend::Sqlite,
                     format!(
                         "SELECT auto_provision, allowed_email_domains FROM sso_providers WHERE id = {id}"

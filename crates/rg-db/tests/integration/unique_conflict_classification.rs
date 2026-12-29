@@ -635,7 +635,7 @@ async fn pr_cascade_after_live_queue_read_is_typed_absence() {
             );
         }
 
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "CREATE TRIGGER delete_queue_pr_before_live_validation \
@@ -704,7 +704,7 @@ async fn repository_cascade_after_terminal_queue_read_is_typed_absence() {
         "the fixture entry must be terminal before it is recycled"
     );
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_queue_repo_before_terminal_recycle \

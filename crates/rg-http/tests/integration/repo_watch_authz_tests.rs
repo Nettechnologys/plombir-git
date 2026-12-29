@@ -67,7 +67,7 @@ async fn repository_cascade_during_existing_watch_update_is_typed_not_found() {
         .await
         .expect("read the watch")
         .expect("the watch exists");
-    db.execute(sea_orm::Statement::from_string(
+    db.execute_raw(sea_orm::Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_watch_repo_before_http_update \
@@ -131,7 +131,7 @@ async fn user_cascade_during_existing_watch_update_is_typed_not_found() {
         .await
         .expect("read the watch")
         .expect("the watch exists");
-    db.execute(sea_orm::Statement::from_string(
+    db.execute_raw(sea_orm::Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_watch_user_before_http_update \

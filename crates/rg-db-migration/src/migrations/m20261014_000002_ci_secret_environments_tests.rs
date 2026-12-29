@@ -87,7 +87,7 @@ async fn fixture(label: &str) -> (DatabaseConnection, TempDb) {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("run scalar query")
         .expect("scalar query returns a row")
@@ -106,7 +106,7 @@ async fn has_table(db: &DatabaseConnection, table: &str) -> bool {
 
 /// Every pre-migration secret, by id, name and ciphertext.
 async fn secrets(db: &DatabaseConnection) -> Vec<(i64, String, String)> {
-    db.query_all(Statement::from_string(
+    db.query_all_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "SELECT id, name, encrypted_value FROM ci_secrets ORDER BY id",
     ))

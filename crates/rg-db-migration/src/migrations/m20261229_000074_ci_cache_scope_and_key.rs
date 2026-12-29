@@ -86,6 +86,7 @@ impl MigrationTrait for Migration {
                 .string_len(512)
                 .null()
                 .to_owned(),
+            _ => unreachable!("no other database is supported"),
         };
 
         let index = match backend {

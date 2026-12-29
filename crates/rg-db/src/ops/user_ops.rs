@@ -157,11 +157,11 @@ async fn lock_administrators_and_touch(
     by: Option<i64>,
     target: i64,
 ) -> Result<Vec<i64>> {
-    if transaction.get_database_backend() == DbBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(transaction) == DbBackend::Sqlite {
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                Expr::col(user::Column::SessionVersion).into(),
+                Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(target))
             .exec(transaction)
@@ -535,7 +535,7 @@ pub async fn find_by_ldap_provider_and_uid(
 }
 
 /// Find a user by id.
-pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<User>> {
+pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<User>> {
     UserEntity::find_by_id(id)
         .one(db)
         .await
@@ -797,7 +797,7 @@ async fn update_for(
             UserEntity::update_many()
                 .col_expr(
                     user::Column::SessionVersion,
-                    Expr::col(user::Column::SessionVersion).into(),
+                    Expr::col(user::Column::SessionVersion),
                 )
                 .filter(user::Column::Id.eq(id))
                 .exec(&transaction)
@@ -1391,7 +1391,7 @@ where
     UserEntity::update_many()
         .col_expr(
             user::Column::TotpSecret,
-            Expr::col(user::Column::PendingTotpSecret).into(),
+            Expr::col(user::Column::PendingTotpSecret),
         )
         .col_expr(
             user::Column::PendingTotpSecret,
@@ -1553,7 +1553,7 @@ pub async fn reset_factors_by_administrator(
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                Expr::col(user::Column::SessionVersion).into(),
+                Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(user_id))
             .exec(&txn)
@@ -2101,7 +2101,7 @@ pub async fn finalize_standing_credential_owner(
 /// nothing on its own, so it stops the moment its owner does.
 ///
 /// `Ok(true)` for a human account, which has no owner to consult.
-pub async fn bot_owner_is_usable(db: &DatabaseConnection, account: &User) -> Result<bool> {
+pub async fn bot_owner_is_usable(db: &impl ConnectionTrait, account: &User) -> Result<bool> {
     let Some(owner_id) = account.bot_owner_id else {
         return Ok(true);
     };
@@ -2172,7 +2172,7 @@ pub async fn record_failed_login(
     max_attempts: i32,
 ) -> Result<bool> {
     let now = chrono::Utc::now();
-    let threshold = max_attempts.max(1);
+    let threshold = Ord::max(max_attempts, 1);
     let locked_until = now + chrono::Duration::minutes(15);
     // A statement of its own: MySQL reads what an UPDATE has assigned already,
     // so one that clears the lock could not tell afterwards that there was one.
@@ -2508,7 +2508,7 @@ pub async fn update_email(
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                Expr::col(user::Column::SessionVersion).into(),
+                Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(user_id))
             .exec(&txn)
@@ -2546,7 +2546,7 @@ pub async fn complete_email_change(
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                Expr::col(user::Column::SessionVersion).into(),
+                Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(user_id))
             .exec(&txn)
@@ -2566,7 +2566,7 @@ pub async fn complete_email_change(
             .filter(confirmation::Column::UserId.eq(user_id))
             .filter(confirmation::Column::TokenHash.eq(&link.token_hash))
             .filter(exact::eq(
-                txn.get_database_backend(),
+                ConnectionTrait::get_database_backend(&txn),
                 confirmation::Column::Email,
                 &link.email,
             ))
@@ -2614,7 +2614,7 @@ async fn write_confirmed_email(
         .filter(user::Column::IsActive.eq(true))
         .filter(user::Column::DeletedAt.is_null())
         .filter(exact::eq(
-            txn.get_database_backend(),
+            ConnectionTrait::get_database_backend(txn),
             user::Column::Email,
             email,
         ))
@@ -2698,7 +2698,7 @@ async fn admin_unlock_once(
     UserEntity::update_many()
         .col_expr(
             user::Column::SessionVersion,
-            Expr::col(user::Column::SessionVersion).into(),
+            Expr::col(user::Column::SessionVersion),
         )
         .filter(user::Column::Id.eq(user_id))
         .exec(&transaction)

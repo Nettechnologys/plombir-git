@@ -301,7 +301,7 @@ pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<()> {
     ReleaseEntity::update_many()
         .col_expr(
             release::Column::UpdatedAt,
-            Expr::col(release::Column::UpdatedAt).into(),
+            Expr::col(release::Column::UpdatedAt),
         )
         .filter(release::Column::Id.eq(id))
         .exec(transaction)

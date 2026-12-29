@@ -27,7 +27,7 @@
 //!   still authorizes nothing (`pr_review_ops::current_approvers`).
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect,
     RelationTrait, TransactionTrait,

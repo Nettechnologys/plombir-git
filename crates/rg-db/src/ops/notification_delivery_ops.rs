@@ -77,7 +77,7 @@ pub async fn lock_account(db: &impl ConnectionTrait, user_id: i64) -> Result<Opt
     user::Entity::update_many()
         .col_expr(
             user::Column::SessionVersion,
-            Expr::col(user::Column::SessionVersion).into(),
+            Expr::col(user::Column::SessionVersion),
         )
         .filter(user::Column::Id.eq(user_id))
         .exec(db)
@@ -700,7 +700,7 @@ pub async fn due(db: &impl ConnectionTrait, limit: u64) -> Result<Vec<i64>> {
         .filter(due_now(PRIORITY_ACTIVITY, now))
         .order_by_asc(delivery::Column::NextAttemptAt)
         .order_by_asc(delivery::Column::Id)
-        .limit(ACTIVITY_PAGE.min(limit))
+        .limit(Ord::min(ACTIVITY_PAGE, limit))
         .into_tuple::<i64>()
         .all(db)
         .await?;
@@ -750,7 +750,9 @@ async fn due_per_recipient(
         .order_by(Alias::new("next_attempt_at"), Order::Asc)
         .order_by(Alias::new("id"), Order::Asc)
         .limit(limit);
-    let rows = db.query_all(db.get_database_backend().build(&page)).await?;
+    let rows = db
+        .query_all_raw(db.get_database_backend().build(&page))
+        .await?;
     rows.iter()
         .map(|row| row.try_get::<i64>("", "id").map_err(Into::into))
         .collect()

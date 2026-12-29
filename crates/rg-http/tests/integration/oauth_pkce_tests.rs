@@ -120,7 +120,7 @@ fn signed_cookie_value(cookie: &str) -> String {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: String) -> i64 {
-    db.query_one(Statement::from_string(db.get_database_backend(), sql))
+    db.query_one_raw(Statement::from_string(db.get_database_backend(), sql))
         .await
         .expect("query scalar")
         .expect("scalar query returned one row")
@@ -484,7 +484,7 @@ async fn oidc_callback_uses_discovery_and_pkce_and_rejects_missing_verifier() {
         "SELECT COUNT(*) AS n FROM login_logs WHERE success = 1".to_string(),
     )
     .await;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER retire_user_inside_sso_finalizer \
@@ -662,7 +662,7 @@ async fn linking_and_unlinking_an_external_identity_are_journalled_without_its_t
     // produced, not against a hand-written fixture, so a migration that brings
     // the columns back is caught here even if nothing writes them yet.
     let credential_columns = db
-        .query_one(rg_db::sea_orm::Statement::from_string(
+        .query_one_raw(rg_db::sea_orm::Statement::from_string(
             rg_db::sea_orm::DatabaseBackend::Sqlite,
             "SELECT COUNT(*) AS n FROM pragma_table_info('oauth_accounts') \
              WHERE name IN ('access_token', 'refresh_token', 'token_expires_at')"
@@ -809,7 +809,7 @@ async fn linking_and_unlinking_an_external_identity_are_journalled_without_its_t
     .await
     .expect("recreate the link targeted by the callback race")
     .expect("the recreated link remains present");
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER unlink_oauth_account_before_callback_touch \

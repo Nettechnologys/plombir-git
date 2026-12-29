@@ -222,6 +222,7 @@ pub mod m20261228_000060_pipeline_job_turns;
 pub mod m20261228_000070_job_environment_url;
 pub mod m20261228_000071_job_in_place_of;
 pub mod m20261228_000072_oci_upload_account;
+pub mod m20261228_000073_agent_run_questions;
 pub mod m20261229_000074_ci_cache_scope_and_key;
 #[cfg(test)]
 mod occupied_names_tests;
@@ -229,7 +230,7 @@ mod resumable;
 mod sqlite_atomic;
 
 pub(crate) use m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseBackend, DatabaseConnection, DatabaseConnectionType, TransactionTrait};
 use sea_orm_migration::prelude::*;
 
 /// Replace every SQLite connection that predates a committed schema change, so
@@ -326,10 +327,59 @@ pub struct Migrator;
 /// The same history under `sea-orm-migration`'s own runner.
 struct UpstreamRunner;
 
+/// [`UpstreamRunner`] inside a transaction that is open already.
+///
+/// On PostgreSQL the runner begins a transaction for each migration, which is a
+/// savepoint there. A whole history of them is more than a PostgreSQL session keeps
+/// at hand (64), and none is of use: a migration that fails ends the run.
+struct InOneTransaction;
+
+/// A migration that begins no transaction of its own.
+struct WithoutTransaction(Box<dyn MigrationTrait>);
+
+impl MigrationName for WithoutTransaction {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for WithoutTransaction {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        self.0.up(manager).await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        self.0.down(manager).await
+    }
+
+    fn use_transaction(&self) -> Option<bool> {
+        Some(false)
+    }
+}
+
+/// Whether `db` is a pool of SQLite connections.
+pub(crate) fn is_sqlite_pool(db: &DatabaseConnection) -> bool {
+    matches!(
+        db.inner,
+        DatabaseConnectionType::SqlxSqlitePoolConnection(_)
+    )
+}
+
 #[async_trait::async_trait]
 impl MigratorTrait for UpstreamRunner {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
         Migrator::migrations()
+    }
+}
+
+#[async_trait::async_trait]
+impl MigratorTrait for InOneTransaction {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+            .into_iter()
+            .map(|migration| Box::new(WithoutTransaction(migration)) as Box<dyn MigrationTrait>)
+            .collect()
     }
 }
 
@@ -339,11 +389,37 @@ impl MigratorTrait for Migrator {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        match db.into_schema_manager_connection() {
-            SchemaManagerConnection::Connection(
-                db @ DatabaseConnection::SqlxSqlitePoolConnection(_),
-            ) => sqlite_atomic::up::<Self>(db, steps).await,
+        match db.into_database_executor() {
+            SchemaManagerConnection::Connection(db) if is_sqlite_pool(db) => {
+                sqlite_atomic::up::<Self>(db, steps).await
+            }
+            // The runner commits each migration by itself. An interrupted run has
+            // to leave PostgreSQL as it was, so all of them go in one transaction.
+            SchemaManagerConnection::Connection(db)
+                if db.get_database_backend() == DatabaseBackend::Postgres =>
+            {
+                let transaction = db.begin().await?;
+                InOneTransaction::up(&transaction, steps).await?;
+                transaction.commit().await
+            }
             connection => UpstreamRunner::up(connection, steps).await,
+        }
+    }
+
+    async fn down<'c, C>(db: C, steps: Option<u32>) -> Result<(), DbErr>
+    where
+        C: IntoSchemaManagerConnection<'c>,
+    {
+        match db.into_database_executor() {
+            // All of them or none, as on the way up.
+            SchemaManagerConnection::Connection(db)
+                if db.get_database_backend() == DatabaseBackend::Postgres =>
+            {
+                let transaction = db.begin().await?;
+                InOneTransaction::down(&transaction, steps).await?;
+                transaction.commit().await
+            }
+            connection => UpstreamRunner::down(connection, steps).await,
         }
     }
 
@@ -571,6 +647,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000070_job_environment_url::Migration),
             Box::new(m20261228_000071_job_in_place_of::Migration),
             Box::new(m20261228_000072_oci_upload_account::Migration),
+            Box::new(m20261228_000073_agent_run_questions::Migration),
             Box::new(m20261229_000074_ci_cache_scope_and_key::Migration),
         ]
     }

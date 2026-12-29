@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use sea_orm::prelude::DateTimeUtc;
-use sea_orm::sea_query::{Expr, SimpleExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, SimpleExpr};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
 use crate::entities::{lfs_object, mirror_sync_lease, oci_publication_lease, push_mirror};

@@ -313,6 +313,19 @@ const FOREIGN: &[Occupied] = &[
         named: "idx_oci_upload_account_id",
     },
     Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &[
+            "CREATE TABLE agent_run_questions (id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, body TEXT NOT NULL)",
+        ],
+        named: "agent_run_questions",
+    },
+    Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &["ALTER TABLE agent_runs ADD COLUMN answer_comment_id VARCHAR(20) NULL"],
+        named: "answer_comment_id",
+    },
+    Occupied {
         migration: "m20261229_000074_ci_cache_scope_and_key",
         by: &["ALTER TABLE ci_cache_entries ADD COLUMN scope_hash BIGINT NULL"],
         named: "scope_hash",
@@ -579,14 +592,14 @@ async fn add_everything_twice(db: &DatabaseConnection) {
                     .col(Alias::new("repo"))
                     .to_owned(),
             ),
-            // MySQL has no partial index and makes a plain one.
-            (
-                "probe_partial",
-                Index::create()
-                    .col(Alias::new("id"))
-                    .and_where(Expr::col(Alias::new("seen_at")).is_not_null())
-                    .to_owned(),
-            ),
+            // MySQL has no partial index: a migration has to ask it for a plain one.
+            ("probe_partial", {
+                let mut index = Index::create().col(Alias::new("id")).to_owned();
+                if db.get_database_backend() != DatabaseBackend::MySql {
+                    index.and_where(Expr::col(Alias::new("seen_at")).is_not_null());
+                }
+                index
+            }),
         ]
     };
     for time in ["first", "second"] {
@@ -651,7 +664,7 @@ async fn waiting_for_a_table(db: &DatabaseConnection) -> i64 {
         }
         _ => "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND locktype = 'relation'",
     };
-    db.query_one(Statement::from_string(backend, query))
+    db.query_one_raw(Statement::from_string(backend, query))
         .await
         .expect("ask who waits")
         .expect("a count is one row")
@@ -762,7 +775,7 @@ async fn a_server_database_keeps_a_tag_saved_while_the_tags_move() {
     }
 
     let kept = watching
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             watching.get_database_backend(),
             "SELECT oci_manifest_id FROM oci_tag \
              WHERE oci_repository_id = 1 AND tag = 'saved-late'",

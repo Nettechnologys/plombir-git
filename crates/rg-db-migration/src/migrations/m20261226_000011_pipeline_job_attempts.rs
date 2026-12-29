@@ -115,7 +115,7 @@ mod tests {
         for _ in 0..2 {
             Migration.up(&manager).await.expect("migrate");
             let attempts: Vec<i64> = db
-                .query_all(sea_orm::Statement::from_string(
+                .query_all_raw(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
                     "SELECT attempt FROM pipeline_jobs ORDER BY id",
                 ))

@@ -20,7 +20,8 @@ pub struct Model {
     /// The pull request an iteration works on; `None` for the first run of an
     /// issue.
     pub pull_request_id: Option<i64>,
-    /// 1 for the first run of an issue, then one more per iteration.
+    /// 1 for the first run of an issue, then one more for each that goes on from it: a
+    /// round of review, or a run an answer started.
     pub iteration: i64,
     /// The person who asked for the run.
     pub triggered_by: i64,
@@ -28,8 +29,9 @@ pub struct Model {
     /// nothing.
     #[sea_orm(unique)]
     pub trigger_key: String,
-    /// `queued`, `running`, `succeeded`, `failed`, `timed_out` or
-    /// `cancelled`.
+    /// `queued`, `running`, `succeeded`, `asked`, `failed`, `timed_out` or
+    /// `cancelled`. A run that `asked` has ended, with a question on its issue
+    /// (`agent_run_questions`).
     pub status: String,
     /// `Some(true)` while the run is not finished, `None` after. Part of the
     /// unique `(repository_id, bot_id, active)` index: one active run per bot
@@ -55,6 +57,10 @@ pub struct Model {
     /// worked on yet (`m20261128_000003`). `None` for a run that read no
     /// review.
     pub review_cursor: Option<DateTimeUtc>,
+    /// The question an answer to which started the run, and the comment that is the
+    /// answer.
+    pub answers_question_id: Option<i64>,
+    pub answer_comment_id: Option<i64>,
     pub created_at: DateTimeUtc,
     pub finished_at: Option<DateTimeUtc>,
 }

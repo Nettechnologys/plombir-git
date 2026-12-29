@@ -282,7 +282,7 @@ async fn lifecycle_loss_inside_the_job_finalizer_denies_both_consumers() {
                 "deleted" => "DELETE FROM pipeline_jobs WHERE id = OLD.id;",
                 _ => unreachable!(),
             };
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 format!(
                     "CREATE TRIGGER lose_ci_job_{}_{} \
@@ -328,7 +328,7 @@ async fn a_failed_job_finalizer_is_5xx_for_both_consumers() {
             consumer.name()
         );
 
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "CREATE TRIGGER fail_ci_job_{} \

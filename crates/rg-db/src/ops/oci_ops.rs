@@ -90,7 +90,7 @@ pub async fn find_or_create_repo(
             .do_nothing_on([oci_repository::Column::Id])
             .to_owned(),
         )
-        .do_nothing()
+        .try_insert()
         .exec(db)
         .await?;
 
@@ -298,14 +298,14 @@ pub async fn delete_manifest_by_digest(
     audit: Option<&super::audit_log_ops::AuditEntry>,
 ) -> anyhow::Result<ManifestDeleteOutcome> {
     let transaction = db.begin().await?;
-    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(&transaction) == DatabaseBackend::Sqlite {
         // Take the write lock before the first read. A transaction that has
         // read is refused it at once while anyone else writes, whatever
         // `busy_timeout` says (see `crate::contention`).
         oci_repository::Entity::update_many()
             .col_expr(
                 oci_repository::Column::UpdatedAt,
-                Expr::col(oci_repository::Column::UpdatedAt).into(),
+                Expr::col(oci_repository::Column::UpdatedAt),
             )
             .filter(oci_repository::Column::Id.eq(oci_repo_id))
             .exec(&transaction)
@@ -479,7 +479,7 @@ async fn insert_digest_manifest_once(
         .do_nothing_on([oci_manifest::Column::Id])
         .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(&transaction)
     .await?;
 
@@ -548,7 +548,7 @@ async fn upsert_tag_manifest_once(
         .do_nothing_on([oci_manifest::Column::Id])
         .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(&transaction)
     .await
     .map_err(|error| (error.into(), false))?;

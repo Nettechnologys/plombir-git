@@ -167,7 +167,7 @@ mod tests {
             .unwrap());
 
         let lfs = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT oid FROM lfs_objects WHERE id = 1".to_string(),
             ))
@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(lfs.try_get::<String>("", "oid").unwrap(), "abc");
 
         let cache = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT key_hash FROM ci_cache_entries WHERE id = 1".to_string(),
             ))
@@ -210,7 +210,7 @@ mod tests {
             .unwrap());
 
         let cache = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS present FROM ci_cache_entries \
                  WHERE last_accessed_at IS NOT NULL"

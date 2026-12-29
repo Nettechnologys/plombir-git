@@ -627,7 +627,7 @@ async fn durable_warning_insert_failure_rolls_back_the_entire_authorized_patch()
         ("INSERT", "notification_deliveries"),
         ("UPDATE", "notification_profiles"),
     ] {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "CREATE TRIGGER reject_notice BEFORE {operation} ON {table} \
@@ -647,7 +647,7 @@ async fn durable_warning_insert_failure_rolls_back_the_entire_authorized_patch()
         assert_eq!(after.legacy, before.legacy);
         assert_eq!(after.events, before.events);
         assert_eq!(delivery::Entity::find().count(&db).await.unwrap(), jobs);
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "DROP TRIGGER reject_notice".to_owned(),
         ))

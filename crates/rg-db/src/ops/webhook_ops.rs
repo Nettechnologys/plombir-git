@@ -184,7 +184,7 @@ pub async fn delete_owned_hooks(
     transaction: &DatabaseTransaction,
     owner: WebhookOwner,
 ) -> Result<()> {
-    let backend = transaction.get_database_backend();
+    let backend = ConnectionTrait::get_database_backend(transaction);
     let (kind, owner_column, id) = match owner {
         WebhookOwner::Organization(id) => ("org", webhook::Column::ScopeId, id),
         // Repository events select hooks by `repo_id`, so retire by the same
@@ -214,7 +214,7 @@ pub async fn delete_owned_hooks(
         }
     };
     transaction
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, sql),
             [id.into()],
@@ -300,7 +300,7 @@ async fn update_webhook_once(
     WebhookEntity::update_many()
         .col_expr(
             webhook::Column::UpdatedAt,
-            Expr::col(webhook::Column::UpdatedAt).into(),
+            Expr::col(webhook::Column::UpdatedAt),
         )
         .filter(webhook::Column::Id.eq(id))
         .exec(&transaction)

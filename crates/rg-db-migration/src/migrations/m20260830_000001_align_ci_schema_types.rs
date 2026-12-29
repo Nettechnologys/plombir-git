@@ -20,6 +20,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => Ok(()),
             DatabaseBackend::Postgres => repair_postgres(manager).await,
             DatabaseBackend::MySql => repair_mysql(manager).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 
@@ -67,7 +68,7 @@ async fn repair_postgres(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 async fn repair_mysql(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let pool = match manager.get_connection() {
         SchemaManagerConnection::Connection(db) => db.get_mysql_connection_pool(),
-        SchemaManagerConnection::Transaction(_) => {
+        SchemaManagerConnection::Transaction(_) | SchemaManagerConnection::OwnedTransaction(_) => {
             return Err(DbErr::Custom(
                 "CI schema repair requires a dedicated non-transactional MySQL connection"
                     .to_string(),
@@ -176,7 +177,7 @@ async fn mysql_execute(
     use sea_orm::sqlx::Executor as _;
 
     (&mut **connection)
-        .execute(statement)
+        .execute(sea_orm::sqlx::AssertSqlSafe(statement.to_owned()))
         .await
         .map(|_| ())
         .map_err(|error| DbErr::Custom(format!("CI schema repair: execute MySQL DDL: {error}")))
@@ -203,7 +204,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT id, updated_at FROM pipeline_jobs".to_string(),
             ))

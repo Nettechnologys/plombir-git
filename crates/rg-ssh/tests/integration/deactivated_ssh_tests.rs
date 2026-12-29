@@ -241,7 +241,7 @@ async fn the_key_of_a_bot_stops_with_its_owner() {
     )
     .await
     .expect("create the person behind the bot");
-    h.db.execute(Statement::from_string(
+    h.db.execute_raw(Statement::from_string(
         h.db.get_database_backend(),
         format!(
             "UPDATE users SET bot_owner_id = {} WHERE id = {}",
@@ -297,7 +297,7 @@ async fn ssh_key_losing_to_retirement_or_delete_is_rejected() {
             "baseline: a registered key must authenticate"
         );
 
-        h.db.execute(Statement::from_string(
+        h.db.execute_raw(Statement::from_string(
             h.db.get_database_backend(),
             if delete {
                 format!("DELETE FROM users WHERE id = {}", h.user_id)
@@ -416,7 +416,7 @@ async fn retirement_or_delete_wins_open_ssh_exec_owner_finalization() {
             "baseline: a healthy owner must pass the exec finalizer"
         );
 
-        h.db.execute(Statement::from_string(
+        h.db.execute_raw(Statement::from_string(
             h.db.get_database_backend(),
             if delete {
                 format!("DELETE FROM users WHERE id = {}", h.user_id)
@@ -561,7 +561,7 @@ async fn a_deploy_key_of_a_personal_repository_stops_with_its_owner() {
         "the deploy key did not come back with the owner"
     );
 
-    h.db.execute(Statement::from_string(
+    h.db.execute_raw(Statement::from_string(
         h.db.get_database_backend(),
         format!(
             "UPDATE repositories SET org_id = {} WHERE id = {}",

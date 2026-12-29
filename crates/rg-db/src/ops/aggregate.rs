@@ -11,8 +11,7 @@
 use anyhow::Context;
 use sea_orm::sea_query::{Alias, Expr, Func, SimpleExpr};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
-    QuerySelect, Select,
+    ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QuerySelect, Select,
 };
 
 /// `SUM(column)` as a value every backend decodes into `Option<i64>`.
@@ -33,6 +32,7 @@ pub(crate) fn sum_i64_of(backend: DbBackend, value: impl Into<SimpleExpr>) -> Si
         DbBackend::Postgres => Func::cast_as(sum, Alias::new("BIGINT")).into(),
         DbBackend::MySql => Func::cast_as(sum, Alias::new("SIGNED")).into(),
         DbBackend::Sqlite => sum,
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -46,8 +46,9 @@ pub(crate) fn bytes_of(backend: DbBackend, text: impl Into<SimpleExpr>) -> Simpl
             Func::cust(Alias::new("OCTET_LENGTH")).arg(text).into()
         }
         DbBackend::Sqlite => Func::char_length(Func::cast_as(text, Alias::new("BLOB"))).into(),
+        _ => unreachable!("no other database is supported"),
     };
-    Func::coalesce([bytes, Expr::val(0).into()]).into()
+    Func::coalesce([bytes, Expr::val(0)]).into()
 }
 
 /// How many rows `select` matches, and the `SUM` of `size` over them, decoded

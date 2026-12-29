@@ -335,7 +335,7 @@ async fn ssh_password_losing_to_retirement_or_delete_is_rejected() {
             "UPDATE users SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP \
              WHERE id = OLD.id;"
         };
-        h.db.execute(Statement::from_string(
+        h.db.execute_raw(Statement::from_string(
             h.db.get_database_backend(),
             format!(
                 "CREATE TRIGGER lose_ssh_login_{index} \

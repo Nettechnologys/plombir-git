@@ -453,7 +453,7 @@ mod tests {
     }
 
     async fn wiki_fts_content(db: &DatabaseConnection, page_id: i64) -> Option<String> {
-        db.query_one(Statement::from_sql_and_values(
+        db.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT content FROM wiki_pages_fts WHERE rowid = ?",
             [page_id.into()],

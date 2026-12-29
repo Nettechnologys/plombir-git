@@ -301,7 +301,7 @@ async fn retirement_or_delete_wins_job_log_owner_finalization() {
             "the owner finalizer closed a healthy job-log socket"
         );
 
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             if delete {
                 format!("DELETE FROM users WHERE id = {owner_id}")

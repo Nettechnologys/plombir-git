@@ -147,7 +147,7 @@ pub(crate) async fn case_sensitive_collation(
         ),
     ] {
         let found = db
-            .query_one(Statement::from_string(DatabaseBackend::MySql, query))
+            .query_one_raw(Statement::from_string(DatabaseBackend::MySql, query))
             .await?;
         if found.is_some() {
             return Ok(collation);
@@ -165,7 +165,7 @@ pub(super) async fn columns_in_another_collation(
     table: &str,
     collation: &str,
 ) -> Result<BTreeSet<String>, DbErr> {
-    db.query_all(Statement::from_sql_and_values(
+    db.query_all_raw(Statement::from_sql_and_values(
         DatabaseBackend::MySql,
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
@@ -183,7 +183,7 @@ async fn create_table_statement(
     table: &str,
 ) -> Result<String, DbErr> {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::MySql,
             format!("SHOW CREATE TABLE `{table}`"),
         ))

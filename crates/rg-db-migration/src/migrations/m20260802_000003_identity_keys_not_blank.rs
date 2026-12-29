@@ -149,6 +149,7 @@ impl MigrationTrait for Migration {
                 DatabaseBackend::Sqlite => sqlite_add(manager, guard).await?,
                 DatabaseBackend::Postgres => postgres_add(manager, guard).await?,
                 DatabaseBackend::MySql => mysql_add(manager, guard).await?,
+                _ => unreachable!("no other database is supported"),
             }
         }
 
@@ -164,6 +165,7 @@ impl MigrationTrait for Migration {
                 DatabaseBackend::Sqlite => sqlite_drop(manager, guard).await?,
                 DatabaseBackend::Postgres => postgres_drop(manager, guard).await?,
                 DatabaseBackend::MySql => mysql_drop(manager, guard).await?,
+                _ => unreachable!("no other database is supported"),
             }
         }
 
@@ -198,7 +200,7 @@ async fn assert_no_blank_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
         }
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 format!(
                     "SELECT id FROM {table} WHERE {blank} ORDER BY id LIMIT {limit}",
@@ -344,7 +346,7 @@ async fn postgres_has_constraint(
 ) -> Result<bool, DbErr> {
     let row = manager
         .get_connection()
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             format!(
                 "SELECT count(*) AS n FROM pg_constraint c \
@@ -405,7 +407,7 @@ async fn mysql_drop(manager: &SchemaManager<'_>, guard: &Guard) -> Result<(), Db
 async fn mysql_has_constraint(manager: &SchemaManager<'_>, guard: &Guard) -> Result<bool, DbErr> {
     let row = manager
         .get_connection()
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::MySql,
             format!(
                 "SELECT count(*) AS n FROM information_schema.table_constraints \

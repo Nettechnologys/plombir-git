@@ -62,7 +62,7 @@ mod tests {
         assert!(!manager.has_table("o_auth_accounts").await.unwrap());
         assert!(manager.has_table("oauth_accounts").await.unwrap());
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT id, provider_user_id FROM oauth_accounts".to_string(),
             ))

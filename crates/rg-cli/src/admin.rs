@@ -144,7 +144,7 @@ async fn write_backup_snapshot(
     let partial_str = partial
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("backup output path is not valid UTF-8"))?;
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "VACUUM INTO ?",
         [partial_str.into()],
@@ -175,7 +175,7 @@ async fn refuse_an_empty_source(
     use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) AS table_count FROM sqlite_master WHERE type = 'table'",
         ))
@@ -519,7 +519,7 @@ async fn inspect_backup(db: &rg_db::DatabaseConnection, input: &Path) -> anyhow:
 
     let mut problems = Vec::new();
     for row in db
-        .query_all(query("PRAGMA quick_check"))
+        .query_all_raw(query("PRAGMA quick_check"))
         .await
         .context("SQLite quick_check could not read the file")?
     {
@@ -691,7 +691,7 @@ mod scheduled_backup_restore_tests {
 
         let restored = connect(&restored_url).await;
         let rows = restored
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT v FROM marker",
             ))

@@ -28,6 +28,18 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Issue
         .context("db: find issue by id")
 }
 
+/// Hold issue `id` until the end of the transaction `tx`, and read it as it is then.
+///
+/// After the repository ([`super::administration_ops::lock_repository`]), and before
+/// the runs of agents on the issue. On SQLite the first of these has the writer's slot.
+pub async fn lock_issue(tx: &DatabaseTransaction, id: i64) -> Result<Option<Issue>> {
+    IssueEntity::find_by_id(id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock an issue")
+}
+
 /// Open or close an issue, and say whether it was not in that state yet. One that
 /// was keeps the time it was closed at and what closed it. One that is opened is
 /// closed by no merge that has begun ([`super::pull_request_ops::keep_issue_open`]),
@@ -179,7 +191,7 @@ where
         crate::ops::repo_number_floor_ops::NumberSpace::Issue,
     )
     .await?;
-    Ok(max.map_or(0, |m| m.number).max(retired) + 1)
+    Ok(Ord::max(max.map_or(0, |m| m.number), retired) + 1)
 }
 
 /// Delete an issue and retire its number, which is never handed out again; its
@@ -257,15 +269,15 @@ mod tests {
             .expect("connect to in-memory db");
         crate::run_migrations(&db).await.expect("run migrations");
         // Insert minimal user + repos to satisfy FK constraints
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) VALUES(1, 'test', 'test@test.com', 'x', 0, 1, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test user");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) VALUES(1, 1, 'testrepo', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test repo 1");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) VALUES(2, 1, 'testrepo2', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test repo 2");

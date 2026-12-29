@@ -105,26 +105,48 @@ pub async fn write_ref_prefixes(
     Ok(prefixes.into_iter().flatten().collect())
 }
 
-/// Record that run `run_id` opened pull request `pr_id`.
+/// Record that run `run_id` opened pull request `pr_id`. What it was about to ask it
+/// does not ask any more, whatever becomes of the pull request.
 ///
 /// Conditional on the run having opened none yet, so two pull requests racing
-/// out of one run cannot both claim it; `false` means another one already did.
+/// out of one run cannot both claim it, and on its not having ended with a
+/// question, which a person may be answering; `false` means it has its result.
 pub async fn record_opened_pull_request(
     db: &DatabaseConnection,
     run_id: i64,
     pr_id: i64,
 ) -> Result<bool> {
-    let updated = RunEntity::update_many()
-        .col_expr(
-            agent_run::Column::ResultPullRequestId,
-            sea_query::Expr::value(pr_id),
-        )
-        .filter(agent_run::Column::Id.eq(run_id))
-        .filter(agent_run::Column::ResultPullRequestId.is_null())
-        .exec(db)
-        .await
-        .context("db: record the pull request an agent run opened")?;
-    Ok(updated.rows_affected == 1)
+    crate::contention::retry_transaction("record what an agent run opened", || async move {
+        let txn = db
+            .begin()
+            .await
+            .context("db: begin recording what an agent run opened")?;
+        let updated = RunEntity::update_many()
+            .col_expr(
+                agent_run::Column::ResultPullRequestId,
+                sea_query::Expr::value(pr_id),
+            )
+            .filter(agent_run::Column::Id.eq(run_id))
+            .filter(agent_run::Column::ResultPullRequestId.is_null())
+            .filter(agent_run::Column::Status.ne("asked"))
+            .exec(&txn)
+            .await
+            .context("db: record the pull request an agent run opened")?;
+        if updated.rows_affected == 0 {
+            // A retry of the same link is a success, even if the run has since ended.
+            let recorded = lock_run(&txn, run_id)
+                .await?
+                .is_some_and(|run| run.result_pull_request_id == Some(pr_id));
+            txn.rollback()
+                .await
+                .context("db: release the existing link")?;
+            return Ok(recorded);
+        }
+        super::agent_run_question_ops::forget_unasked(&txn, run_id).await?;
+        crate::commit_transaction(txn, "db: commit what an agent run opened").await?;
+        Ok(true)
+    })
+    .await
 }
 
 /// Take one run of `bot_id`'s daily allowance for `day` (`YYYY-MM-DD`, UTC),
@@ -159,7 +181,7 @@ pub async fn reserve_daily_run(
             .do_nothing_on([Column::Id])
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .context("db: open a bot's daily agent run allowance")?;
@@ -267,7 +289,7 @@ pub async fn lock_run(tx: &impl ConnectionTrait, run_id: i64) -> Result<Option<A
             .filter(agent_run::Column::Id.eq(run_id))
             .col_expr(
                 agent_run::Column::Status,
-                sea_query::Expr::col(agent_run::Column::Status).into(),
+                sea_query::Expr::col(agent_run::Column::Status),
             )
             .exec(tx)
             .await
@@ -357,6 +379,55 @@ pub async fn runs_of_issue(db: &impl ConnectionTrait, issue_id: i64) -> Result<V
         .all(db)
         .await
         .context("db: list the agent runs of an issue")
+}
+
+/// The last run of each bot on each of the issues `issue_ids`, rounds on a pull request
+/// left out.
+pub async fn last_runs_on_issues(
+    db: &impl ConnectionTrait,
+    issue_ids: &[i64],
+) -> Result<Vec<AgentRun>> {
+    if issue_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut last = sea_query::Query::select();
+    last.expr(agent_run::Column::Id.max())
+        .from(agent_run::Entity)
+        .and_where(agent_run::Column::IssueId.is_in(issue_ids.iter().copied()))
+        .and_where(agent_run::Column::PullRequestId.is_null())
+        .group_by_col(agent_run::Column::IssueId)
+        .group_by_col(agent_run::Column::BotId);
+    RunEntity::find()
+        .filter(agent_run::Column::Id.in_subquery(last))
+        .all(db)
+        .await
+        .context("db: find the last agent runs on issues")
+}
+
+/// The pipeline of the last attempt of each of the runs `run_ids`, where it has one.
+pub async fn last_pipelines_of_runs(
+    db: &impl ConnectionTrait,
+    run_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, i64>> {
+    use crate::entities::agent_run_attempt::Column;
+    if run_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let attempts: Vec<(i64, Option<i64>)> = AttemptEntity::find()
+        .select_only()
+        .column(Column::RunId)
+        .column(Column::PipelineId)
+        .filter(Column::RunId.is_in(run_ids.iter().copied()))
+        .order_by_asc(Column::Attempt)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the pipelines of agent runs")?;
+    let last: std::collections::HashMap<i64, Option<i64>> = attempts.into_iter().collect();
+    Ok(last
+        .into_iter()
+        .filter_map(|(run_id, pipeline_id)| Some((run_id, pipeline_id?)))
+        .collect())
 }
 
 /// The newest `limit` runs of `bot_id`, in any repository, newest first.

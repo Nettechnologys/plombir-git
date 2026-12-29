@@ -2129,7 +2129,7 @@ async fn rename_after_somebody_else(db: &DatabaseConnection, user_id: i64) -> an
     let rename =
         |name: &str| format!("UPDATE users SET display_name = '{name}' WHERE id = {user_id}");
     let transaction = db.begin().await?;
-    transaction.query_one(read).await?;
+    transaction.query_one_raw(read).await?;
     db.execute_unprepared(&rename(&uuid::Uuid::new_v4().simple().to_string()))
         .await?;
     transaction.execute_unprepared(&rename("second")).await?;
@@ -2199,6 +2199,7 @@ async fn a_wait_for_a_lock_that_ran_out_is_not_begun_again() {
         DatabaseBackend::Sqlite => return, // It has no locks of rows.
         DatabaseBackend::MySql => "SET SESSION innodb_lock_wait_timeout = 1",
         DatabaseBackend::Postgres => "SET SESSION lock_timeout = '1s'",
+        _ => unreachable!("no other database is supported"),
     };
     let rename =
         |name: &str| format!("UPDATE users SET display_name = '{name}' WHERE id = {user_id}");
@@ -2240,7 +2241,11 @@ async fn a_wait_for_a_lock_that_ran_out_is_not_begun_again() {
     assert!(rg_db::is_contention(error), "{error}");
     assert!(!rg_db::is_retryable_transaction_error(error), "{error}");
 
-    let kept = name(db.query_one(read.clone()).await.expect("read the account"));
+    let kept = name(
+        db.query_one_raw(read.clone())
+            .await
+            .expect("read the account"),
+    );
     assert_eq!(kept.as_deref(), Some("Dialects"), "half of it was kept");
     // Seen from the other connection only if no transaction was left open here.
     db.execute_unprepared(&rename("after"))
@@ -2248,7 +2253,10 @@ async fn a_wait_for_a_lock_that_ran_out_is_not_begun_again() {
         .expect("use the connection again");
     holder.rollback().await.expect("let the row go");
     let one = db.begin().await.expect("take a connection");
-    for row in [one.query_one(read.clone()).await, db.query_one(read).await] {
+    for row in [
+        one.query_one_raw(read.clone()).await,
+        db.query_one_raw(read).await,
+    ] {
         let kept = name(row.expect("read the account"));
         assert_eq!(
             kept.as_deref(),
@@ -2281,7 +2289,7 @@ async fn every_connection_writes_what_has_changed() {
     }
     for connection in &connections {
         let row = connection
-            .query_one(setting.clone())
+            .query_one_raw(setting.clone())
             .await
             .expect("ask for the setting");
         // MySQL has none.
@@ -2426,7 +2434,7 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .expect("the owner")
         .username;
     let rows = db
-        .query_all(Statement::from_string(db.get_database_backend(), query))
+        .query_all_raw(Statement::from_string(db.get_database_backend(), query))
         .await
         .expect("run the documented query");
     let (listed, listed_ids): (Vec<_>, Vec<i64>) = rows
@@ -3395,7 +3403,7 @@ async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend
             for row @ (table, column, id) in rows {
                 let sql = format!("SELECT {column} FROM {table} WHERE {column} = {id}");
                 let found = db
-                    .query_one(Statement::from_string(db.get_database_backend(), sql))
+                    .query_one_raw(Statement::from_string(db.get_database_backend(), sql))
                     .await
                     .expect("look for a row");
                 if found.is_some() {
@@ -3589,7 +3597,7 @@ async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
                AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(t.name) k \
                WHERE k.\"from\" = c.name AND k.\"table\" = 'repositories') ORDER BY t.name";
     let rows = db
-        .query_all(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        .query_all_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("read the schema");
     let tables: Vec<String> = rows

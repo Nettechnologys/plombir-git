@@ -73,7 +73,7 @@ impl MigrationTrait for Migration {
         let backend = db.get_database_backend();
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 "SELECT id, token FROM runners".to_string(),
             ))
@@ -85,7 +85,7 @@ impl MigrationTrait for Migration {
             if looks_hashed(&token) {
                 continue;
             }
-            db.execute(Statement::from_sql_and_values(
+            db.execute_raw(Statement::from_sql_and_values(
                 backend,
                 match backend {
                     DbBackend::Postgres => "UPDATE runners SET token = $1 WHERE id = $2",
@@ -134,7 +134,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT token_hash FROM runners WHERE id = 1".to_string(),
             ))
@@ -149,7 +149,7 @@ mod tests {
         assert_eq!(stored, sha256_hex("4f9c1e2a7b3d48f0a1c25e6d7b8f0912"));
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM runners WHERE token_hash IN \
                  ('4f9c1e2a7b3d48f0a1c25e6d7b8f0912', 'aa11bb22cc33dd44ee55ff6677889900')"
@@ -207,7 +207,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT token_hash FROM runners WHERE id = 1".to_string(),
             ))

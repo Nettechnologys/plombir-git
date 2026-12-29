@@ -452,7 +452,7 @@ async fn release_asset_downloads_keep_parallel_counts_and_type_delete_races() {
     // As with attestation signing, run the competing DELETE inside the actual
     // counter UPDATE, after both repository scoping and the service read. This
     // proves the download path reports absence instead of RecordNotUpdated.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_release_asset_before_download_increment \

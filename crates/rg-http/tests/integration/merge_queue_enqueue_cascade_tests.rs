@@ -107,7 +107,7 @@ async fn pull_request_cascade_during_live_reenqueue_is_typed_not_found() {
         "the live branch must be exercised in running state"
     );
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_pr_before_queue_validation \
@@ -168,7 +168,7 @@ async fn repository_cascade_during_terminal_reenqueue_is_typed_not_found() {
         "the terminal recycle branch must be exercised"
     );
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_repo_before_queue_recycle \

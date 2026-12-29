@@ -80,7 +80,7 @@ async fn contents(path: &Path) -> (i64, i64, i64) {
         "SELECT COUNT(*) AS n FROM repositories",
     ] {
         let row = db
-            .query_one(sea_orm::Statement::from_string(
+            .query_one_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 query,
             ))

@@ -6786,7 +6786,7 @@ mod stuck_entry_tests {
     async fn failing_since(fixture: &Fixture) -> Option<String> {
         fixture
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 fixture.db.get_database_backend(),
                 format!(
                     "SELECT failing_since FROM merge_queue_entries WHERE pr_id = {}",

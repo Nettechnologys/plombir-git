@@ -20,7 +20,7 @@ fn unreachable_smtp() -> rg_core::email::SmtpConfig {
 }
 
 async fn reset_tokens(db: &rg_db::DatabaseConnection) -> i64 {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         db.get_database_backend(),
         "SELECT COUNT(*) AS n FROM password_reset_tokens".to_string(),
     ))

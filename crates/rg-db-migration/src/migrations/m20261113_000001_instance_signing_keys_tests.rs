@@ -44,7 +44,7 @@ async fn seed_singleton(db: &DatabaseConnection, seed: &str, rotated: bool) {
         .unwrap();
     let created = chrono::Utc::now() - chrono::Duration::days(30);
     let rotated_at: Option<chrono::DateTime<chrono::Utc>> = rotated.then(chrono::Utc::now);
-    db.execute(
+    db.execute_raw(
         backend.build(
             Query::insert()
                 .into_table(Alias::new(OLD))
@@ -142,7 +142,7 @@ async fn exercise(db: &DatabaseConnection) {
     Migration.down(&manager).await.unwrap();
     assert!(!manager.has_table(NEW).await.unwrap());
     let back = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             format!("SELECT seed_encrypted FROM {OLD}"),
         ))

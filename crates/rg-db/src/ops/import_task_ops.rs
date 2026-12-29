@@ -233,7 +233,7 @@ mod tests {
         opt.max_connections(1);
         let db = Database::connect(opt).await.expect("connect in-memory db");
         crate::run_migrations(&db).await.expect("run migrations");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) VALUES(1, 'test', 'test@test.com', 'x', 0, 1, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test user");

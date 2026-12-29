@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::sea_query::{Expr, Func};
+use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
@@ -105,7 +105,7 @@ async fn update_once(
         super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
     let id = *model.id.as_ref();
     Entity::update_many()
-        .col_expr(Column::UpdatedAt, Expr::col(Column::UpdatedAt).into())
+        .col_expr(Column::UpdatedAt, Expr::col(Column::UpdatedAt))
         .filter(Column::Id.eq(id))
         .exec(&transaction)
         .await?;
@@ -189,7 +189,7 @@ pub async fn mark_ref_moved(db: &DatabaseConnection, repo_id: i64) -> Result<u64
     let marked = Entity::update_many()
         .col_expr(
             Column::PendingSince,
-            Func::coalesce([Expr::col(Column::PendingSince).into(), Expr::value(now)]).into(),
+            Func::coalesce([Expr::col(Column::PendingSince), Expr::value(now)]).into(),
         )
         .col_expr(
             Column::PendingRevision,

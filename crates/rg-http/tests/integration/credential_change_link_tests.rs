@@ -42,7 +42,7 @@ async fn forgot_password_keeps_its_padded_response_when_issuance_loses_to_an_add
     let (_, raced) = register_full(&base, "reset-raced", "reset-raced@example.test").await;
     // Change the account after forgot-password's lookup, at the first write of
     // issuance. The stale snapshot must produce the ordinary padded no-op.
-    db.execute(Statement::from_string(db.get_database_backend(), format!(
+    db.execute_raw(Statement::from_string(db.get_database_backend(), format!(
         "CREATE TRIGGER move_before_reset_issuance BEFORE UPDATE OF session_version ON users WHEN OLD.id = {raced} AND NEW.session_version = OLD.session_version BEGIN UPDATE users SET email = 'moved@example.test' WHERE id = OLD.id; END"
     ))).await.unwrap();
     let mut expected = None;
@@ -269,7 +269,7 @@ async fn failed_address_notification_rolls_back_address_token_and_reset_revocati
     )
     .await
     .unwrap();
-    db.execute(Statement::from_string(db.get_database_backend(),
+    db.execute_raw(Statement::from_string(db.get_database_backend(),
         "CREATE TRIGGER refuse_address_notice BEFORE INSERT ON notification_deliveries WHEN NEW.event_key = 'email_changed' BEGIN SELECT RAISE(ABORT, 'fixture outbox unavailable'); END")).await.unwrap();
     assert!(user_ops::complete_email_change(&db, &row).await.is_err());
     assert_eq!(account(&db, id).await.email, before.email);
@@ -285,7 +285,7 @@ async fn failed_address_notification_rolls_back_address_token_and_reset_revocati
             .used
     );
     assert_eq!(event_count(&db, id, "email_changed").await, 0);
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         "DROP TRIGGER refuse_address_notice",
     ))
@@ -317,7 +317,7 @@ async fn factor_reset_and_its_notice_are_one_decision() {
     .unwrap();
     let before = account(&db, id).await;
     let row = pending(&db, &before, "reset-atomic-token").await;
-    db.execute(Statement::from_string(db.get_database_backend(),
+    db.execute_raw(Statement::from_string(db.get_database_backend(),
         "CREATE TRIGGER refuse_factor_reset_notice BEFORE INSERT ON notification_deliveries WHEN NEW.event_key = 'admin_factors_reset' BEGIN SELECT RAISE(ABORT, 'fixture outbox unavailable'); END")).await.unwrap();
     assert!(rg_core::user::account::reset_mfa(&db, None, id)
         .await
@@ -346,7 +346,7 @@ async fn factor_reset_and_its_notice_are_one_decision() {
         .unwrap()
         .is_some());
     assert_eq!(event_count(&db, id, "admin_factors_reset").await, 0);
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         "DROP TRIGGER refuse_factor_reset_notice",
     ))

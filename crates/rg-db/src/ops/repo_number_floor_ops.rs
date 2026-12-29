@@ -68,7 +68,7 @@ pub async fn retire<C: ConnectionTrait>(
         .do_nothing_on([repo_number_floor::Column::RepoId])
         .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .context("db: create retired number floor")?;

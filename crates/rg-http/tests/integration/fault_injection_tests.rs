@@ -941,7 +941,7 @@ async fn a_failed_manifest_tag_lookup_never_falls_through_to_insert() {
     );
 
     let probe = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT COUNT(*) AS count FROM manifest_tag_lookup_probe".to_owned(),
         ))

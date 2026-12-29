@@ -63,7 +63,7 @@ pub async fn toggle_star(db: &DatabaseConnection, user_id: i64, repo_id: i64) ->
                     .do_nothing_on([repo_star::Column::Id])
                     .to_owned(),
             )
-            .do_nothing()
+            .try_insert()
             .exec(db)
             .await
             .context("db: insert star")?;
