@@ -1814,6 +1814,7 @@ fn uses_protocol_12_caches(
             .values()
             .chain(context.env_outputs.values())
             .any(|s| os(s))
+        || context.services.iter().any(in_value)
         || context.settled_actions.as_ref().is_some_and(|s| {
             s.cache
                 .iter()
@@ -1838,6 +1839,7 @@ fn uses_protocol_12_caches(
             || in_value(&action["env"])
     }) || steps.iter().any(|step| {
         condition(step)
+            || in_value(&step["name"])
             || in_value(&step["run"])
             || in_value(&step["working_directory"])
             || in_value(&step["env"])
@@ -3920,6 +3922,7 @@ pub async fn download_workspace(
     params(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt returned by poll"),
         ("x-cache-key" = String, Header, description = "Cache key, 1-512 bytes"),
     ),
     responses(
@@ -3927,6 +3930,7 @@ pub async fn download_workspace(
         (status = 206, description = "The part of the archive that `Range` asked for", content_type = "application/x-tar"),
         (status = 416, description = "`Range` begins after the end of the archive"),
         (status = 400, description = "Missing or malformed x-cache-key header", body = serde_json::Value),
+        (status = 409, description = "Job is no longer active", body = serde_json::Value),
         (status = 404, description = "Job has no cache configuration, or no cache entry for this key", body = serde_json::Value),
     ),
 )]
@@ -4081,11 +4085,13 @@ fn validate_cache_version_hex(version: &str) -> Result<(), AppError> {
     params(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt returned by poll"),
     ),
     request_body = CacheRestoreRequest,
     responses(
         (status = 200, description = "Cache archive (or empty body when lookup_only=true), with x-plombir-git-cache-hit and x-plombir-git-cache-matched-key headers", content_type = "application/x-tar"),
-        (status = 400, description = "Malformed cache key, restore-keys, or version", body = serde_json::Value),
+        (status = 400, description = "Missing attempt, invalid cache inputs or undeclared path version", body = serde_json::Value),
+        (status = 409, description = "Job is no longer active", body = serde_json::Value),
         (status = 404, description = "Job has no cache configuration, or no matching cache entry found", body = serde_json::Value),
     ),
 )]

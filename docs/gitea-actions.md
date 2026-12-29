@@ -1161,7 +1161,7 @@ A runner below protocol 12 is not handed a job that uses `actions/cache/restore`
 `actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
 `fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
 in step or action conditions, cache or artifact inputs, workflow, job or step
-`env`, job outputs, `run` or `working-directory`,
+`env`, services, job outputs, step names, `run` or `working-directory`,
 uses a non-ASCII Actions cache key, or reads `cache-matched-key` /
 `cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
 still runs on older runners.

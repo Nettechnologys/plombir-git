@@ -1382,8 +1382,8 @@ fn unpack_tar_artifact(
 /// symlink in `workspace` obeys this rule (all `..` strictly at the front, count
 /// `<= depth`, followed only by normal components), no chain or replacement of
 /// symlinks across any number of artifacts can ever climb above `root`.
-// Cache links can name system tools or a sibling dependency store. Do not
-// dereference those targets. Compare their paths in both runner namespaces.
+// Cache links may point to system tools and sibling dependency stores.
+// Inspect links inside either workspace namespace without opening their targets.
 fn check_cache_target(workspace: &Path, entry: &Path, target: &Path) -> io::Result<()> {
     if target.as_os_str().is_empty() || target.to_string_lossy().contains('\0') {
         return Err(io::Error::new(
@@ -1392,29 +1392,51 @@ fn check_cache_target(workspace: &Path, entry: &Path, target: &Path) -> io::Resu
         ));
     }
     let base = entry.parent().unwrap_or(Path::new(""));
-    let mut resolved = PathBuf::new();
-    for part in workspace.join(base).join(target).components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
+    let mut path = workspace.join(base).join(target);
+    let names = names_of(workspace);
+    // Bound existing workspace link chains, including cycles.
+    'resolve: for _ in 0..40 {
+        let mut resolved = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    resolved.pop();
+                    continue;
+                }
+                _ => resolved.push(part),
             }
-            _ => resolved.push(part),
+            let Some(relative) = names
+                .iter()
+                .find_map(|name| resolved.strip_prefix(name).ok())
+            else {
+                continue;
+            };
+            if root_git(relative) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache symlink `{}` points into the workspace .git",
+                        entry.display()
+                    ),
+                ));
+            }
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(link) = std::fs::read_link(workspace.join(relative)) {
+                resolved.pop();
+                path = resolved.join(link).join(parts.as_path());
+                continue 'resolve;
+            }
         }
+        return Ok(());
     }
-    if names_of(workspace)
-        .iter()
-        .any(|name| resolved.strip_prefix(name).is_ok_and(root_git))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "cache symlink `{}` points into the workspace .git",
-                entry.display()
-            ),
-        ));
-    }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "too many links in cache symlink target",
+    ))
 }
 
 fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Result<()> {

@@ -3102,14 +3102,6 @@ mod archive_upload_tests {
         panic!("half an archive was left behind");
     }
 
-    /// The archive travels as a length-declared stream off the disk.
-    ///
-    /// Two things are asserted together on purpose. The body must arrive whole —
-    /// streaming a file is only worth anything if it is the same tar the buffer
-    /// used to be — and it must carry a `Content-Length`, because a chunked body
-    /// gives the route's transport ceiling nothing to refuse in advance: an
-    /// over-ceiling upload would then have to travel in full before the server
-    /// could say no.
     #[tokio::test]
     async fn cache_wire_preserves_plain_keys_and_marks_encoded_ones() {
         let server = spawn_recording_server().await;
@@ -3163,6 +3155,14 @@ mod archive_upload_tests {
         }
     }
 
+    /// The archive travels as a length-declared stream off the disk.
+    ///
+    /// Two things are asserted together on purpose. The body must arrive whole —
+    /// streaming a file is only worth anything if it is the same tar the buffer
+    /// used to be — and it must carry a `Content-Length`, because a chunked body
+    /// gives the route's transport ceiling nothing to refuse in advance: an
+    /// over-ceiling upload would then have to travel in full before the server
+    /// could say no.
     #[tokio::test]
     async fn a_saved_cache_is_streamed_with_its_length_declared() {
         let server = spawn_recording_server().await;
