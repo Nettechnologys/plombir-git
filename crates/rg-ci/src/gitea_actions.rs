@@ -1451,7 +1451,7 @@ impl GiteaEnvironment {
 
 impl GiteaJob {
     /// `environment.url`, if the job has one.
-    fn environment_url(&self) -> Option<&String> {
+    pub(crate) fn environment_url(&self) -> Option<&String> {
         self.environment.as_ref().and_then(GiteaEnvironment::url)
     }
 
@@ -4154,7 +4154,7 @@ impl GiteaWorkflow {
                 .steps
                 .iter()
                 .filter_map(|step| step.id.as_deref())
-                .filter(|id| !ids.insert(*id))
+                .filter(|id| !ids.insert(id.to_ascii_lowercase()))
                 .map(|id| format!("{job_name}: step id `{id}` is used twice"))
                 .collect::<Vec<_>>();
             let step_features = job.steps.iter().enumerate().flat_map(move |(index, step)| {

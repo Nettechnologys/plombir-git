@@ -6903,3 +6903,184 @@ async fn an_old_runner_gives_the_address_of_a_job_that_succeeded() {
         assert_eq!(read().await.environment_url, None);
     }
 }
+
+/// Review 301 (#6): expanded composite and JS `pre` + `continue-on-error` steps
+/// respect runner protocol gates: a JS `Outputs of ...` step forwarding
+/// `${{ steps.<main>.outputs.<name> }}` in `env:` requires `TEXT_OUTPUTS_PROTOCOL`
+/// (8), while composite status-scoped conditions (`always() && steps.__step1...`)
+/// stay readable on protocol 9 and 10 and execute cleanly through the external
+/// runner's step model.
+#[tokio::test]
+async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "coe-proto").await;
+
+    // Job 1: JS action with `pre` + `continue-on-error: true` forwarding an output
+    // through `Outputs of ...` in `env:`.
+    let js_job_id = job(&db, seeded.stage_id, "js-coe", &[]).await;
+    let js_steps = serde_json::json!([
+        {
+            "name": "Set up acme/js@v1",
+            "id": "__step1",
+            "run": "echo ok",
+            "shell": "sh",
+        },
+        {
+            "name": "Pre acme/js@v1",
+            "id": "__step2",
+            "run": "",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success' && (always())",
+            "action": {
+                "files": { "kind": "workspace", "path": ".github/actions/js" },
+                "repository": "",
+                "git_ref": "",
+                "using": "node20",
+                "entry": "pre.js",
+                "state": "js",
+            },
+        },
+        {
+            "name": "acme/js@v1",
+            "id": "__step3",
+            "run": "",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success' && steps.__step2.outcome != 'failure' && !cancelled()",
+            "action": {
+                "files": { "kind": "workspace", "path": ".github/actions/js" },
+                "repository": "",
+                "git_ref": "",
+                "using": "node20",
+                "entry": "main.js",
+                "state": "js",
+            },
+        },
+        {
+            "name": "Outputs of acme/js@v1",
+            "id": "js",
+            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0|$PLOMBIR_GIT_ACTION_OUTCOME_1\" in *failure*) exit 1 ;; esac",
+            "shell": "sh",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success'",
+            "env": {
+                "PLOMBIR_GIT_ACTION_MAIN_OUTCOME": "${{ steps.__step3.outcome }}",
+                "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.__step3.outputs.val }}",
+                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
+                "PLOMBIR_GIT_ACTION_OUTCOME_1": "${{ steps.__step3.outcome }}",
+            },
+        },
+    ]);
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &db,
+        js_job_id,
+        &js_steps.to_string(),
+        &[
+            "Set up acme/js@v1".to_string(),
+            "Pre acme/js@v1".to_string(),
+            "acme/js@v1".to_string(),
+            "Outputs of acme/js@v1".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 because `Outputs` puts
+    // `steps.__step3.outputs.val` in `env:`.
+    let old = poll(
+        &base,
+        &seeded,
+        Some(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()),
+    )
+    .await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+
+    // Protocol 8+ can claim the job.
+    let ok = poll(
+        &base,
+        &seeded,
+        Some(&rg_core::ci::TEXT_OUTPUTS_PROTOCOL.to_string()),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = ok.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(js_job_id));
+
+    // Job 2: composite action with action-scoped status conditions and outcome check.
+    let comp_job_id = job(&db, seeded.stage_id, "comp-coe", &[]).await;
+    let comp_steps = serde_json::json!([
+        {
+            "name": "Set up ./comp",
+            "id": "__step1",
+            "run": "echo setup",
+            "shell": "sh",
+        },
+        {
+            "name": "./comp / fail",
+            "id": "__step2",
+            "run": "exit 1",
+            "shell": "sh",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success' && (!cancelled())",
+        },
+        {
+            "name": "./comp / on-fail",
+            "id": "__step3",
+            "run": "echo caught",
+            "shell": "sh",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success' && (((steps.__step2.outcome == 'failure') && !cancelled()))",
+        },
+        {
+            "name": "Outputs of ./comp",
+            "id": "comp",
+            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0\" in *failure*) exit 1 ;; esac",
+            "shell": "sh",
+            "continue_on_error": true,
+            "condition": "always() && steps.__step1.outcome == 'success'",
+            "env": {
+                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
+            },
+        },
+    ]);
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &db,
+        comp_job_id,
+        &comp_steps.to_string(),
+        &[
+            "Set up ./comp".to_string(),
+            "./comp / fail".to_string(),
+            "./comp / on-fail".to_string(),
+            "Outputs of ./comp".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Protocol 9 runner accepts the composite job without 426 and finishes with no
+    // `answered_otherwise_before` warning.
+    let claimed = poll(&base, &seeded, Some("9")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    let body = claimed.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(comp_job_id));
+    let deserialized: Vec<rg_process::ci_steps::StepSpec> =
+        serde_json::from_value(body["steps"].clone()).expect("runner deserializes StepSpec");
+    let ws = tempfile::tempdir().unwrap();
+    let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+    let env = vec![("CI".to_string(), "true".to_string())];
+    let run = rg_process::ci_steps::run_job_steps(
+        &deserialized,
+        &env,
+        ws.path(),
+        None,
+        None,
+        &mask,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        None,
+        rg_process::ci_steps::JobSupport::default(),
+        &mut rg_process::ci_steps::Silent,
+    )
+    .await;
+    assert_eq!(run.exit_code, 0, "{}", run.log);
+    assert!(run.log.contains("caught"), "{}", run.log);
+}

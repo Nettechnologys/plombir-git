@@ -25363,8 +25363,9 @@ jobs:
         ];
         let mask = rg_core::auth::log_mask::LogMask::new(&[]);
 
-        // Case A: `pre` fails -> `main` is skipped, `steps.js.outcome` is `failure`,
-        // `conclusion` is `success`, job stays green.
+        // Case A: `pre` fails -> `main` is skipped, `post` still runs to clean up
+        // after `pre` (matching GitHub's ActionRunner), `steps.js.outcome` is
+        // `failure`, `conclusion` is `success`, job stays green.
         std::fs::write(action_dir.join("pre.js"), "echo pre-failed; exit 1\n").unwrap();
         std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
         let run = rg_process::ci_steps::run_job_steps(
@@ -25384,7 +25385,7 @@ jobs:
         assert_eq!(run.exit_code, 0, "{}", run.log);
         assert!(run.log.contains("pre-failed"), "{}", run.log);
         assert!(!run.log.contains("main-should-not-run"), "{}", run.log);
-        assert!(!run.log.contains("post-ran"), "{}", run.log);
+        assert!(run.log.contains("post-ran"), "{}", run.log);
         assert!(
             run.log
                 .contains("js-after outcome=failure conclusion=success d= u="),
@@ -25562,6 +25563,356 @@ runs:
             .expect("composite with built-in actions under normal if: must be accepted");
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
+    }
+
+    /// Review 301 follow-up (#2, #5):
+    /// 1. Composite with `continue-on-error: true` + `actions/upload-artifact`:
+    ///    uploads when inner steps succeed, skips upload (still green) when an
+    ///    inner step fails.
+    /// 2. Composite under `if: failure()` + `matrix`: runs its own normal steps
+    ///    with fresh `action_status == success` and skips inner `if: failure()`.
+    /// 3. Large composite (20 steps, triggering checkpoint compaction) under
+    ///    `continue-on-error: true`: failure before and after the checkpoint
+    ///    both skip later normal steps, run `if: failure()`, and set
+    ///    `outcome=failure` / `conclusion=success`.
+    #[tokio::test]
+    async fn composite_builtin_continue_on_error_failure_matrix_and_compaction() {
+        let policy = actions::ActionsPolicy::default();
+
+        let upload_comp = "\
+inputs:
+  fail:
+    default: '0'
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+    - shell: sh
+      run: |
+        echo payload > out.txt
+        if [ \"${{ inputs.fail }}\" = '1' ]; then exit 1; fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: build-out
+        path: out.txt
+";
+        // 1a. Succeeding inner step under `continue-on-error: true` uploads artifact.
+        let ok_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        uses: ./.github/actions/up\n        continue-on-error: true\n      - run: echo \"outcome=${{ steps.up.outcome }} conclusion=${{ steps.up.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pid = trigger(&ok_fix, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&ok_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("outcome=success conclusion=success"), "{log}");
+        let ok_jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&ok_fix.db, pid)
+            .await
+            .unwrap();
+        let ok_artifacts = rg_db::ops::artifact_ops::list_by_job(&ok_fix.db, ok_jobs[0].id)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_artifacts.len(),
+            1,
+            "expected artifact when inner step succeeded"
+        );
+
+        // 1b. Failing inner step under `continue-on-error: true` skips artifact upload, stays green.
+        let fail_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        uses: ./.github/actions/up\n        continue-on-error: true\n        with:\n          fail: '1'\n      - run: echo \"outcome=${{ steps.up.outcome }} conclusion=${{ steps.up.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pid = trigger(&fail_fix, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&fail_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("outcome=failure conclusion=success"), "{log}");
+        let fail_jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&fail_fix.db, pid)
+            .await
+            .unwrap();
+        let fail_artifacts = rg_db::ops::artifact_ops::list_by_job(&fail_fix.db, fail_jobs[0].id)
+            .await
+            .unwrap();
+        assert!(
+            fail_artifacts.is_empty(),
+            "artifact must not be uploaded after an inner failure"
+        );
+
+        // 2. Caller `if: failure()` inside a matrix job.
+        let recovery = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo \"recovery-ran-${{ matrix.target }}\"
+    - shell: sh
+      if: failure()
+      run: echo \"inner-failure-should-not-run\"
+";
+        let mat_fix = fixture_with(&[
+            (".github/actions/rec/action.yml", recovery),
+            (
+                ".gitea/workflows/build.yml",
+                "\
+on: push
+jobs:
+  build:
+    strategy:
+      matrix:
+        target: [a, b]
+    steps:
+      - run: |
+          if [ \"${{ matrix.target }}\" = 'a' ]; then exit 1; fi
+          echo \"ok-${{ matrix.target }}\"
+      - id: rec
+        if: failure()
+        uses: ./.github/actions/rec
+",
+            ),
+        ])
+        .await;
+        let pid = trigger(&mat_fix, policy.clone()).await.unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&mat_fix.db, pid)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for job in jobs {
+            let log = {
+                let runner = PipelineRunner::new(mat_fix.db.clone(), mat_fix.repo_root.clone());
+                let _ = runner.run_pending_jobs().await;
+                rg_db::ops::pipeline_ops::get_job_by_id(&mat_fix.db, job.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let text = log.log.unwrap_or_default();
+            if log.name.contains("a") {
+                saw_a = true;
+                assert_eq!(log.status, "failed", "{text}");
+                assert!(text.contains("recovery-ran-a"), "{text}");
+                assert!(!text.contains("inner-failure-should-not-run"), "{text}");
+            } else {
+                saw_b = true;
+                assert_eq!(log.status, "success", "{text}");
+                assert!(text.contains("ok-b"), "{text}");
+                assert!(!text.contains("recovery-ran-b"), "{text}");
+            }
+        }
+        assert!(saw_a && saw_b);
+
+        // 3. Large composite (20 steps -> checkpoint compaction triggers at 16):
+        // failing at step 3 (before checkpoint) and at step 18 (after checkpoint).
+        let mut big = String::from(
+            "inputs:\n  fail_at:\n    default: '0'\nruns:\n  using: composite\n  steps:\n",
+        );
+        for i in 1..=20 {
+            big.push_str(&format!(
+                "    - name: Step {i}\n      shell: sh\n      run: |\n        echo \"step-{i}\"\n        if [ \"${{{{ inputs.fail_at }}}}\" = '{i}' ]; then exit 1; fi\n"
+            ));
+        }
+        big.push_str(
+            "    - name: Inner fail handler\n      shell: sh\n      if: failure()\n      run: echo \"big-failure-ran\"\n",
+        );
+        for fail_at in ["3", "18"] {
+            let big_fix = fixture_with(&[
+                (".github/actions/big/action.yml", big.as_str()),
+                (
+                    ".gitea/workflows/build.yml",
+                    &format!(
+                        "on: push\njobs:\n  build:\n    steps:\n      - id: big\n        uses: ./.github/actions/big\n        continue-on-error: true\n        with:\n          fail_at: '{fail_at}'\n      - run: echo \"big-after outcome=${{{{ steps.big.outcome }}}} conclusion=${{{{ steps.big.conclusion }}}}\"\n"
+                    ),
+                ),
+            ])
+            .await;
+            let pid = trigger(&big_fix, policy.clone()).await.unwrap();
+            let (status, log) = run_log(&big_fix, pid).await;
+            assert_eq!(status, "success", "fail_at={fail_at}: {log}");
+            assert!(log.contains("big-failure-ran"), "fail_at={fail_at}: {log}");
+            assert!(!log.contains("step-20"), "fail_at={fail_at}: {log}");
+            assert!(
+                log.contains("big-after outcome=failure conclusion=success"),
+                "fail_at={fail_at}: {log}"
+            );
+        }
+    }
+
+    /// Review 301 follow-up (#1B, #4.2, #4.5):
+    /// 1. After an earlier job failure, a JS action with `pre` and no `if:` skips
+    ///    `pre`, `main` and `post` (never runs `pre` on a skipped step).
+    /// 2. Under `if: always()` + `continue-on-error: true` after an earlier job
+    ///    failure, a `pre-if` without a status function still runs `pre` before `main`.
+    /// 3. Under `pre` + `continue-on-error: true`, forwarding a 700 KiB undeclared
+    ///    output from `main` through `Outputs of ...` does not double-count against
+    ///    the 1 MiB job output budget.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn javascript_action_pre_post_skipped_pre_if_and_large_output_forwarding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_wf = |manifest: &str, workflow_yaml: &str| {
+            let mut workflow = gitea_actions::GiteaWorkflow::parse(workflow_yaml).unwrap();
+            struct LocalManifest(String);
+            impl actions::ActionLoader for LocalManifest {
+                fn load(
+                    &self,
+                    _reference: &actions::ActionReference,
+                ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                    Ok(actions::LoadedAction {
+                        sha: "a".repeat(40),
+                        origin: "test".into(),
+                        manifest: self.0.clone(),
+                        source: None,
+                    })
+                }
+            }
+            actions::expand_actions(&mut workflow, &LocalManifest(manifest.to_string()))
+                .unwrap()
+                .unwrap();
+            workflow.validate_supported_actions().unwrap();
+            workflow.to_ci_config(&gitea_actions::WorkflowContext {
+                ref_name: "refs/heads/main".into(),
+                sha: "a".repeat(40),
+                event: "push".into(),
+                repo_owner: "o".into(),
+                repo_name: "r".into(),
+                event_schedule: None,
+                head_ref: String::new(),
+                base_ref: String::new(),
+            })
+        };
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("CI".to_string(), "true".to_string()),
+            ("CI_REF".to_string(), "refs/heads/main".to_string()),
+            ("CI_EVENT".to_string(), "push".to_string()),
+            ("PATH".to_string(), path_env),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+
+        // Case 1 (#1B): earlier step fails -> JS action with `pre` and no `if:` skips everything.
+        let manifest1 = "\
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-should-not-run\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
+        std::fs::write(action_dir.join("post.js"), "echo post-should-not-run\n").unwrap();
+        let cfg1 = run_wf(
+            manifest1,
+            "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - uses: ./.github/actions/js\n",
+        );
+        let run1 = rg_process::ci_steps::run_job_steps(
+            cfg1.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_ne!(run1.exit_code, 0, "{}", run1.log);
+        assert!(!run1.log.contains("pre-should-not-run"), "{}", run1.log);
+        assert!(!run1.log.contains("main-should-not-run"), "{}", run1.log);
+        assert!(!run1.log.contains("post-should-not-run"), "{}", run1.log);
+
+        // Case 2 (#4.2): earlier step fails, caller has `if: always()` + `continue-on-error: true`,
+        // `pre-if` has no status function -> `pre` MUST still run before `main`.
+        let manifest2 = "\
+runs:
+  using: node20
+  pre: pre.js
+  pre-if: github.event_name == 'push'
+  main: main.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-always-ran\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-always-ran\n").unwrap();
+        let cfg2 = run_wf(
+            manifest2,
+            "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - if: always()\n        uses: ./.github/actions/js\n        continue-on-error: true\n",
+        );
+        let run2 = rg_process::ci_steps::run_job_steps(
+            cfg2.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert!(run2.log.contains("pre-always-ran"), "{}", run2.log);
+        assert!(run2.log.contains("main-always-ran"), "{}", run2.log);
+
+        // Case 3 (#4.5): 700 KiB undeclared output forwarded through `Outputs of ...`
+        // under `pre` + `continue-on-error: true` fits within the 1 MiB budget.
+        let manifest3 = "\
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-ok\n").unwrap();
+        std::fs::write(
+            action_dir.join("main.js"),
+            "head -c 700000 /dev/zero | tr '\\0' x | sed 's/^/big=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\"\n",
+        )
+        .unwrap();
+        let cfg3 = run_wf(
+            manifest3,
+            "on: push\njobs:\n  build:\n    steps:\n      - id: js\n        uses: ./.github/actions/js\n        continue-on-error: true\n      - run: printf '%s' \"${{ steps.js.outputs.big }}\" | wc -c\n",
+        );
+        let run3 = rg_process::ci_steps::run_job_steps(
+            cfg3.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run3.exit_code, 0, "{}", run3.log);
+        assert!(run3.log.contains("700000"), "{}", run3.log);
     }
 }
 

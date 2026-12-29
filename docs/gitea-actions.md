@@ -1379,8 +1379,9 @@ What `action.yml` (or `action.yaml`) may say:
 - `inputs.<name>`: `description`, `required`, `default`, `deprecationMessage`. A
   `with:` key the action does not declare, and a required input the step does
   not give, fail the workflow;
-- `outputs.<name>`: `description`, `value`. The caller reads them as
-  `steps.<id>.outputs.<name>`;
+- `outputs.<name>`: `description`, `value` (unknown keys inside an output
+  entry are refused, matching GitHub's `action.yml` schema). The caller reads
+  them as `steps.<id>.outputs.<name>`;
 - `runs.using: composite` and `runs.steps`. Each step takes `name`, `id`,
   `run` with its `shell` (required, as on GitHub), `uses` — another composite
   action, at most 10 deep —, `with`, `env`, `if`, `working-directory` and
@@ -1398,8 +1399,20 @@ Outputs declared by the action are still evaluated after its steps finish —
 even when an inner step failed — and `steps.<id>.outcome` is `failure` while
 `steps.<id>.conclusion` is `success` under `continue-on-error: true` (or
 `failure` without it). For a JavaScript action with `pre` under
-`continue-on-error: true`, a failing `pre` skips `main` and still records
-`steps.<id>.outcome` as `failure` and `conclusion` as `success`.
+`continue-on-error: true`, a failing `pre` skips `main`, still runs `post` (to
+clean up after `pre`, matching GitHub), and records `steps.<id>.outcome` as
+`failure` and `conclusion` as `success`. (One difference from GitHub's runner:
+GitHub runs `pre` in a separate pre-job phase without a step id, so under
+`continue-on-error: true` a failing `pre` there still lets `main` run; here
+`pre` runs inline immediately before `main` and stops `main` on failure.)
+
+Built-in actions (`actions/checkout`, `actions/cache`, `actions/upload-artifact`)
+inside a composite action keep their normal semantics whenever neither the
+calling step nor the inner step asks to run after a job failure — including
+when the calling step sets `continue-on-error: true` (a failing earlier step
+inside the composite action skips later built-in cache/artifact steps). If the
+calling or inner `if:` asks a built-in action to run after a job failure
+(`always()`, `failure()`, `!cancelled()`), the workflow is refused by name.
 
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
@@ -1453,7 +1466,7 @@ Refused, by name:
 | `secrets.*` inside the action | An action has no secrets context, as on GitHub; the workflow passes what it needs as an input. |
 | `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
 | `timeout-minutes` on an action's step | GitHub does not allow it either. |
-| Any other key inside `runs:` of `action.yml` | Unknown execution settings cannot be honoured safely and are refused rather than silently dropped. |
+| Any other key inside `outputs.<name>` or `runs:` of `action.yml` | Unknown output or execution settings cannot be honoured safely and are refused rather than silently dropped. |
 
 ### JavaScript actions
 
