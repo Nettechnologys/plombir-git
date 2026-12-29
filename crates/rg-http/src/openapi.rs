@@ -670,6 +670,8 @@ pub(crate) fn stamp_security(
         // Artifacts
         crate::api::artifacts::stage_artifact,
         crate::api::artifacts::upload_artifact,
+        crate::api::artifacts::list_runner_job_artifacts,
+        crate::api::artifacts::download_runner_job_artifact,
         crate::api::artifacts::list_pipeline_artifacts,
         crate::api::artifacts::get_artifact,
         crate::api::artifacts::download_artifact,
@@ -836,6 +838,7 @@ pub(crate) fn stamp_security(
             crate::api::tag_protection::UpdateTagProtectionRequest,
             crate::api::tag_protection::TagProtectionResponse,
             crate::api::artifacts::ArtifactResponse,
+            crate::api::artifacts::RunnerArtifactResponse,
             crate::api::artifacts::UploadArtifactResponse,
             crate::api::artifacts::UploadArtifactRequest,
             crate::api::ai::RepoSummary,

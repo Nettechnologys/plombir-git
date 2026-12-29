@@ -3312,6 +3312,18 @@ pub(crate) fn build_all_routes(
             api::artifacts::upload_artifact,
             &runner_auth_artifact_metadata,
         )
+        .get_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/artifacts",
+            api::artifacts::list_runner_job_artifacts,
+            &runner_auth,
+        )
+        .get_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
+            api::artifacts::download_runner_job_artifact,
+            &runner_auth,
+        )
         // ── Artifacts ──────────────────────────────────────────────────────
         .get(
             RepoRead,

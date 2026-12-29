@@ -1513,6 +1513,7 @@ enum Lacking {
     CompositeFiles,
     TextOutputs,
     Expressions,
+    Artifacts,
 }
 
 impl Lacking {
@@ -1526,6 +1527,7 @@ impl Lacking {
             Self::CompositeFiles => composite_files_protocol_refusal(runner_id, job),
             Self::TextOutputs => text_outputs_protocol_refusal(runner_id, job),
             Self::Expressions => expressions_protocol_refusal(runner_id, job),
+            Self::Artifacts => artifacts_protocol_refusal(runner_id, job),
         }
     }
 
@@ -1540,6 +1542,10 @@ impl Lacking {
             Self::Expressions => Some((
                 "has an `if:` of a step, or an expression, that older runners do not know",
                 rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL,
+            )),
+            Self::Artifacts => Some((
+                "downloads artifacts or publishes artifacts between steps",
+                rg_core::ci::ARTIFACTS_PROTOCOL,
             )),
             _ => None,
         }
@@ -1561,7 +1567,7 @@ fn lacking(
     protocol: u32,
     agent_jobs: &std::collections::HashSet<i64>,
 ) -> Option<Lacking> {
-    if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+    if protocol >= rg_core::ci::ARTIFACTS_PROTOCOL {
         return None;
     }
     if !confines_egress(protocol) && agent_jobs.contains(&job.id) {
@@ -1594,11 +1600,48 @@ fn lacking(
         )
     {
         Some(Lacking::TextOutputs)
-    } else if asks_in_new_words(&steps, &context, &stored(job.variables.as_deref())) {
+    } else if protocol < rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL
+        && asks_in_new_words(&steps, &context, &stored(job.variables.as_deref()))
+    {
         Some(Lacking::Expressions)
+    } else if uses_protocol_11_artifacts(&context) {
+        Some(Lacking::Artifacts)
     } else {
         None
     }
+}
+
+/// Whether the job uses in-step artifact upload or download (`BuiltIn::Upload`
+/// or `BuiltIn::Download`), which requires [`rg_core::ci::ARTIFACTS_PROTOCOL`].
+fn uses_protocol_11_artifacts(context: &StoredJobContext) -> bool {
+    context.actions.iter().any(|action| {
+        let does = &action["does"];
+        does.get("upload").is_some() || does.get("download").is_some()
+    })
+}
+
+fn artifacts_protocol_refusal(
+    runner_id: i64,
+    job: &rg_db::entities::pipeline_job::Model,
+) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused a job with in-step artifact upload/download to a runner below protocol {}",
+        rg_core::ci::ARTIFACTS_PROTOCOL
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) downloads artifacts or uploads artifacts between steps, which \
+                 requires runner protocol {}. Upgrade plombir-git-runner; the job waits for a \
+                 runner that can run it.",
+                job.id, job.name, rg_core::ci::ARTIFACTS_PROTOCOL
+            ),
+        })),
+    )
+        .into_response()
 }
 
 /// A JSON column of a job's row; empty when it is absent or unreadable.
