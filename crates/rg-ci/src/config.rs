@@ -796,6 +796,8 @@ pub(crate) enum ActionExpression {
     Input(String),
     /// `github.event.inputs.<name>`: the `workflow_dispatch` input of the run.
     EventInput(String),
+    /// A supported `github.event.*` field from `rg_process::event_context::EVENT_FIELDS`.
+    EventField(String),
     Unsupported(String),
 }
 
@@ -811,6 +813,7 @@ impl ActionExpression {
             Self::Matrix(name) => format!("matrix.{name}"),
             Self::Input(name) => format!("inputs.{name}"),
             Self::EventInput(name) => format!("github.event.inputs.{name}"),
+            Self::EventField(name) => name.clone(),
             Self::Unsupported(name) => name.clone(),
         }
     }

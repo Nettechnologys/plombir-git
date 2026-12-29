@@ -2309,6 +2309,10 @@ async fn create_variant_jobs(
                 event: trigger_type,
                 sha: commit_sha,
                 repository,
+                event_payload: job_config
+                    .job_context
+                    .as_ref()
+                    .and_then(|c| c.event.as_ref()),
             };
             let steps = steps
                 .iter()
@@ -5377,6 +5381,7 @@ struct ActionTemplateContext<'value, 'repo> {
     event: &'value str,
     sha: &'value str,
     repository: RepositoryName<'repo>,
+    event_payload: Option<&'value serde_json::Value>,
 }
 
 impl MatrixVariant {
@@ -5459,6 +5464,15 @@ fn action_expression_value(
             context
                 .variant
                 .text(&gitea_actions::event_input_environment_name(name))
+                .unwrap_or_default(),
+        ),
+        config::ActionExpression::EventField(name) => Some(
+            rg_process::event_context::field_by_expression(name)
+                .and_then(|field| {
+                    context.event_payload.map(|payload| {
+                        rg_process::event_context::extract_field(payload, field.json_path)
+                    })
+                })
                 .unwrap_or_default(),
         ),
         config::ActionExpression::Unsupported(_) => None,
@@ -5554,6 +5568,7 @@ fn resolve_action_job_fields(
         event,
         sha,
         repository,
+        event_payload: config.job_context.as_ref().and_then(|c| c.event.as_ref()),
     };
 
     let unset = |field: &str, templates_of_field: &[config::ActionTemplate]| {
@@ -26355,10 +26370,35 @@ runs:
             "artifact must not be uploaded after an inner failure"
         );
 
-        // 1c. Built-in upload inside a composite action under `continue-on-error: true`
-        // AND `if: always()` cannot honour running after a job failure and is refused
-        // with a clear reason.
+        // 1c. Combined `actions/cache@v4` inside a composite action under
+        // `continue-on-error: true` AND `if: always()` cannot honour running
+        // after a job failure and is refused with a clear reason, while
+        // in-sequence `actions/upload-artifact@v4` (protocol 11) is accepted.
+        let cache_comp = "\
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        key: comp-cache
+        path: out
+";
         let refused_fix = fixture_with(&[
+            (".github/actions/cc/action.yml", cache_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: cc\n        if: always()\n        uses: ./.github/actions/cc\n        continue-on-error: true\n",
+            ),
+        ])
+        .await;
+        let refused_err = trigger(&refused_fix, policy.clone()).await.unwrap_err();
+        let refused_msg = format!("{refused_err:#}");
+        assert!(
+            refused_msg.contains("actions/cache@v4") && refused_msg.contains("always()"),
+            "expected clear refusal for combined actions/cache under continue-on-error + if: always(), got: {refused_msg}"
+        );
+
+        let accepted_up_fix = fixture_with(&[
             (".github/actions/up/action.yml", upload_comp),
             (
                 ".gitea/workflows/build.yml",
@@ -26366,12 +26406,90 @@ runs:
             ),
         ])
         .await;
-        let refused_err = trigger(&refused_fix, policy.clone()).await.unwrap_err();
-        let refused_msg = format!("{refused_err:#}");
-        assert!(
-            refused_msg.contains("upload-artifact") || refused_msg.contains("always()"),
-            "expected clear refusal for built-in action under continue-on-error + if: always(), got: {refused_msg}"
-        );
+        trigger(&accepted_up_fix, policy.clone())
+            .await
+            .expect("protocol-11 actions/upload-artifact inside composite under if: always() must be accepted");
+
+        // 1d. `github.event.*` works in both cache `key:` and artifact `name:`
+        // (and `hashFiles()` works inside a composite action's `if:` and cache `key:`).
+        let event_wf = gitea_actions::GiteaWorkflow::parse(
+            r#"
+on:
+  release:
+    types: [published]
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-${{ github.event.release.tag_name }}-${{ hashFiles('**/Cargo.lock') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ github.event.release.tag_name }}
+          path: dist/
+      - run: echo ok
+"#,
+        )
+        .unwrap();
+        event_wf.validate_supported_actions().unwrap();
+        let event_ctx = gitea_actions::WorkflowContext {
+            ref_name: "refs/tags/v2.5.0".into(),
+            sha: "1111111111111111111111111111111111111111".into(),
+            event: "release".into(),
+            repo_owner: "acme".into(),
+            repo_name: "app".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: Some(serde_json::json!({
+                "action": "published",
+                "release": { "tag_name": "v2.5.0" }
+            })),
+        };
+        let event_ci = event_wf.to_ci_config(&event_ctx);
+        let ship = &event_ci.jobs["ship"];
+        let resolved_ship = resolve_action_job_fields(
+            "ship",
+            ship,
+            &MatrixVariant::empty(),
+            &event_ctx.ref_name,
+            &event_ctx.event,
+            &event_ctx.sha,
+            RepositoryName {
+                owner: "acme",
+                name: "app",
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_ship.refused, None);
+        let up_tpl = ship
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions
+            .iter()
+            .find(|a| a.upload.is_some())
+            .expect("upload variant action");
+        let rendered_name = render_action_template(
+            "ship",
+            "artifact name",
+            up_tpl.name.as_ref().expect("templated artifact name"),
+            &ActionTemplateContext {
+                variant: &MatrixVariant::empty(),
+                ref_name: &event_ctx.ref_name,
+                event: &event_ctx.event,
+                sha: &event_ctx.sha,
+                repository: RepositoryName {
+                    owner: "acme",
+                    name: "app",
+                },
+                event_payload: event_ctx.event_payload.as_ref(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rendered_name, "dist-v2.5.0");
 
         // 2. Caller `if: failure()` inside a matrix job.
         let recovery = "\

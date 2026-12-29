@@ -2581,6 +2581,10 @@ fn job_field_expression(key: &str) -> Option<ActionExpression> {
             .or_else(|| {
                 context_member(key, "github.event.inputs")
                     .map(|name| ActionExpression::EventInput(name.to_owned()))
+            })
+            .or_else(|| {
+                rg_process::event_context::field_by_expression(key)
+                    .map(|field| ActionExpression::EventField(field.expression.to_owned()))
             }),
     }
 }
@@ -8025,6 +8029,18 @@ impl GiteaWorkflow {
                         ActionExpression::EventInput(name) => {
                             Some(input(&dispatch_declared, name, true))
                         }
+                        ActionExpression::EventField(name) => Some(
+                            rg_process::event_context::field_by_expression(name)
+                                .and_then(|field| {
+                                    ctx.event_payload.as_ref().map(|payload| {
+                                        rg_process::event_context::extract_field(
+                                            payload,
+                                            field.json_path,
+                                        )
+                                    })
+                                })
+                                .unwrap_or_default(),
+                        ),
                         ActionExpression::Matrix(_) | ActionExpression::Unsupported(_) => None,
                     };
                     self.budget.fits(value?)

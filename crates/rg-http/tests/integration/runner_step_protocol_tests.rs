@@ -10201,3 +10201,115 @@ jobs:
         );
     }
 }
+
+/// W28 merge intersection test: exercises all four merged branches together on
+/// both the embedded and external runners:
+/// 1. Composite action with `continue-on-error: true` where an inner step fails
+///    and subsequent `if: always()` `actions/upload-artifact@v4` and
+///    `actions/cache/save@v4` still run;
+/// 2. `hashFiles('**/Cargo.lock')` inside a composite action's `if:` and
+///    `actions/cache@v4` `key:`;
+/// 3. `github.event.head_commit.id` in both cache `key:` and artifact `name:`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w28_cross_branch_intersections_composite_cache_artifacts_hashfiles_and_event_on_both_runners(
+) {
+    let comp_cleanup = r#"
+name: Fail then save
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: |
+        mkdir -p comp-art comp-cache
+        echo "art-from-composite" > comp-art/out.txt
+        echo "cache-from-composite" > comp-cache/val.txt
+        exit 1
+    - if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: comp-${{ github.event.head_commit.id }}
+        path: comp-art/
+    - if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: comp-cache
+        key: comp-save-${{ github.event.head_commit.id }}
+"#;
+    let comp_hash = r#"
+name: Composite hashFiles cache
+runs:
+  using: composite
+  steps:
+    - id: c
+      uses: actions/cache@v4
+      with:
+        path: comp-target
+        key: ${{ runner.os }}-comphash-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: ${{ runner.os }}-comphash-
+    - if: hashFiles('**/Cargo.lock') != ''
+      shell: sh
+      run: |
+        mkdir -p comp-target
+        if [ -f comp-target/built.txt ]; then
+          echo "comp-hash-restored=$(cat comp-target/built.txt)"
+        else
+          echo "comp-v1" > comp-target/built.txt
+          echo "comp-hash-cold"
+        fi
+"#;
+    let workflow = r#"
+on: push
+jobs:
+  producer:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "lock-v1" > Cargo.lock
+      - id: fail_save
+        uses: ./.gitea/actions/cleanup
+        continue-on-error: true
+      - uses: ./.gitea/actions/hashcache
+      - run: echo "fail_save outcome=${{ steps.fail_save.outcome }} conclusion=${{ steps.fail_save.conclusion }}"
+  consumer:
+    needs: producer
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          rm -rf comp-art comp-cache comp-target dl
+          echo "lock-v2" > Cargo.lock
+      - uses: actions/download-artifact@v4
+        with:
+          name: comp-${{ github.event.head_commit.id }}
+          path: dl
+      - id: r
+        uses: actions/cache/restore@v4
+        with:
+          path: comp-cache
+          key: comp-save-${{ github.event.head_commit.id }}
+          fail-on-cache-miss: true
+      - uses: ./.gitea/actions/hashcache
+      - run: echo "consumer art=$(cat dl/out.txt) cache=$(cat comp-cache/val.txt)"
+"#;
+    let files = [
+        (".gitea/actions/cleanup/action.yml", comp_cleanup),
+        (".gitea/actions/hashcache/action.yml", comp_hash),
+    ];
+    for runner in RUNNERS {
+        let ran = run_within(Default::default(), runner, &files, workflow, Started::Push).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let prod_log = ran.log("producer");
+        assert!(
+            prod_log.contains("fail_save outcome=failure conclusion=success"),
+            "{runner}: producer outcome:\n{prod_log}"
+        );
+        assert!(
+            prod_log.contains("comp-hash-cold"),
+            "{runner}: producer hashFiles composite:\n{prod_log}"
+        );
+        let cons_log = ran.log("consumer");
+        assert!(
+            cons_log.contains("consumer art=art-from-composite cache=cache-from-composite")
+                && cons_log.contains("comp-hash-restored=comp-v1"),
+            "{runner}: consumer log:\n{cons_log}"
+        );
+    }
+}
