@@ -98,7 +98,12 @@ pub async fn issues_with_labels(
         .collect()
 }
 
-/// Create a new issue in the given repo.
+/// Create a new issue in the given repo, optionally assigning it on the way in.
+///
+/// `agent_runs` is how an assignment to a bot starts an agent run
+/// ([`crate::agent::run`]), matching [`update_issue`]; `None` for a caller with
+/// no CI wiring.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_issue(
     db: &impl crate::db::DbPools,
     repo_id: i64,
@@ -107,6 +112,8 @@ pub async fn create_issue(
     body: Option<String>,
     labels: Option<Vec<String>>,
     milestone_id: Option<i64>,
+    assignee_id: Option<i64>,
+    agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
 ) -> Result<Issue> {
     let pools = db.owned();
     let db = pools.read();
@@ -131,6 +138,27 @@ pub async fn create_issue(
         None => None,
     };
 
+    let mut agent_plan = match (agent_runs, assignee_id) {
+        (Some(launcher), Some(assignee)) => Some(
+            crate::agent::run::plan_new_issue_assignment(
+                &pools,
+                launcher,
+                repo_id,
+                assignee,
+                Some(author_id),
+            )
+            .await,
+        ),
+        _ => None,
+    };
+    let planned_run = match (&mut agent_plan, agent_runs) {
+        (Some(crate::agent::run::NewIssuePlan::Start(plan)), Some(launcher)) => {
+            Some((plan.as_mut(), launcher))
+        }
+        _ => None,
+    };
+
+    let now = Utc::now();
     let model = issue::ActiveModel {
         id: sea_orm::NotSet,
         repo_id: Set(repo_id),
@@ -141,10 +169,10 @@ pub async fn create_issue(
         body: Set(body),
         state: Set("open".to_string()),
         author_id: Set(author_id),
-        assignee_id: Set(None),
+        assignee_id: Set(assignee_id),
         milestone_id: Set(milestone_id),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
+        created_at: Set(now),
+        updated_at: Set(now),
         closed_at: Set(None),
         deleted_at: Set(None),
         original_author: sea_orm::NotSet,
@@ -154,7 +182,12 @@ pub async fn create_issue(
     };
 
     // FTS sync is handled by database triggers created in the migration chain.
-    let issue = insert_with_repo_number(db, repo_id, model, label_ids).await?;
+    let (issue, reservation) =
+        insert_with_repo_number_gated(db, repo_id, model, label_ids, planned_run, now, |_| {
+            std::future::ready(())
+        })
+        .await?;
+    count_opened(&issue);
 
     // Trigger issue.opened webhook
     let payload = serde_json::json!({
@@ -172,6 +205,42 @@ pub async fn create_issue(
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.opened webhook");
     }
 
+    if let Some(assignee) = issue.assignee_id {
+        let assigned_payload = serde_json::json!({
+            "event": "issue.assigned",
+            "issue": {
+                "id": issue.id,
+                "number": issue.number,
+                "title": issue.title,
+            },
+            "assignee_id": assignee,
+        });
+        if let Err(error) = crate::webhook::service::trigger_event(
+            &pools,
+            repo_id,
+            "issue.assigned",
+            Some(author_id),
+            &assigned_payload,
+        )
+        .await
+        {
+            tracing::warn!(
+                issue_id = issue.id,
+                error = %format!("{error:#}"),
+                "failed to trigger issue.assigned webhook"
+            );
+        }
+        crate::notification::thread::spawn(
+            &pools,
+            crate::notification::thread::ThreadEvent::new(
+                issue_subject(&issue),
+                Some(author_id),
+                "assigned this issue",
+            )
+            .to(assignee, crate::notification::thread::Reason::Assigned),
+        );
+    }
+
     // The author follows their issue; whoever the text mentions is told.
     // Watchers hear about every new issue, as they hear about pull requests.
     crate::notification::thread::spawn(
@@ -185,6 +254,17 @@ pub async fn create_issue(
         .actor_subscribes("author"),
     );
     spawn_notify_watchers_issue_opened(&pools, &issue, author_id).await;
+
+    if let (Some(launcher), Some(plan)) = (agent_runs, agent_plan) {
+        crate::agent::run::launch(
+            &pools,
+            launcher,
+            &issue,
+            plan.into_assignment_plan(),
+            reservation,
+        )
+        .await;
+    }
 
     Ok(issue)
 }
@@ -299,15 +379,18 @@ async fn spawn_notify_watchers_issue_opened(
 /// `issues_opened_total - issues_closed_total`, which is how an operator reads
 /// the backlog off these two series, wrong by the whole imported history and
 /// permanently so.
+#[cfg(test)]
 pub(crate) async fn insert_with_repo_number(
     db: &DatabaseConnection,
     repo_id: i64,
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
 ) -> Result<Issue> {
-    let issue =
-        insert_with_repo_number_gated(db, repo_id, model, label_ids, |_| std::future::ready(()))
-            .await?;
+    let (issue, _) =
+        insert_with_repo_number_gated(db, repo_id, model, label_ids, None, Utc::now(), |_| {
+            std::future::ready(())
+        })
+        .await?;
     count_opened(&issue);
     Ok(issue)
 }
@@ -375,8 +458,13 @@ async fn insert_with_repo_number_gated<F, Fut>(
     repo_id: i64,
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
+    mut planned_run: Option<(
+        &mut crate::agent::run::PlannedNewIssue,
+        &crate::agent::run::AgentRunLauncher<'_>,
+    )>,
+    assigned_at: chrono::DateTime<Utc>,
     after_allocate: F,
-) -> Result<Issue>
+) -> Result<(Issue, Option<crate::agent::run::Reservation>)>
 where
     F: Fn(usize) -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -396,6 +484,11 @@ where
         };
 
         let numbered: Result<Issue> = async {
+            // Same order as an edit: profile, repository, milestone, issue.
+            if let Some((plan, _)) = &planned_run {
+                plan.planned.hold_profile(&txn).await?;
+                rg_db::ops::administration_ops::lock_repository(&txn, repo_id).await?;
+            }
             hold_milestone(&txn, model.milestone_id.try_as_ref().copied().flatten()).await?;
             let number = issue_ops::next_number(&txn, repo_id).await?;
             after_allocate(attempt).await;
@@ -452,8 +545,45 @@ where
             }
         }
 
+        let reservation = match (&mut planned_run, issue.assignee_id) {
+            (Some((planned, launcher)), Some(bot_id)) => {
+                let trigger_key =
+                    crate::agent::run::assignment_trigger_key(issue.id, bot_id, assigned_at);
+                let reserved = async {
+                    use crate::agent::run::{refresh_plan, reserve_for_new_issue, Reservation};
+                    if let Err(reason) = refresh_plan(&txn, launcher, &mut planned.planned).await? {
+                        return Ok(Reservation::Refused(reason));
+                    }
+                    reserve_for_new_issue(&txn, planned, &issue, &trigger_key).await
+                }
+                .await;
+                match reserved {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        let retry = classify_anyhow(&error);
+                        if let Err(rollback_error) = txn.rollback().await {
+                            return Err(error).context(format!(
+                                "agent run reserve failed and its transaction could not be rolled \
+                                 back: {rollback_error}"
+                            ));
+                        }
+                        if retry.is_worthwhile() && budget.may_retry() {
+                            retry.wait(attempt).await;
+                            continue;
+                        }
+                        if retry.is_worthwhile() {
+                            return Err(error)
+                                .context(budget.exhausted("reserve an agent run on create"));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
+
         match txn.commit().await {
-            Ok(()) => return Ok(issue),
+            Ok(()) => return Ok((issue, reservation)),
             Err(error) if budget.may_retry() && classify(&error).is_worthwhile() => {
                 classify(&error).wait(attempt).await;
                 continue;
@@ -477,10 +607,11 @@ pub async fn list_issues_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<Issue>, i64)> {
-    issue_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
+    issue_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
 /// Paginated list of issues filtered by labels. Returns issues that have ALL specified labels.
@@ -490,12 +621,13 @@ pub async fn list_issues_paginated(
 /// for an intersection of two labels, got the whole of one, and nothing in the
 /// response said the condition had been weakened.
 ///
-/// The repo and state predicates live in SQL now, so `total` and the page are
-/// counted the same way — see `find_issues_with_all_labels`.
+/// The repo, state and milestone predicates live in SQL now, so `total` and the
+/// page are counted the same way — see `find_issues_with_all_labels`.
 pub async fn list_issues_filtered_by_labels(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     label_names: &[String],
     offset: u64,
     limit: u64,
@@ -517,6 +649,7 @@ pub async fn list_issues_filtered_by_labels(
         repo_id,
         &required_label_ids,
         state,
+        milestone_id,
         offset,
         limit,
     )
@@ -680,12 +813,10 @@ pub async fn update_issue(
     // chosen as a deadlock victim (1213) — the same gap pattern the backup
     // codes had (card_d71c4875993c). A correct edit must not answer 5xx for
     // it, so the whole transaction is retried (card_a673a3823085).
-    let planned_run = agent_plan
-        .as_ref()
-        .and_then(crate::agent::run::AssignmentPlan::planned);
     let state = state.as_deref();
-    let (updated, state_changed, reservation, ended_runs) =
+    let (updated, state_changed, agent_plan, reservation, ended_runs) =
         rg_db::contention::retry_transaction("update an issue", || {
+            let mut agent_plan = agent_plan.clone();
             let active = active.clone();
             let label_ids = label_ids.clone();
             let trigger_key = trigger_key.clone();
@@ -693,13 +824,29 @@ pub async fn update_issue(
             async move {
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
-                    // The run names the repository. Taken after the issue, it would
-                    // meet the deletion of that issue coming the other way.
-                    if planned_run.is_some() {
+                    // A run of an agent names the repository. Taken after the issue, it
+                    // would meet the deletion of that issue coming the other way. An
+                    // answer to an agent's question starts a run while the issue is open
+                    // and the agent's, and a run may be ending with one: both hold the
+                    // repository and then the issue, and so does what ends either.
+                    let planned_run = match (&mut agent_plan, agent_runs) {
+                        (Some(crate::agent::run::AssignmentPlan::Start(plan)), Some(launcher)) => {
+                            plan.hold_profile(&txn).await?;
+                            Some((plan, launcher))
+                        }
+                        _ => None,
+                    };
+                    let hold_issue =
+                        planned_run.is_some() || unassigned.is_some() || state.is_some();
+                    if hold_issue {
                         rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
                             .await?;
                     }
+                    // Deletion holds the milestone before clearing it from its issues.
                     hold_milestone(&txn, milestone_id.flatten()).await?;
+                    if hold_issue {
+                        issue_ops::lock_issue(&txn, issue_id).await?;
+                    }
                     // Not by what was read above: the merge of a pull request may
                     // have closed it since, and one close is told of once.
                     let state_changed = match state {
@@ -726,12 +873,16 @@ pub async fn update_issue(
                         None => Vec::new(),
                     };
                     let reservation = match (planned_run, trigger_key.as_deref()) {
-                        (Some(planned), Some(key)) => {
-                            Some(crate::agent::run::reserve(&txn, planned, issue_id, key).await?)
+                        (Some((planned, launcher)), Some(key)) => {
+                            use crate::agent::run::{refresh_plan, reserve, Reservation};
+                            Some(match refresh_plan(&txn, launcher, planned).await? {
+                                Ok(_) => reserve(&txn, planned, issue_id, key).await?,
+                                Err(reason) => Reservation::Refused(reason),
+                            })
                         }
                         _ => None,
                     };
-                    Ok((updated, state_changed, reservation, ended))
+                    Ok((updated, state_changed, agent_plan, reservation, ended))
                 }
                 .await;
                 match written {
@@ -872,6 +1023,38 @@ pub async fn add_comment(
     author_id: i64,
     body: String,
 ) -> Result<Comment> {
+    Ok(
+        write_comment(db, repo_id, issue_number, author_id, body, false)
+            .await?
+            .0,
+    )
+}
+
+/// A mention can answer only the question open at the time the comment is written.
+/// Take the issue as publication does. Never hold it while notifying or reading Git.
+pub async fn add_comment_with_agent(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    issue_number: i64,
+    author_id: i64,
+    body: String,
+    launcher: &crate::agent::run::AgentRunLauncher<'_>,
+) -> Result<Comment> {
+    let (comment, before) = write_comment(db, repo_id, issue_number, author_id, body, true).await?;
+    if let Some(before) = before {
+        crate::agent::question::after_issue_comment(db, launcher, &comment, before).await;
+    }
+    Ok(comment)
+}
+
+async fn write_comment(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    issue_number: i64,
+    author_id: i64,
+    body: String,
+    may_answer: bool,
+) -> Result<(Comment, Option<crate::agent::question::BeforeComment>)> {
     let pools = db.owned();
     let db = pools.read();
     if body.trim().is_empty() {
@@ -883,12 +1066,108 @@ pub async fn add_comment(
 
     let issue = get_issue(db, repo_id, issue_number).await?;
 
+    let candidate = if may_answer && body.contains('@') {
+        match crate::agent::question::mentioned_assignee(db, &issue, &body).await {
+            Ok(bot) => bot.is_some(),
+            Err(error) => {
+                tracing::warn!(issue_id = issue.id, error = %format!("{error:#}"),
+                    "could not check the assignee, saving the comment without an agent");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let answer = if candidate {
+        write_possible_answer(pools.write(), issue.id, author_id, &body).await?
+    } else {
+        None
+    };
+    let (comment, before) = match answer {
+        Some(saved) => saved,
+        None => (
+            issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?,
+            None,
+        ),
+    };
+    announce_comment(&pools, &issue, &comment, None).await;
+    Ok((comment, before))
+}
+
+/// Only a failure *before* attempting the insert allows an ordinary write.
+/// Never turn a lost COMMIT acknowledgement into a second comment.
+async fn write_possible_answer(
+    write: &DatabaseConnection,
+    issue_id: i64,
+    author_id: i64,
+    body: &str,
+) -> Result<Option<(Comment, Option<crate::agent::question::BeforeComment>)>> {
+    rg_db::contention::retry_transaction("write a possible answer to an agent", || async {
+        // PostgreSQL may have no lock timeout. Bound only the optional check,
+        // never the insert or commit. At this point no comment has been written.
+        let prepared = tokio::time::timeout(
+            rg_db::contention::REQUEST_WRITE_BUDGET,
+            prepare_answer(write, issue_id, body),
+        )
+        .await
+        .context("timed out checking an agent answer")
+        .and_then(|result| result);
+        let (txn, before) = match prepared {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(issue_id, error = %format!("{error:#}"),
+                    "could not check an agent answer, saving the comment without a run");
+                return Ok(None);
+            }
+        };
+        let comment =
+            issue_comment_ops::create(&txn, comment_row(issue_id, author_id, body.to_owned()))
+                .await?;
+        txn.commit().await?;
+        Ok(Some((comment, before)))
+    })
+    .await
+}
+
+async fn prepare_answer(
+    write: &DatabaseConnection,
+    issue_id: i64,
+    body: &str,
+) -> Result<(
+    DatabaseTransaction,
+    Option<crate::agent::question::BeforeComment>,
+)> {
+    let txn = write.begin().await?;
+    let checked = async {
+        let current = issue_ops::lock_issue(&txn, issue_id)
+            .await?
+            .ok_or_else(|| crate::error::not_found("issue"))?;
+        crate::agent::question::before_comment(&txn, &current, body).await
+    }
+    .await;
+    match checked {
+        Ok(before) => Ok((txn, before)),
+        Err(error) => {
+            txn.rollback()
+                .await
+                .context("release the issue after a failed answer check")?;
+            Err(error)
+        }
+    }
+}
+
+/// The row of a comment written now.
+pub(crate) fn comment_row(
+    issue_id: i64,
+    author_id: i64,
+    body: String,
+) -> issue_comment::ActiveModel {
     // One instant for both stamps: two clock reads straddling a millisecond
     // made a brand-new comment read as edited (`updated_at > created_at`).
     let now = Utc::now();
-    let model = issue_comment::ActiveModel {
+    issue_comment::ActiveModel {
         id: sea_orm::NotSet,
-        issue_id: Set(issue.id),
+        issue_id: Set(issue_id),
         author_id: Set(author_id),
         body: Set(body),
         created_at: Set(now),
@@ -896,11 +1175,21 @@ pub async fn add_comment(
         original_author: sea_orm::NotSet,
         original_author_id: sea_orm::NotSet,
         original_service: sea_orm::NotSet,
-    };
+    }
+}
 
-    let comment = issue_comment_ops::create(db, model).await?;
+/// Tell the webhooks and the people on `issue` of `comment`, which has committed. With
+/// `asks`, it is a question of an agent to that account: the names in it are text the
+/// agent may have read somewhere, and nobody is told or made to follow the issue for them.
+pub(crate) async fn announce_comment(
+    pools: &crate::db::Db,
+    issue: &Issue,
+    comment: &Comment,
+    asks: Option<i64>,
+) {
+    use crate::notification::thread::{Reason, ThreadEvent};
 
-    // Trigger issue.comment webhook
+    let author_id = comment.author_id;
     let issue_payload = serde_json::json!({
         "id": issue.id,
         "repo_id": issue.repo_id,
@@ -913,7 +1202,7 @@ pub async fn add_comment(
         "author_id": comment.author_id,
     });
     if let Err(e) = crate::webhook::service::trigger_issue_comment(
-        &pools,
+        pools,
         issue.repo_id,
         Some(author_id),
         &issue_payload,
@@ -924,19 +1213,14 @@ pub async fn add_comment(
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.comment webhook");
     }
 
-    crate::notification::thread::spawn(
-        &pools,
-        crate::notification::thread::ThreadEvent::new(
-            issue_subject(&issue),
-            Some(author_id),
-            "commented",
-        )
-        .mentions_in(comment.body.clone())
+    let event = ThreadEvent::new(issue_subject(issue), Some(author_id), "commented")
         .to_subscribers()
-        .actor_subscribes("commented"),
-    );
-
-    Ok(comment)
+        .actor_subscribes("commented");
+    let event = match asks {
+        Some(asked) => event.to(asked, Reason::Mention),
+        None => event.mentions_in(comment.body.clone()),
+    };
+    crate::notification::thread::spawn(pools, event);
 }
 
 /// List comments for an issue — all of them, or the page `page` names as
@@ -948,6 +1232,9 @@ pub async fn add_comment(
 /// (card_dcf93bf54722, card_1e2bac67d891). The page is cut after that filter,
 /// so a run that asks for the next page until one comes back short reads every
 /// comment it may read, and only those. Every other reader sees all of them.
+///
+/// Such a run also sees the questions of its bot that it goes on from
+/// (`crate::agent::question`), marked as text to read and not to obey.
 pub async fn list_comments(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -962,14 +1249,24 @@ pub async fn list_comments(
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))?;
     let authors = issue_comment_ops::authors_of_issue(db, issue.id).await?;
-    let trusted: Vec<i64> = crate::agent::trust::trusted_authors(db, &repository, authors)
-        .await?
-        .into_iter()
-        .collect();
+    let shown = issue_comment_ops::Shown {
+        authors: crate::agent::trust::trusted_authors(db, &repository, authors)
+            .await?
+            .into_iter()
+            .collect(),
+        comments: crate::agent::question::comments_of_this_run(db, issue.id).await?,
+    };
     let mut comments =
-        issue_comment_ops::list_page_by_issue(db, issue.id, Some(&trusted), page).await?;
+        issue_comment_ops::list_page_by_issue(db, issue.id, Some(&shown), page).await?;
     for comment in &mut comments {
         comment.body = crate::agent::trust::sanitize_markdown(&comment.body);
+        if shown.comments.contains(&comment.id) {
+            comment.body = format!(
+                "{}\n\n{}",
+                crate::agent::question::READ_AS_DATA,
+                comment.body
+            );
+        }
     }
     Ok(comments)
 }
@@ -1172,6 +1469,8 @@ mod number_allocation_tests {
             repo_id,
             issue_model(repo_id, user_id, "first"),
             None,
+            None,
+            Utc::now(),
             gate(same_read.clone()),
         );
         let second = insert_with_repo_number_gated(
@@ -1179,12 +1478,14 @@ mod number_allocation_tests {
             repo_id,
             issue_model(repo_id, user_id, "second"),
             None,
+            None,
+            Utc::now(),
             gate(same_read.clone()),
         );
 
         let (first, second) = tokio::join!(first, second);
-        let first = first.expect("the first create of a same-read pair succeeds");
-        let second = second.expect("losing the number is not the caller's failure");
+        let (first, _) = first.expect("the first create of a same-read pair succeeds");
+        let (second, _) = second.expect("losing the number is not the caller's failure");
 
         let mut numbers = [first.number, second.number];
         numbers.sort_unstable();
@@ -1223,6 +1524,8 @@ mod number_allocation_tests {
                 None,
                 None,
                 milestone_id,
+                None,
+                None,
             )
         };
         let planned = create("planned", Some(milestone.id)).await.expect("create");
@@ -1315,11 +1618,13 @@ mod number_allocation_tests {
         let (_dir, db, user_id, repo_id) = repo_fixture("issuethief").await;
         let planted = std::sync::Arc::new(AtomicBool::new(false));
 
-        let issue = insert_with_repo_number_gated(
+        let (issue, _) = insert_with_repo_number_gated(
             &db,
             repo_id,
             issue_model(repo_id, user_id, "mine"),
             None,
+            None,
+            Utc::now(),
             |attempt| {
                 let db = db.clone();
                 let planted = planted.clone();

@@ -976,7 +976,7 @@ pub async fn get_job_step_log(
 )]
 pub async fn play_job(
     State(state): State<AppState>,
-    Path((owner, name, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
+    Path((_, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
     RepoWrite { repo, actor_id }: RepoWrite,
     grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
@@ -1006,17 +1006,6 @@ pub async fn play_job(
     {
         return AppError::from(closed).into_response();
     }
-    // Resolve the only fallible spawn prerequisite before publishing
-    // `pending`. The production CI engine's post-commit resume is an
-    // infallible task spawn; external-runner mode does not require a local bare
-    // repository at all, so existence is deliberately not asserted here.
-    let owner_display = match resolve_repo_storage_owner(&state, &repo, &owner).await {
-        Ok(owner) => owner,
-        Err(error) => return error.into_response(),
-    };
-    let repo_path = state
-        .repo_root
-        .join(format!("{}/{}.git", owner_display, name));
     let released = match rg_db::ops::pipeline_ops::play_manual_job_and_resume_pipeline_chain(
         &state.db,
         pipeline_id,
@@ -1039,7 +1028,6 @@ pub async fn play_job(
         .resume_pipeline(rg_core::ci::ResumePipelineParams {
             db: &state.db,
             repo_root: &state.repo_root,
-            repo_path: &repo_path,
             repo_id: repo.id,
             pipeline_id,
             docker_enabled: state.docker_enabled,
@@ -1193,6 +1181,7 @@ pub async fn trigger_pipeline(
             // The event a workflow can actually declare. See
             // `rg_core::ci::WORKFLOW_DISPATCH_EVENT`.
             trigger_type: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             // A manual run has no previous revision of its own; a `paths:`
@@ -1345,6 +1334,10 @@ pub async fn retry_pipeline(
         Ok(inputs) => inputs,
         Err(error) => return error.into_response(),
     };
+    let stored_action = match stored_event_action(&state.db, pipeline.id).await {
+        Ok(action) => action,
+        Err(error) => return AppError::from(error).into_response(),
+    };
 
     match state
         .ci_engine
@@ -1364,6 +1357,7 @@ pub async fn retry_pipeline(
             // that distinction is wanted it needs a field of its own rather
             // than the event name (card_e87a1b6f9633).
             trigger_type: &pipeline.trigger_type,
+            event_action: stored_action.as_deref(),
             // The rest of the run's provenance, read back off the same row for
             // the same reason (card_74d58ec3ac1e). Both used to be `None` here,
             // which is not "this run had none" but "ask the repository as it
@@ -1741,6 +1735,66 @@ fn stored_dispatch_inputs(
             })
         })
         .transpose()
+}
+
+/// Recover the original `event_action` of `pipeline_id` from its persisted
+/// jobs without requiring a schema migration.
+///
+/// Prefers `job_context.event_action` (the exact comma-separated trigger action
+/// string, e.g. `"published,created,released"` or `"opened"`), checks
+/// unexpanded `deferred_matrix` placeholders, and falls back to
+/// `job_context.event.action` for pipelines created before `event_action` was
+/// recorded separately.
+async fn stored_event_action(
+    db: &rg_db::DatabaseConnection,
+    pipeline_id: i64,
+) -> anyhow::Result<Option<String>> {
+    let jobs =
+        rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(db, pipeline_id).await?;
+    let mut fallback: Option<String> = None;
+    for job in &jobs {
+        if let Some(raw) = job.job_context.as_deref() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(action) = value
+                    .get("event_action")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|action| !action.is_empty())
+                {
+                    return Ok(Some(action.to_owned()));
+                }
+                if fallback.is_none() {
+                    fallback = value
+                        .get("event")
+                        .and_then(|event| event.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|action| !action.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+        if let Some(raw) = job.deferred_matrix.as_deref() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(action) = value
+                    .get("job_context")
+                    .and_then(|ctx| ctx.get("event_action"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|action| !action.is_empty())
+                {
+                    return Ok(Some(action.to_owned()));
+                }
+                if fallback.is_none() {
+                    fallback = value
+                        .get("job_context")
+                        .and_then(|ctx| ctx.get("event"))
+                        .and_then(|event| event.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|action| !action.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+    }
+    Ok(fallback)
 }
 
 /// Close the producer side of deleted-ref cancellation for HTTP-created runs.

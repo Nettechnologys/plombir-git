@@ -13,6 +13,7 @@
 
 mod accepted_values_column_widening;
 mod aggregate_sums_decode;
+mod ci_cache_prefix_queries;
 mod ci_embedded_runner_atomicity;
 mod ci_initial_graph_atomicity;
 mod ci_variables;
@@ -28,6 +29,7 @@ mod legacy_column_upgrade;
 mod mfa_backup_code_set_atomicity;
 mod mfa_backup_code_single_use;
 mod mfa_disable_revokes_backup_codes;
+mod milestone_counts_and_plans;
 mod mirror_sweep_queue_order;
 mod namespace_lock_order;
 mod oauth_account_unlink_race;
@@ -60,3 +62,4 @@ mod write_pool_readers;
 
 mod notification_channels_schema;
 mod notification_due_order;
+mod pipeline_artifact_queries;

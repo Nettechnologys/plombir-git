@@ -13,6 +13,15 @@ export function pageNumber(url: Address): number {
   return Math.max(page, 1);
 }
 
+/// The value of `name` in the address when it is a positive integer, else
+/// `undefined`.
+export function positiveIntParam(url: Address, name: string): number | undefined {
+  const value = url.searchParams.get(name) ?? '';
+  if (!/^\d{1,15}$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 /// The value of `name` in the address when it is one of `known`, else the first
 /// of them.
 export function filterValue(url: Address, name: string, known: readonly string[]): string {

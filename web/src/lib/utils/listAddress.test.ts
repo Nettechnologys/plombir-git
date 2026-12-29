@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { navigation } from '../test/app';
-import { filterValue, leftForLastPage, listHref, pageNumber } from './listAddress';
+import { filterValue, leftForLastPage, listHref, pageNumber, positiveIntParam } from './listAddress';
 
 const url = (query: string) => new URL(query, 'https://plombir-git.test/alice/demo/issues');
 
@@ -26,6 +26,14 @@ describe('the page of a list in the address', () => {
 		expect(filterValue(url('?state=closed'), 'state', ['open', 'closed'])).toBe('closed');
 		expect(filterValue(url('?state=lost'), 'state', ['open', 'closed'])).toBe('open');
 		expect(filterValue(url(''), 'state', ['open', 'closed'])).toBe('open');
+	});
+
+	it('reads a positive integer query parameter and ignores malformed values', () => {
+		expect(positiveIntParam(url('?milestone_id=42'), 'milestone_id')).toBe(42);
+		expect(positiveIntParam(url('?milestone_id=0'), 'milestone_id')).toBeUndefined();
+		expect(positiveIntParam(url('?milestone_id=-5'), 'milestone_id')).toBeUndefined();
+		expect(positiveIntParam(url('?milestone_id=abc'), 'milestone_id')).toBeUndefined();
+		expect(positiveIntParam(url(''), 'milestone_id')).toBeUndefined();
 	});
 
 	it('leaves out what is the default', () => {

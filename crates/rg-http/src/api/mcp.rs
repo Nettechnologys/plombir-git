@@ -369,17 +369,19 @@ pub async fn mcp_endpoint(
     };
 
     if request.method == "tools/list" {
-        if let Some(allowed) = grant.as_ref().and_then(TokenGrant::mcp_tools) {
-            if let Some(tools) = response
-                .pointer_mut("/result/tools")
-                .and_then(|tools| tools.as_array_mut())
-            {
-                tools.retain(|tool| {
-                    tool.get("name")
-                        .and_then(|name| name.as_str())
-                        .is_some_and(|name| allowed.contains(&name))
-                });
-            }
+        let allowed = grant.as_ref().and_then(TokenGrant::mcp_tools);
+        if let Some(tools) = response
+            .pointer_mut("/result/tools")
+            .and_then(|tools| tools.as_array_mut())
+        {
+            tools.retain(|tool| {
+                let name = tool.get("name").and_then(|name| name.as_str());
+                name.is_some_and(|name| match &allowed {
+                    Some(allowed) => allowed.contains(&name),
+                    // Only an agent run asks a question, and its token names its tools.
+                    None => name != rg_core::agent::run::ASK_QUESTION_TOOL,
+                })
+            });
         }
     }
     // The resource twin: offer only what a read would be allowed to do.

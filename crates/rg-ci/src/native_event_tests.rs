@@ -209,7 +209,7 @@ async fn a_native_file_may_name_an_event_that_only_github_has() {
         let files = [("../../.plombir-git-ci.yml", yaml.as_str())];
         Ran::of(&files, TestEvent::on("push", None)).await
     };
-    let ran = run(native("on: [push, release]\n")).await.unwrap();
+    let ran = run(native("on: [push, deployment]\n")).await.unwrap();
     assert_eq!(
         ran.statuses().await,
         expected(&[
@@ -219,10 +219,10 @@ async fn a_native_file_may_name_an_event_that_only_github_has() {
         ])
     );
     let log = ran.log(NOTE).await;
-    assert!(log.contains("release") && log.contains(FILE), "{log}");
+    assert!(log.contains("deployment") && log.contains(FILE), "{log}");
 
     // The stages stay what they are: the order of the file.
-    let staged = "on: [push, release]\nstages: [build, test]\nbuild:\n  stage: build\n  \
+    let staged = "on: [push, deployment]\nstages: [build, test]\nbuild:\n  stage: build\n  \
                   script: [exit 1]\ntest:\n  stage: test\n  script: [echo tested]\n";
     let ran = run(staged.to_owned()).await.unwrap();
     assert_eq!(
@@ -236,8 +236,8 @@ async fn a_native_file_may_name_an_event_that_only_github_has() {
     );
 
     // Alone, or with no job for the ref beside it, it is no pipeline.
-    let excluded = "on: [push, release]\ncheck:\n  only: [other]\n  script: [echo]\n";
-    for yaml in [native("on: release\n"), excluded.to_owned()] {
+    let excluded = "on: [push, deployment]\ncheck:\n  only: [other]\n  script: [echo]\n";
+    for yaml in [native("on: deployment\n"), excluded.to_owned()] {
         let error = run(yaml.clone()).await.err().unwrap();
         assert!(error.is::<NoMatchingCiJobs>(), "{yaml}{error:#}");
     }
@@ -291,7 +291,7 @@ fn the_form_of_a_manual_run_tells_of_a_native_file_that_has_none() {
     }
     for (on, reason) in [
         ("on: pull_request\n", "workflow_dispatch"),
-        ("on: release\n", "release"),
+        ("on: deployment\n", "deployment"),
         ("on: pusj\n", "pusj"),
     ] {
         let file = native(on);
@@ -364,6 +364,7 @@ fn a_push_that_starts_nothing_takes_no_place_among_its_pipelines() {
             repo_path: repo.path(),
             commit_sha: &sha,
             event: "push",
+            event_action: None,
             ref_name: "refs/heads/main",
             base_branch: None,
             previous_sha: None,
@@ -371,5 +372,128 @@ fn a_push_that_starts_nothing_takes_no_place_among_its_pipelines() {
         let engine = CiEngine::new();
         let asked = rg_core::ci::CiTrigger::would_start_pipeline_async(&engine, query);
         assert_eq!(runtime.block_on(asked).unwrap(), starts, "{on}");
+    }
+}
+
+/// A native file without `on:` preserves the legacy rule for historical/internal
+/// events outside `EVENTS` (`manual`, `retry`), while excluding `release`
+/// (which is Actions-only and also rejected in explicit `on:`).
+#[test]
+fn unsaid_native_file_runs_for_legacy_manual_and_retry_but_not_release() {
+    for legacy_event in ["manual", "retry"] {
+        let jobs = jobs_of(&[(FILE, JOB)], legacy_event).unwrap_or_else(|e| {
+            panic!("native file without on: should run for {legacy_event}: {e:#}")
+        });
+        assert_eq!(jobs, ["check"], "{legacy_event}");
+    }
+
+    let release_err = jobs_of(&[(FILE, JOB)], "release").unwrap_err();
+    assert!(
+        release_err.is::<NoMatchingCiJobs>(),
+        "release must not start a native file without on:: {release_err:#}"
+    );
+    let msg = release_err.to_string();
+    assert!(
+        msg.contains("release") && !msg.contains("on: [push, release]"),
+        "release refusal should not suggest invalid native syntax: {msg}"
+    );
+
+    let explicit_release = jobs_of(&[(FILE, &native("on: release\n"))], "push").unwrap_err();
+    assert!(
+        explicit_release.is::<InvalidRequest>(),
+        "{explicit_release:#}"
+    );
+    assert!(
+        explicit_release
+            .to_string()
+            .contains("release in `on:` is only for Actions"),
+        "{explicit_release:#}"
+    );
+}
+
+/// Round 2 #5: native `.plombir-git-ci.yml` has no `types:` filter, so it uses
+/// the same default `pull_request` activity types as Actions (`opened`,
+/// `synchronize`, `reopened`) and does NOT run for `ready_for_review` in either
+/// the pre-check (`would_start_pipeline_async`) or config loading.
+#[test]
+fn native_pull_request_file_ignores_ready_for_review_in_both_checks() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let native_pr = native("on: pull_request\n");
+    let bare_actions_pr =
+        "on: pull_request\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n";
+    for files in [
+        vec![(FILE, native_pr.as_bytes())],
+        vec![
+            (".github/workflows/pr.yml", bare_actions_pr.as_bytes()),
+            (FILE, native_pr.as_bytes()),
+        ],
+    ] {
+        let (repo, sha) = commit_repo(&files);
+        let engine = CiEngine::new();
+        for (action, expected) in [
+            (Some("opened"), true),
+            (Some("synchronize"), true),
+            (Some("reopened"), true),
+            (None, true),
+            (Some("ready_for_review"), false),
+        ] {
+            let query = WorkflowEventQuery {
+                repo_path: repo.path(),
+                commit_sha: &sha,
+                event: "pull_request",
+                event_action: action,
+                ref_name: "refs/pull/1/head",
+                base_branch: Some("main"),
+                previous_sha: None,
+            };
+            let precheck = runtime
+                .block_on(rg_core::ci::CiTrigger::would_start_pipeline_async(
+                    &engine, query,
+                ))
+                .unwrap();
+            assert_eq!(
+                precheck,
+                expected,
+                "pre-check mismatch for action={action:?} with {} file(s)",
+                files.len()
+            );
+
+            let loaded = crate::read_ci_config_with_inputs(
+                repo.path(),
+                crate::RepositoryName {
+                    owner: "acme",
+                    name: "app",
+                },
+                &sha,
+                "refs/pull/1/head",
+                crate::WorkflowInvocation {
+                    event: "pull_request",
+                    event_action: action,
+                    base_branch: Some("main"),
+                    head_branch: Some("feat"),
+                    previous_sha: None,
+                    inputs: None,
+                    schedule: None,
+                    actions: None,
+                    vars: None,
+                    event_payload: None,
+                },
+            );
+            if expected {
+                assert!(
+                    loaded.is_ok(),
+                    "config load should accept action={action:?}: {:?}",
+                    loaded.err()
+                );
+            } else {
+                let err = loaded.unwrap_err();
+                assert!(
+                    err.is::<NoMatchingCiJobs>(),
+                    "config load must reject ready_for_review as NoMatchingCiJobs: {err:#}"
+                );
+            }
+        }
     }
 }

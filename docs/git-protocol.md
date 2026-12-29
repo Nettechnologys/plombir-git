@@ -163,7 +163,7 @@ directly via `exec_request`.
 
 No lock is held while a repository is read, so it can be renamed meanwhile. The server
 opens its directory, checks that the repository the client was let in to still has that
-address, and reads everything through what it has open (`HeldDirectory`,
+address and that the address leads to what is open, and reads everything through what it has open (`HeldDirectory`,
 `/proc/<pid>/fd/<n>`): refs, objects, and what a `git` it starts is given. That needs
 Linux and a `/proc` the server can read its own entry in; elsewhere the address is
 checked once and the directory read by its name, and the log warns of that once

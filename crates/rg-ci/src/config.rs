@@ -517,6 +517,11 @@ pub(crate) struct ActionJobTemplates {
     /// for the reason [`Self::artifact_name`] has it.
     #[serde(default)]
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+    /// Options from the step when a single trailing `actions/upload-artifact`
+    /// stays on the row template and may later be promoted into
+    /// `BuiltIn::Upload` during matrix expansion (Round 3 H4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact_upload: Option<UploadActionOptions>,
     /// `actions/cache`'s `path:` lines, likewise; `cache.paths` is empty then.
     #[serde(default)]
     pub(crate) cache_paths: Option<Vec<ActionTemplate>>,
@@ -546,9 +551,10 @@ pub(crate) struct ActionJobTemplates {
     pub(crate) deployment: Option<String>,
 }
 
-/// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
-/// `matrix.*` value, or a variable that takes one, so that each variant answers
-/// for itself — or what only the runner has, which then answers.
+/// An `actions/cache`, `actions/upload-artifact` or `actions/download-artifact`
+/// whose `if:` reads a `matrix.*` value, or a variable that takes one, so that
+/// each variant answers for itself — or what only the runner has, which then
+/// answers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VariantAction {
     pub(crate) condition: String,
@@ -566,6 +572,69 @@ pub(crate) struct VariantAction {
     pub(crate) artifacts: Option<ArtifactsConfig>,
     pub(crate) artifact_name: Option<ActionTemplate>,
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+    /// Protocol-11 in-step `actions/upload-artifact` options. When `Some`, the
+    /// action becomes [`rg_process::ci_steps::BuiltIn::Upload`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload: Option<UploadActionOptions>,
+    /// Protocol-11 in-step `actions/download-artifact` declaration. When `Some`,
+    /// the action becomes [`rg_process::ci_steps::BuiltIn::Download`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) download: Option<DownloadActionSpec>,
+    /// Protocol-12 `actions/cache`, `actions/cache/restore`, or
+    /// `actions/cache/save` declaration. When `Some`, the action becomes
+    /// [`rg_process::ci_steps::BuiltIn::CacheRestore`] or
+    /// [`rg_process::ci_steps::BuiltIn::CacheSave`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cache_action: Option<CacheActionSpec>,
+}
+
+/// Declaration of a protocol-12 `actions/cache`, `actions/cache/restore`, or
+/// `actions/cache/save` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CacheActionSpec {
+    Restore {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restore_keys: Vec<String>,
+        paths: Vec<String>,
+        #[serde(default)]
+        save_on_success: bool,
+        #[serde(default)]
+        fail_on_cache_miss: bool,
+        #[serde(default)]
+        lookup_only: bool,
+    },
+    Save {
+        key: String,
+        paths: Vec<String>,
+    },
+}
+
+/// Options for a protocol-11 in-step `actions/upload-artifact`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UploadActionOptions {
+    #[serde(default)]
+    pub(crate) if_no_files_found: rg_process::ci_steps::IfNoFilesFound,
+    #[serde(default)]
+    pub(crate) retention_days: Option<u32>,
+    #[serde(default)]
+    pub(crate) overwrite: bool,
+    #[serde(default)]
+    pub(crate) include_hidden_files: bool,
+}
+
+/// Declaration of a protocol-11 in-step `actions/download-artifact`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DownloadActionSpec {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) pattern: Option<String>,
+    #[serde(default)]
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) merge: bool,
 }
 
 /// A [`VariantAction`] as the runner reads it, after the steps before it.
@@ -589,6 +658,8 @@ pub(crate) struct ActionPlace {
     pub(crate) after: usize,
     pub(crate) id: Option<String>,
     pub(crate) uses: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) continue_on_error: bool,
 }
 
 /// A built-in action nothing is left to ask about.
@@ -610,6 +681,7 @@ impl ActionJobTemplates {
             && self.environment.is_none()
             && self.artifact_name.is_none()
             && self.artifact_paths.is_none()
+            && self.artifact_upload.is_none()
             && self.cache_paths.is_none()
             && self.display_name.is_none()
             && self.allow_failure.is_none()
@@ -732,6 +804,8 @@ pub(crate) enum ActionExpression {
     Input(String),
     /// `github.event.inputs.<name>`: the `workflow_dispatch` input of the run.
     EventInput(String),
+    /// A supported `github.event.*` field from `rg_process::event_context::EVENT_FIELDS`.
+    EventField(String),
     Unsupported(String),
 }
 
@@ -747,6 +821,7 @@ impl ActionExpression {
             Self::Matrix(name) => format!("matrix.{name}"),
             Self::Input(name) => format!("inputs.{name}"),
             Self::EventInput(name) => format!("github.event.inputs.{name}"),
+            Self::EventField(name) => name.clone(),
             Self::Unsupported(name) => name.clone(),
         }
     }

@@ -37,9 +37,10 @@ const DELIVERY: [&str; 6] = [
 ];
 
 /// What becomes of the run of an agent.
-const RUN: [&str; 6] = [
+const RUN: [&str; 7] = [
     "queued",
     "running",
+    "asked",
     "succeeded",
     "failed",
     "timed_out",

@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path as FsPath, PathBuf};
 use uuid::Uuid;
 
-use rg_core::deletion_recovery::{row_deletion, RowDeletion};
-use rg_db::entities::artifact::Entity as ArtifactRow;
+use rg_core::artifact::{artifact_path_error, is_path_under, legacy_artifact_is_gone};
 
 use crate::api::ci::pipeline_in_repo;
 use crate::api::repo_access::{AnchoredRead, AnchoredWrite, RepoAnchor, RepoRead};
@@ -153,6 +152,19 @@ pub struct StageArtifactResponse {
 pub struct UploadArtifactResponse {
     id: i64,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+/// One pipeline artifact returned to an active runner job downloading
+/// artifacts within its own pipeline.
+#[derive(Serialize, ToSchema)]
+pub struct RunnerArtifactResponse {
+    id: i64,
+    name: String,
+    size: i64,
+    created_at: String,
+    sha256: Option<String>,
 }
 
 // ── Handlers ───────────────────────────────────────────
@@ -430,7 +442,7 @@ async fn discard_stale_staging(directory: &FsPath) {
         (status = 400, description = "Invalid artifact metadata", body = serde_json::Value),
         (status = 413, description = "Artifact metadata exceeds 64 KiB, or the repository's `[limits].repo_quota_mb` budget has no room for the artifact"),
         (status = 404, description = "Job not found", body = serde_json::Value),
-        (status = 409, description = "The job is no longer active (canceled or settled); nothing was published", body = serde_json::Value),
+        (status = 409, description = "The job is not running on this attempt. Nothing was published", body = serde_json::Value),
     ),
 )]
 pub async fn upload_artifact(
@@ -452,59 +464,263 @@ pub async fn upload_artifact(
         Err(error) => return error.into_response(),
     };
 
-    let repo_id = match repo_id_for_job(&state, &job).await {
-        Ok(repo_id) => repo_id,
+    if job.status != "running" {
+        return AppError::conflict("job has not started").into_response();
+    }
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
         Err(error) => return error.into_response(),
     };
     let policy = match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo_id).await {
         Ok(policy) => policy,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let effective_retention_days = match request.retention_days {
+        Some(0) | None => policy.artifact_retention_days,
+        Some(days) if (1..=90).contains(&days) => policy.artifact_retention_days.min(days),
+        Some(days) => {
+            return AppError::bad_request(format!(
+                "retention_days must be between 0 and 90, got {days}"
+            ))
+            .into_response();
+        }
+    };
+    let overwrite = request.overwrite;
 
     let upload = match persist_artifact_upload(&state, job_id, request).await {
         Ok(upload) => upload,
         Err(e) => return e.into_response(),
     };
-    // Reading a gigabyte for its digest takes its time, as receiving it did.
-    if let Err(error) = still_its_job().await {
-        // Whether it still is may be what could not be read. The bytes are here
-        // then, and the runner may publish them once more.
-        if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+    match rg_db::ops::artifact_ops::count_by_job(&state.db, job_id).await {
+        Ok(count) if count >= rg_core::ci::MAX_ARTIFACTS_PER_JOB as u64 => {
             upload.discard().await;
+            return AppError::bad_request(format!(
+                "job has reached the limit of {} artifacts",
+                rg_core::ci::MAX_ARTIFACTS_PER_JOB
+            ))
+            .into_response();
         }
-        return error.into_response();
+        Ok(_) => {}
+        Err(error) => return AppError::from(error).into_response(),
     }
+    // Reading a gigabyte for its digest takes its time, as receiving it did.
+    match still_its_job().await {
+        Ok(current) if current.attempt == job.attempt => {}
+        Ok(_) => {
+            upload.discard().await;
+            return AppError::conflict("job attempt changed").into_response();
+        }
+        Err(error) => {
+            // Whether it still is may be what could not be read. The bytes are here
+            // then, and the runner may publish them once more.
+            if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+                upload.discard().await;
+            }
+            return error.into_response();
+        }
+    };
     // Closed before it is published: an open one keeps its space on the disk after
     // it is deleted, and on Windows its name as well.
     drop(upload.file);
 
-    let published = rg_core::artifact::publish_from_file(
+    let published = rg_core::artifact::publish_from_file_for_running_job(
         &state.db,
         &*state.blob_storage,
         repo_id,
         job_id,
+        job.attempt,
         &upload.name,
         &upload.file_path,
         upload.size,
         upload.sha256,
         Some(rg_db::ops::ci_retention_ops::expires_after(
-            policy.artifact_retention_days,
+            effective_retention_days,
         )),
         &state.storage_limits,
     )
     .await;
 
     match published {
-        Ok(artifact) => (
-            StatusCode::CREATED,
-            Json(UploadArtifactResponse {
-                id: artifact.id,
-                message: "Artifact created successfully".to_string(),
-            }),
-        )
-            .into_response(),
+        Ok(artifact) => {
+            // M5 & Round 2 6a: check after commit so concurrent uploads from
+            // two jobs or two steps in the same job warn when overwrite=false.
+            let warning = if overwrite {
+                None
+            } else {
+                match rg_db::ops::artifact_ops::existing_job_with_artifact_name(
+                    &state.db,
+                    pipeline_id,
+                    artifact.id,
+                    &upload.name,
+                )
+                .await
+                {
+                    Ok(Some(other_job)) => Some(format!(
+                        "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                         latest upload",
+                        upload.name, other_job
+                    )),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id,
+                            pipeline_id,
+                            artifact = %upload.name,
+                            error = %format!("{error:#}"),
+                            "failed to check duplicate artifact names after publish"
+                        );
+                        None
+                    }
+                }
+            };
+            (
+                StatusCode::CREATED,
+                Json(UploadArtifactResponse {
+                    id: artifact.id,
+                    message: "Artifact created successfully".to_string(),
+                    warning,
+                }),
+            )
+                .into_response()
+        }
+        Err(e)
+            if e.downcast_ref::<rg_core::artifact::JobNotRunning>()
+                .is_some() =>
+        {
+            AppError::conflict("job is no longer active").into_response()
+        }
         Err(e) => AppError::from(e).into_response(),
     }
+}
+
+/// GET /api/v1/runners/:id/jobs/:job_id/artifacts
+/// List non-expired artifacts belonging to the same pipeline as this runner's
+/// active job.
+#[utoipa::path(
+    get,
+    path = "/runners/{id}/jobs/{job_id}/artifacts",
+    tag = "Artifacts",
+    params(
+        ("id" = i64, Path, description = "Runner ID"),
+        ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
+    ),
+    responses(
+        (status = 200, description = "Artifacts in this job's pipeline", body = Vec<RunnerArtifactResponse>),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
+        (status = 404, description = "Job not found", body = serde_json::Value),
+        (status = 409, description = "The job is no longer active", body = serde_json::Value),
+    ),
+)]
+pub async fn list_runner_job_artifacts(
+    State(state): State<AppState>,
+    Path((runner_id, job_id)): Path<(i64, i64)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
+        Err(error) => return error.into_response(),
+    };
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
+    }
+    match rg_db::ops::artifact_ops::list_by_pipeline(&state.db, pipeline_id).await {
+        Ok(artifacts) => {
+            let resp: Vec<RunnerArtifactResponse> = artifacts
+                .into_iter()
+                .map(|a| RunnerArtifactResponse {
+                    id: a.id,
+                    name: a.name,
+                    size: a.size,
+                    created_at: a.created_at.to_string(),
+                    sha256: a.sha256,
+                })
+                .collect();
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
+/// GET /api/v1/runners/:id/jobs/:job_id/artifacts/:artifact_id
+/// Download an artifact belonging to the same pipeline as this runner's active
+/// job. Any artifact outside this pipeline, expired, or absent answers 404.
+#[utoipa::path(
+    get,
+    path = "/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
+    tag = "Artifacts",
+    params(
+        ("id" = i64, Path, description = "Runner ID"),
+        ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("artifact_id" = i64, Path, description = "Artifact ID in the same pipeline"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
+    ),
+    responses(
+        (status = 200, description = "Artifact archive stream", content_type = "application/octet-stream"),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
+        (status = 404, description = "Job or artifact not found in this pipeline", body = serde_json::Value),
+        (status = 409, description = "The job is no longer active", body = serde_json::Value),
+    ),
+)]
+pub async fn download_runner_job_artifact(
+    State(state): State<AppState>,
+    Path((runner_id, job_id, artifact_id)): Path<(i64, i64, i64)>,
+    headers: HeaderMap,
+    asked: Asked,
+) -> impl IntoResponse {
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
+        Err(error) => return error.into_response(),
+    };
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
+    }
+    let artifact = match artifact_in_pipeline(&state, pipeline_id, artifact_id).await {
+        Ok(artifact) => artifact,
+        Err(error) => return error.into_response(),
+    };
+    serve_artifact_bytes(&state, artifact, &asked).await
+}
+
+/// Resolve an artifact strictly within `pipeline_id`, masking foreign, expired
+/// or absent ids as one 404.
+async fn artifact_in_pipeline(
+    state: &AppState,
+    pipeline_id: i64,
+    artifact_id: i64,
+) -> Result<rg_db::entities::artifact::Model, AppError> {
+    rg_db::ops::artifact_ops::get_in_pipeline(&state.db, pipeline_id, artifact_id)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| AppError::not_found("artifact not found"))
+}
+
+async fn repo_is_live(state: &AppState, repo_id: i64) -> Result<bool, AppError> {
+    let repo = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .one(&state.db)
+        .await
+        .map_err(AppError::from)?;
+    Ok(repo.is_some_and(|repo| repo.deleted_at.is_none()))
 }
 
 /// GET /api/v1/repos/:owner/:name/pipelines/:id/artifacts
@@ -617,7 +833,15 @@ pub async fn download_artifact(
     }: ArtifactRead,
     asked: Asked,
 ) -> impl IntoResponse {
-    let source = match resolve_artifact_source(&state, &artifact.file_path).await {
+    serve_artifact_bytes(&state, artifact, &asked).await
+}
+
+async fn serve_artifact_bytes(
+    state: &AppState,
+    artifact: rg_db::entities::artifact::Model,
+    asked: &Asked,
+) -> axum::response::Response {
+    let source = match resolve_artifact_source(state, &artifact.file_path).await {
         Ok(source) => source,
         Err(error) => return error.into_response(),
     };
@@ -634,12 +858,12 @@ pub async fn download_artifact(
             };
             state
                 .checked_files
-                .send(file, &asked, idle_secs)
+                .send(file, asked, idle_secs)
                 .await
                 .map_err(|error| (Some(path), error))
         }
         ArtifactSource::Buffered(bytes) => {
-            stored_file::send_bytes(bytes, artifact.sha256.as_deref(), &what, &asked, idle_secs)
+            stored_file::send_bytes(bytes, artifact.sha256.as_deref(), &what, asked, idle_secs)
                 .map_err(|error| (None, error))
         }
     };
@@ -695,45 +919,13 @@ pub async fn delete_artifact(
         actor_id: _,
     }: ArtifactWrite,
 ) -> impl IntoResponse {
-    rg_core::storage_work::recorded(async {
-        let staging = match ArtifactDeletionStaging::prepare(
-            &state,
-            artifact.id,
-            &artifact.file_path,
-        )
+    match rg_core::artifact::delete(&state.db, &*state.blob_storage, &state.repo_root, &artifact)
         .await
-        {
-            Ok(staging) => staging,
-            Err(error) => return AppError::from(error).into_response(),
-        };
-
-        let deleted = rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await;
-        match row_deletion::<ArtifactRow>(&state.db, artifact.id, deleted).await {
-            RowDeletion::Deleted(true) => {}
-            // The lookup and this statement are separate, so a concurrent delete can
-            // take the row in between. That request owns the deletion, so this one
-            // must not report a success it did not perform — but the staged bytes
-            // are still retired rather than restored: the row is gone either way,
-            // and putting them back would leave them with nothing pointing at them.
-            RowDeletion::Deleted(false) => {
-                if let Err(error) = staging.retire(&state).await {
-                    return AppError::from(error).into_response();
-                }
-                return AppError::not_found("artifact not found").into_response();
-            }
-            RowDeletion::Refused(error) => {
-                staging.restore(&state).await;
-                return AppError::from(error).into_response();
-            }
-            RowDeletion::Undecided(error) => return AppError::from(error).into_response(),
-        }
-
-        match staging.retire(&state).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => AppError::from(error).into_response(),
-        }
-    })
-    .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => AppError::not_found("artifact not found").into_response(),
+        Err(error) => AppError::from(error).into_response(),
+    }
 }
 
 // ── Request types ───────────────────────────────────────
@@ -743,6 +935,10 @@ pub struct UploadArtifactRequest {
     pub name: String,
     pub file_path: String,
     pub size: Option<i64>,
+    #[serde(default)]
+    pub retention_days: Option<i32>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 struct ParsedArtifactUpload {
@@ -810,7 +1006,10 @@ async fn persist_artifact_upload(
         .await
         .map_err(unreadable)?;
     let size = file.metadata().await.map_err(unreadable)?.len() as i64;
-    let name = sanitize_artifact_name(&request.name);
+    if let Err(reason) = rg_core::ci::check_actions_artifact_name(&request.name) {
+        return Err(AppError::bad_request(reason));
+    }
+    let name = request.name;
     // Stream the digest over the referenced file instead of buffering it in
     // memory — the metadata path exists precisely to avoid loading the whole
     // artifact into the request body. It is what `download_artifact` checks the
@@ -833,39 +1032,6 @@ fn artifact_metadata_file_error(path: &FsPath, error: &std::io::Error) -> AppErr
     } else {
         AppError::internal(artifact_path_error("artifact metadata file", path, error))
     }
-}
-
-/// One actionable line for a filesystem failure on a legacy artifact file.
-///
-/// Artifacts uploaded before the blob-storage migration keep an absolute path
-/// in `artifacts.file_path`, so these branches bypass the storage backend and
-/// touch the file directly. The path comes out of the database and is never
-/// echoed back, so a bare `io::Error` reaching the download response — or the
-/// retention loop's `refused to clean expired artifact` log line — is an errno
-/// against a file under `_artifacts/` that only the server can name.
-fn artifact_path_error(what: &str, path: &FsPath, error: &std::io::Error) -> String {
-    rg_core::platform::fs::describe_path_error(
-        what,
-        path,
-        error,
-        rg_core::platform::fs::BLOB_STORAGE_HINT,
-    )
-}
-
-/// True when `path` is a legacy artifact whose file is already gone but whose
-/// directory is still inside the artifact root.
-///
-/// [`is_path_under`] canonicalizes both sides, so it answers `false` for a file
-/// that no longer exists — indistinguishable from a genuine traversal attempt.
-/// That turned a deleted legacy artifact into "outside artifact storage": a 403
-/// on download, and a permanently undeletable row in the retention sweep, which
-/// re-reported the same refusal on every pass. Resolving containment against
-/// the parent directory keeps the check authoritative — a foreign path is still
-/// refused — while letting a vanished file be reported as missing.
-fn legacy_artifact_is_gone(path: &FsPath, root: &FsPath) -> bool {
-    path.parent()
-        .is_some_and(|parent| is_path_under(parent, root))
-        && matches!(path.try_exists(), Ok(false))
 }
 
 /// Where an artifact's bytes come from, resolved before the download handler
@@ -936,323 +1102,14 @@ async fn resolve_artifact_source(
     }
 }
 
-/// A portable artifact object, parked under a private key.
-#[derive(Debug)]
-struct StagedArtifactBlob {
-    live: rg_core::blob_storage::BlobKey,
-    staged: rg_core::blob_storage::BlobKey,
-}
-
-/// A pre-migration artifact file, renamed beside itself.
-#[derive(Debug)]
-struct StagedLegacyArtifact {
-    live: PathBuf,
-    staged: PathBuf,
-}
-
-/// An artifact's bytes, taken out of the live namespace but not yet destroyed.
-///
-/// Deleting the object first and the row second is not compensable: a database
-/// failure after a successful unlink leaves a live row advertising a download
-/// whose bytes are gone for good, and the `5xx` the caller sees says nothing
-/// about which of the two halves already happened. The reversible order is the
-/// one repository, release and OCI deletion already use — move the bytes to a
-/// request-private name, delete the metadata, and only then destroy the
-/// tombstone. Every stage is recoverable up to the commit, and after it the
-/// remaining debt is physical cleanup, which is reported rather than assumed.
-#[derive(Debug)]
-pub(crate) struct ArtifactDeletionStaging {
-    artifact_id: i64,
-    blob: Option<StagedArtifactBlob>,
-    legacy: Option<StagedLegacyArtifact>,
-    /// The id this deletion's journal entry is filed under, once one has been
-    /// opened. `None` is the staging that moved nothing and therefore declared
-    /// nothing — a row whose bytes an operator already removed by hand.
-    deletion_id: Option<String>,
-}
-
-impl ArtifactDeletionStaging {
-    /// Move the artifact's bytes out of the live namespace.
-    ///
-    /// Bytes that are already gone are the end state this call is asked for, so
-    /// they stage nothing and succeed — otherwise a row whose file an operator
-    /// removed by hand could never be deleted at all. Anything else fails here,
-    /// before the metadata is touched.
-    pub(crate) async fn prepare(
-        state: &AppState,
-        artifact_id: i64,
-        storage_path: &str,
-    ) -> anyhow::Result<Self> {
-        let deletion_id = Uuid::new_v4().simple().to_string();
-        let row = rg_core::deletion_recovery::DeletedRow::Artifact(artifact_id);
-        let mut staging = Self {
-            artifact_id,
-            blob: None,
-            legacy: None,
-            deletion_id: None,
-        };
-
-        match rg_core::blob_storage::BlobKey::new(storage_path) {
-            Ok(live) => {
-                let staged = rg_core::blob_storage::BlobKey::from_segments([
-                    "_deleted",
-                    "artifact-deletions",
-                    artifact_id.to_string().as_str(),
-                    deletion_id.as_str(),
-                ])?;
-                // Declared before the move, so a stop between the two is a
-                // recoverable state rather than a row pointing at a key nothing
-                // holds. See `rg_core::deletion_recovery`.
-                rg_core::deletion_recovery::open_row_deletion(
-                    state.blob_storage.as_ref(),
-                    &state.db,
-                    &deletion_id,
-                    "CI artifact",
-                    None,
-                    row,
-                    vec![rg_core::deletion_recovery::StagedBytes::blob_prefix(
-                        &live, &staged,
-                    )],
-                )
-                .await?;
-                staging.deletion_id = Some(deletion_id.clone());
-                match state.blob_storage.move_prefix(&live, &staged).await {
-                    Ok(true) => staging.blob = Some(StagedArtifactBlob { live, staged }),
-                    Ok(false) => {}
-                    Err(error) => {
-                        return Err(anyhow::Error::new(error).context(format!(
-                            "failed to stage CI artifact blob {live} at {staged}"
-                        )));
-                    }
-                }
-            }
-            Err(_) => {
-                let live = PathBuf::from(storage_path);
-                // An earlier deletion that could not put the file back is why it
-                // may look gone.
-                rg_core::deletion_recovery::settle_row_deletions(
-                    state.blob_storage.as_ref(),
-                    &state.db,
-                    &row,
-                )
-                .await?;
-                if !is_path_under(&live, &artifact_root(state)) {
-                    // Nothing to unlink is a success, not a refusal — otherwise
-                    // the row outlives its file and every retention sweep fails
-                    // on it.
-                    if legacy_artifact_is_gone(&live, &artifact_root(state)) {
-                        return Ok(staging);
-                    }
-                    anyhow::bail!(
-                        "stored path {} is outside managed artifact storage",
-                        live.display()
-                    );
-                }
-                let staged = match live.file_name() {
-                    Some(name) => live.with_file_name(format!(
-                        "{}.deleted-{deletion_id}",
-                        name.to_string_lossy()
-                    )),
-                    None => anyhow::bail!(
-                        "stored path {} does not name a legacy artifact file",
-                        live.display()
-                    ),
-                };
-                rg_core::deletion_recovery::open_row_deletion(
-                    state.blob_storage.as_ref(),
-                    &state.db,
-                    &deletion_id,
-                    "legacy CI artifact",
-                    None,
-                    row,
-                    vec![rg_core::deletion_recovery::StagedBytes::path(
-                        &live, &staged,
-                    )?],
-                )
-                .await?;
-                staging.deletion_id = Some(deletion_id.clone());
-                match rg_core::operation_lock::rename(&live, &staged).await {
-                    Ok(()) => staging.legacy = Some(StagedLegacyArtifact { live, staged }),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(anyhow::anyhow!(artifact_path_error(
-                            "legacy CI artifact",
-                            &live,
-                            &error
-                        ))
-                        .context(format!(
-                            "failed to stage legacy CI artifact at {}",
-                            staged.display()
-                        )));
-                    }
-                }
-            }
-        }
-
-        Ok(staging)
-    }
-
-    /// Put the bytes back where the surviving row expects them.
-    ///
-    /// Compensation on an error path: the caller must still see the original
-    /// failure, so a failed restore can only be reported. When it fails the row
-    /// is live again while its bytes sit under a name only the journal records,
-    /// so the entry stays, for recovery or the next deletion to settle.
-    pub(crate) async fn restore(&self, state: &AppState) {
-        let mut complete = true;
-        if let Some(legacy) = &self.legacy {
-            if let Err(error) = rg_core::operation_lock::rename(&legacy.staged, &legacy.live).await
-            {
-                tracing::warn!(
-                    artifact_id = self.artifact_id,
-                    staged_at = %legacy.staged.display(),
-                    belongs_at = %legacy.live.display(),
-                    %error,
-                    "failed to restore a legacy CI artifact after deletion aborted — the surviving row points at missing bytes until recovery puts the file back"
-                );
-                complete &= matches!(tokio::fs::try_exists(&legacy.staged).await, Ok(false));
-            }
-        }
-        if let Some(blob) = &self.blob {
-            match state
-                .blob_storage
-                .move_prefix(&blob.staged, &blob.live)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    artifact_id = self.artifact_id,
-                    staged_key = %blob.staged,
-                    live_key = %blob.live,
-                    "failed to restore a CI artifact blob after deletion aborted — the staged object disappeared and the surviving row now points at missing bytes"
-                ),
-                Err(error) => {
-                    tracing::warn!(
-                        artifact_id = self.artifact_id,
-                        staged_key = %blob.staged,
-                        live_key = %blob.live,
-                        %error,
-                        "failed to restore a CI artifact blob after deletion aborted — the surviving row cannot reach it until recovery puts the object back"
-                    );
-                    complete = false;
-                }
-            }
-        }
-        if let Some(deletion_id) = self.deletion_id.as_ref().filter(|_| complete) {
-            rg_core::deletion_recovery::close(state.blob_storage.as_ref(), deletion_id).await;
-        }
-    }
-
-    /// Destroy the tombstone, once the metadata row is gone.
-    ///
-    /// After the commit there is nothing left to roll back — the live name is
-    /// already free — so a failure here is cleanup debt, not a lost deletion. It
-    /// is still returned: answering `204` while bytes remain parked under a
-    /// private key is the silent half of the same failure.
-    pub(crate) async fn retire(self, state: &AppState) -> anyhow::Result<()> {
-        let mut cleanup_error = None;
-
-        // Before the first unlink: this marker is the only thing that tells a
-        // startup pass these bytes belong to a row that is already gone, rather
-        // than to one still pointing at the live name. A failure to write it is
-        // reported but does not hold up the retirement — see
-        // `StagedPackageVersion::retire`.
-        if let Some(deletion_id) = &self.deletion_id {
-            if let Err(error) =
-                rg_core::deletion_recovery::mark_committed(state.blob_storage.as_ref(), deletion_id)
-                    .await
-            {
-                tracing::warn!(
-                    artifact_id = self.artifact_id,
-                    error = %format!("{error:#}"),
-                    "CI artifact metadata is deleted, but the deletion could not be marked committed"
-                );
-                cleanup_error = Some(error);
-            }
-        }
-
-        if let Some(legacy) = self.legacy {
-            match rg_core::operation_lock::remove_file(&legacy.staged).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!(
-                        artifact_id = self.artifact_id,
-                        staged_at = %legacy.staged.display(),
-                        %error,
-                        "CI artifact metadata is deleted, but its staged legacy file remains until recovery removes it"
-                    );
-                    cleanup_error = Some(
-                        anyhow::anyhow!(artifact_path_error(
-                            "staged legacy CI artifact",
-                            &legacy.staged,
-                            &error
-                        ))
-                        .context("failed to retire a deleted legacy CI artifact"),
-                    );
-                }
-            }
-        }
-
-        if let Some(blob) = self.blob {
-            if let Err(error) = state.blob_storage.delete_prefix(&blob.staged).await {
-                tracing::warn!(
-                    artifact_id = self.artifact_id,
-                    staged_key = %blob.staged,
-                    live_key = %blob.live,
-                    %error,
-                    "CI artifact metadata is deleted and its live key is free, but the staged object remains until recovery removes it"
-                );
-                if cleanup_error.is_none() {
-                    cleanup_error = Some(anyhow::Error::new(error).context(format!(
-                        "failed to retire a staged CI artifact blob at {}",
-                        blob.staged
-                    )));
-                }
-            }
-        }
-
-        // Closed only when nothing is left staged: with the marker already
-        // down, an entry that outlives a failed unlink is what lets the next
-        // startup pass finish the retirement instead of leaving it to an
-        // operator. See `rg_core::deletion_recovery`.
-        if cleanup_error.is_none() {
-            if let Some(deletion_id) = &self.deletion_id {
-                rg_core::deletion_recovery::close(state.blob_storage.as_ref(), deletion_id).await;
-            }
-        }
-
-        cleanup_error.map_or(Ok(()), Err)
-    }
-}
-
 fn artifact_root(state: &AppState) -> PathBuf {
     state.repo_root.join("_artifacts")
 }
 
-fn sanitize_artifact_name(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    if sanitized.is_empty() {
-        "artifact.bin".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn is_path_under(path: &FsPath, root: &FsPath) -> bool {
-    match (path.canonicalize(), root.canonicalize()) {
-        (Ok(path), Ok(root)) => path.starts_with(root),
-        _ => false,
-    }
-}
-
-async fn repo_id_for_job(
+async fn repo_and_pipeline_for_job(
     state: &AppState,
     job: &rg_db::entities::pipeline_job::Model,
-) -> Result<i64, AppError> {
+) -> Result<(i64, i64), AppError> {
     let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, job.stage_id)
         .await
         .map_err(AppError::from)?
@@ -1261,7 +1118,7 @@ async fn repo_id_for_job(
         .await
         .map_err(AppError::from)?
         .ok_or_else(|| AppError::not_found("pipeline not found"))?;
-    Ok(pipeline.repo_id)
+    Ok((pipeline.repo_id, pipeline.id))
 }
 
 #[cfg(test)]

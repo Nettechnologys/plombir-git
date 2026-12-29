@@ -1144,6 +1144,11 @@ pub async fn seed_artifact(
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner.id)
         .await
         .expect("assign job");
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(db, job.id, None)
+            .await
+            .unwrap()
+    );
 
     let response = upload_artifact_metadata(
         base,

@@ -38,7 +38,7 @@ async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Mode
 }
 
 /// Find a mirror by repository ID.
-pub async fn find_by_repo_id(db: &DatabaseConnection, repo_id: i64) -> Result<Option<Model>> {
+pub async fn find_by_repo_id(db: &impl ConnectionTrait, repo_id: i64) -> Result<Option<Model>> {
     MirrorEntity::find()
         .filter(mirror::Column::RepoId.eq(repo_id))
         .one(db)

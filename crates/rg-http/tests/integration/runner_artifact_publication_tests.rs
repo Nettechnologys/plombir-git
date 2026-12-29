@@ -140,7 +140,38 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
         rg_runner::api::stage_artifact(&client, &base, runner.id, job_id, &runner_token, &archive)
             .await
             .expect("a runner must be able to hand the server artifact bytes");
-    rg_runner::api::publish_artifact(
+    let early = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/artifacts",
+            runner.id
+        ))
+        .bearer_auth(&runner_token)
+        .json(&serde_json::json!({"name":"build-report","file_path":staged}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early.status(), 409);
+    assert_eq!(
+        rg_db::ops::artifact_ops::count_by_job(&db, job_id)
+            .await
+            .unwrap(),
+        0
+    );
+    let started = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            runner.id
+        ))
+        .bearer_auth(&runner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 200);
+    let staged =
+        rg_runner::api::stage_artifact(&client, &base, runner.id, job_id, &runner_token, &archive)
+            .await
+            .unwrap();
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         runner.id,
@@ -148,6 +179,8 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
         &runner_token,
         polled["artifact_name"].as_str().unwrap(),
         &staged,
+        None,
+        false,
     )
     .await
     .expect("a staged archive must be publishable as an artifact");

@@ -157,6 +157,7 @@ pub async fn find_issues_with_all_labels(
     repo_id: i64,
     label_ids: &[i64],
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<i64>, i64)> {
@@ -164,10 +165,10 @@ pub async fn find_issues_with_all_labels(
         return Ok((Vec::new(), 0));
     }
 
-    // Issue ids carrying ALL of the labels, in this repo, in this state.
-    // GROUP BY + HAVING COUNT(DISTINCT ...) is the AND over labels; the join
-    // to `issues` is what lets the repo and state predicates apply before
-    // pagination instead of after it.
+    // Issue ids carrying ALL of the labels, in this repo, in this state and
+    // optionally in this milestone. GROUP BY + HAVING COUNT(DISTINCT ...) is
+    // the AND over labels; the join to `issues` is what lets the repo, state
+    // and milestone predicates apply before pagination instead of after it.
     let label_list = label_ids
         .iter()
         .map(|id| id.to_string())
@@ -178,14 +179,22 @@ pub async fn find_issues_with_all_labels(
     } else {
         ""
     };
+    let milestone_clause = if milestone_id.is_some() {
+        " AND i.milestone_id = ?"
+    } else {
+        ""
+    };
     let mut values: Vec<Value> = vec![repo_id.into()];
     if let Some(s) = state {
         values.push(s.into());
     }
+    if let Some(milestone_id) = milestone_id {
+        values.push(milestone_id.into());
+    }
     let matching_sql = format!(
         "SELECT il.issue_id FROM issue_labels il \
          JOIN issues i ON i.id = il.issue_id \
-         WHERE il.label_id IN ({label_list}) AND i.repo_id = ?{state_clause} \
+         WHERE il.label_id IN ({label_list}) AND i.repo_id = ?{state_clause}{milestone_clause} \
          GROUP BY il.issue_id HAVING COUNT(DISTINCT il.label_id) = {}",
         label_ids.len()
     );
@@ -285,7 +294,7 @@ mod tests {
     async fn an_empty_label_filter_stays_an_empty_result() {
         let db = memory_db().await;
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[], None, 0, 20)
+            find_issues_with_all_labels(&db, 1, &[], None, None, 0, 20)
                 .await
                 .expect("an empty label filter does not query the database"),
             (Vec::new(), 0)
@@ -297,8 +306,9 @@ mod tests {
     /// which is what lets the tests below store an `issue_id` the typed read
     /// cannot decode.
     ///
-    /// `issues` carries `(id, repo_id, state)`; junction rows are `(issue_id,
-    /// label_id)` and are seeded verbatim so a non-numeric id can be planted.
+    /// `issues` carries `(id, repo_id, state, milestone_id)`; junction rows are
+    /// `(issue_id, label_id)` and are seeded verbatim so a non-numeric id can be
+    /// planted.
     async fn labelled_issues(
         issues: &[(&str, i64, &str)],
         labels: &[(&str, i64)],
@@ -306,7 +316,7 @@ mod tests {
         let db = memory_db().await;
         db.execute_unprepared(
             "CREATE TABLE issue_labels (issue_id INTEGER NOT NULL, label_id INTEGER NOT NULL);\
-             CREATE TABLE issues (id INTEGER NOT NULL, repo_id INTEGER NOT NULL, state TEXT NOT NULL);",
+             CREATE TABLE issues (id INTEGER NOT NULL, repo_id INTEGER NOT NULL, state TEXT NOT NULL, milestone_id INTEGER);",
         )
         .await
         .expect("create the junction table and its issues");
@@ -332,7 +342,7 @@ mod tests {
         let db =
             labelled_issues(&[("7", 1, "open"), ("9", 1, "open")], &[("7", 1), ("9", 1)]).await;
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[1], None, 0, 20)
+            find_issues_with_all_labels(&db, 1, &[1], None, None, 0, 20)
                 .await
                 .expect("decodable rows are returned"),
             (vec![9, 7], 2)
@@ -349,7 +359,7 @@ mod tests {
         )
         .await;
 
-        let error = find_issues_with_all_labels(&db, 1, &[1], None, 0, 20)
+        let error = find_issues_with_all_labels(&db, 1, &[1], None, None, 0, 20)
             .await
             .expect_err("an undecodable issue_id is a failed query, not a dropped row");
         assert!(
@@ -370,7 +380,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[1], Some("closed"), 0, 20)
+            find_issues_with_all_labels(&db, 1, &[1], Some("closed"), None, 0, 20)
                 .await
                 .expect("the state filter is a database predicate"),
             (vec![8], 1),
@@ -386,7 +396,7 @@ mod tests {
             labelled_issues(&[("7", 1, "open"), ("8", 2, "open")], &[("7", 1), ("8", 1)]).await;
 
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[1], None, 0, 20)
+            find_issues_with_all_labels(&db, 1, &[1], None, None, 0, 20)
                 .await
                 .expect("the repo filter is a database predicate"),
             (vec![7], 1)
@@ -404,10 +414,36 @@ mod tests {
         .await;
 
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[1], Some("open"), 0, 2)
+            find_issues_with_all_labels(&db, 1, &[1], Some("open"), None, 0, 2)
                 .await
                 .expect("a page and its total"),
             (vec![9, 8], 3)
+        );
+    }
+
+    /// `milestone_id` narrows both the page and its `total`.
+    #[tokio::test]
+    async fn the_milestone_filter_narrows_the_total_and_the_page_together() {
+        let db = labelled_issues(
+            &[("7", 1, "open"), ("8", 1, "open"), ("9", 1, "open")],
+            &[("7", 1), ("8", 1), ("9", 1)],
+        )
+        .await;
+        db.execute_unprepared("UPDATE issues SET milestone_id = 42 WHERE id IN (7, 9);")
+            .await
+            .expect("assign milestone");
+
+        assert_eq!(
+            find_issues_with_all_labels(&db, 1, &[1], Some("open"), Some(42), 0, 1)
+                .await
+                .expect("milestone filter with limit"),
+            (vec![9], 2)
+        );
+        assert_eq!(
+            find_issues_with_all_labels(&db, 1, &[1], Some("open"), Some(99), 0, 20)
+                .await
+                .expect("missing milestone matches nothing"),
+            (Vec::new(), 0)
         );
     }
 
@@ -418,7 +454,7 @@ mod tests {
         let db = labelled_issues(&[("7", 1, "open")], &[("7", 1)]).await;
 
         assert_eq!(
-            find_issues_with_all_labels(&db, 1, &[1], Some("open' OR '1'='1"), 0, 20)
+            find_issues_with_all_labels(&db, 1, &[1], Some("open' OR '1'='1"), None, 0, 20)
                 .await
                 .expect("a quote in the state is data, not syntax"),
             (Vec::new(), 0)

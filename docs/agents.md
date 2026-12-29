@@ -288,7 +288,7 @@ bot in one save, it gets the new text. On the issue you then see:
 - the *Agent runs* panel: queued, running, then done with *Pull request #N*,
   or failed with the reason;
 - the bot's comment *"I opened #N for this"*, or *"I could not finish this"*
-  with the end of its log.
+  with the end of its log, or [its question](#when-the-agent-has-a-question).
 
 The pull request is the bot's, on a branch under `agent/you-agent/`. Its CI
 does not run until a person with write access approves its current head
@@ -319,6 +319,62 @@ branch that requires status checks does not look at it: a run that succeeded
 opens no merge the commit's CI holds, one that failed or was cancelled shuts
 none, and a commit only an agent ran on counts as having no CI. A finished run
 starts no auto-merge either.
+
+### When the agent has a question
+
+An agent that cannot go on without a person calls the MCP tool `ask_question` and ends
+its run. The bot then posts the question on the issue, addressed to whoever started the
+run, and the run is `asked`: neither done nor failed. The tool exists only for a run on
+an issue. An ordinary comment of the agent's is no question, and a run that ends with
+one and without a pull request has failed, as before.
+
+Answer in a comment on the issue that mentions the bot, for example *"@you-agent keep
+the old format"*. That starts its next run, from a fresh checkout of the default branch.
+Its task holds the issue, the question and your answer.
+
+> A comment that mentions the bot after a question starts a run, and that run spends the
+> bot owner's model key. Everybody with write access to the repository can start one so,
+> just as they can by taking the bot off the issue and assigning it again. The same
+> checks and the same limit of runs a day hold for both.
+
+- Names in the text of a question notify nobody. The person it is addressed to is told,
+  and so are those who follow the issue, as of any comment. The bot's model key is masked
+  in a question, as it is in the job's log.
+- Without an open question a mention on the issue starts nothing, and the bot says
+  nothing. Neither does the mention of somebody without write access, or of a bot.
+- The question must already be waiting when the comment is written. A mention while
+  the bot is at work starts nothing. Of two answers to the same question only one
+  starts a run. If that run stops, write a new comment to try again.
+- A refused answer, for example over the day's limit, leaves the question open.
+- If the server cannot check the question, it saves your comment without
+  starting a run. Mention the bot in a new comment to try again.
+- When the run an answer started fails, is cancelled or takes too long, the question can
+  be answered again unless the run already opened a pull request.
+- A question that somebody edits or deletes takes no answer any more, and the bot says so
+  when it is mentioned. Closing the issue or giving it to somebody else ends the wait too.
+  Assigning the bot again starts it from the beginning, without the earlier questions.
+- An issue closed during the run gets no question: the run ends as failed and says why.
+- A round of review on a pull request of the same issue leaves its question as it is.
+- The next run reads at most 8192 characters of a question and 12288 of an answer. Where
+  its task cuts them short, it says so.
+- Answers on one issue share a count across all bots, including runs that failed.
+  A new assignment keeps that count. The next bot compares it with its own limit
+  (5 by default). Review rounds on pull requests count separately.
+- For assignments, answers and review rounds the server checks access and limits
+  again when it records the run. When either runner takes the job, the profile
+  must still allow the repository, the bot and its owner must be active, and
+  both the bot and the person who started the run must still have write access.
+
+The question is text of an agent that has read the issue, so the next run gets it with a
+note that it is to be read and not obeyed. Read it that way yourself.
+
+`GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` shows such a run with
+`"status": "asked"` and `"question": {"comment_id": 12, "url": "…", "waiting": true}`.
+`waiting` says whether the question still takes an answer. It turns `false` once an answer
+has started a run, the question was edited or deleted, or the issue was closed or given to
+somebody else. The limits above may refuse an answer while it is `true`.
+`url` is `null` on a server without an `external_url`. A client that waits for a run to
+end should look at `active` and not at a list of statuses: there may be new ones.
 
 ### Review rounds
 
@@ -372,6 +428,7 @@ issue. A run cancelled before it reached the queue gets no pipeline.
 | Runs per bot a day (UTC) | 20 | profile; `[agents] max_runs_per_day` |
 | Runs of one bot at a time in a repository | 1 | — |
 | Review rounds on one pull request | 5 | profile |
+| Runs that answers start on one issue | as many as review rounds, counted apart | profile |
 | Waiting for a runner to take the job | 30 minutes | — |
 
 Going over a limit is a comment from the bot that says which one, not
@@ -388,7 +445,7 @@ secrets: the run gets none of them, no `CI_JOB_TOKEN` and no
 `CI_OIDC_TOKEN_URL`, and CI on what it pushed waits for a person. Nor can it
 move or delete the branch of an open pull request that is not its run's own, so
 a later run cannot rewrite one an earlier run opened. The task holds only the
-issue and text by people with write access, with invisible characters, HTML
+issue, text by people with write access and the questions of the bot they answered, with invisible characters, HTML
 comments and what the rendered page hides taken out — a link definition (a link
 that uses one is written out inline), a `<template>`, the attributes of raw
 HTML other than a link's or an image's; a link's URL and title and an image's
@@ -398,7 +455,7 @@ reads the title and body of its own issue and pull request, and of issues and
 pull requests written by people with write access; anybody else's — a reader's,
 a fork author's, an imported one — comes back as a note that it is hidden. The
 comments, reviews and line comments it lists are only those of people with
-write access. Global search is not among its tools; it searches this
+write access, and the questions its own run goes on from. Global search is not among its tools; it searches this
 repository's code instead.
 
 CI is read by the same rule. A pull request's pipeline runs the workflow files

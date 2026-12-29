@@ -63,14 +63,19 @@ export function checkPrivateForkSources(production) {
   requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'change_repository(');
   requireBefore(`${SERVICE}:compute_diff`, 'if frozen', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:compute_diff`, 'recorded_diff_revs(', 'require_pull_request_branch(');
-  // A fork is found by its name, which may be another repository's by the time it is
-  // read (card_42ff5428c21d).
+  // The name of a fork may be another repository's by the time it is read
+  // (card_42ff5428c21d): it is read through the directory that `open` holds.
+  requireBefore(`${SOURCE}:open`, 'hold_directory_of_for_request(db, repo_root, fork.id)');
   for (const name of ['compute_diff', 'compare_branches']) {
-    requireBefore(`${SERVICE}:${name}`, 'run_fork_fetch(', 'fork_source::still_in_place(');
-    requireBefore(`${SERVICE}:${name}`, 'fork_source::still_in_place(', '= read?');
-    requireBefore(`${SERVICE}:${name}`, '= read?', '.insert(key');
+    requireBefore(`${SERVICE}:${name}`, 'fork_source::open(', 'change_repository(');
+    requireBefore(`${SERVICE}:${name}`, '.map_or(&*head', 'run_fork_fetch(');
   }
-  requireBefore(`${SOURCE}:still_in_place`, 'is_where_it_was(');
+  requireBefore(`${SERVICE}:create_pr`, 'fork_source::may_publish(', 'fork_source::open(');
+  requireBefore(`${SERVICE}:create_pr`, 'fork_source::open(', 'try_get_branch_sha(');
+  requireBefore(`${HELD}:follow_with`, 'fork_source::open(', 'bring_from_fork(');
+  requireBefore(`${HELD}:pushed_since`, 'fork_source::open(', 'branch_tip(');
+  requireBefore(`${HELD}:readable_source`, 'fork_source::resolve(', 'fork_source::open(');
+  requireBefore(`${HELD}:head_still_in_a_fork`, 'fork_source::open(', 'branch_tip(');
   requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:try_auto_merge`, 'fork_source::is_live(', 'merge_pr_holding(');
@@ -85,7 +90,6 @@ export function checkPrivateForkSources(production) {
   }
   // A pull request that is opened again goes to a tip its source may still show, and
   // only once the base holds it.
-  requireBefore(`${HELD}:readable_source`, 'fork_source::resolve(', 'repository_namespace(');
   requireBefore(`${HELD}:follow_opened`, 'readable_source(', 'branch_tip(');
   requireBefore(`${HELD}:follow_opened`, 'follow_with(db, repo_root, &pr, &tip).await?', 'move_head(');
   requireBefore(`${SOURCE}:cached_is_live`, 'is_live(', 'verdicts.insert(');

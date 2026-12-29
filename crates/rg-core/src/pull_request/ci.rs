@@ -48,6 +48,14 @@ pub struct PipelineCi<'a> {
 /// (the applied-suggestion path once sent `suggestion`) matches nothing and
 /// silently creates no pipeline.
 pub const PULL_REQUEST_EVENT: &str = "pull_request";
+/// `pull_request` activity type when a pull request is first created.
+pub const PR_ACTION_OPENED: &str = "opened";
+/// `pull_request` activity type when the head branch receives new commits.
+pub const PR_ACTION_SYNCHRONIZE: &str = "synchronize";
+/// `pull_request` activity type when a closed pull request is reopened.
+pub const PR_ACTION_REOPENED: &str = "reopened";
+/// `pull_request` activity type when a draft pull request is marked ready for review.
+pub const PR_ACTION_READY_FOR_REVIEW: &str = "ready_for_review";
 
 /// The ref a pull-request pipeline is recorded against.
 ///
@@ -302,13 +310,17 @@ pub(super) async fn fork_head_ci_is_approved(
 /// and every PR sync, forever, though only an `on:` that names `pull_request` asks
 /// for one.
 ///
+/// `action` carries the specific `pull_request` activity type (`opened`,
+/// `synchronize`, `reopened`, `ready_for_review`) so workflows declaring a narrow
+/// `pull_request.types:` subset only fire on the actions they asked for.
 /// `pipelines` are those of the push that brought the head, if one did. When it may start
 /// no more, the pull request gets a failed pipeline that says so, for a merge not to go by
 /// another run at its commit.
-pub async fn trigger_pull_request_ci(
+pub async fn trigger_pull_request_ci_for_action(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
+    action: Option<&str>,
     by: impl Into<crate::ci::StartedBy>,
     ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
@@ -367,6 +379,7 @@ pub async fn trigger_pull_request_ci(
             repo_path: &repo_path,
             commit_sha: head_sha,
             event: PULL_REQUEST_EVENT,
+            event_action: action,
             ref_name: &ref_name,
             base_branch: Some(&pr.base_branch),
             // A PR trigger has no "previous revision of this ref" to hand over:
@@ -399,6 +412,7 @@ pub async fn trigger_pull_request_ci(
             commit_sha: head_sha,
             ref_name: &ref_name,
             trigger_type: PULL_REQUEST_EVENT,
+            event_action: action,
             // The `branches:` filter of `on: pull_request` applies to the branch
             // the PR targets, which nothing but this call knows.
             base_branch: Some(&pr.base_branch),
@@ -486,6 +500,7 @@ async fn fail_branch_left_out(
             repo_path,
             commit_sha: head_sha,
             event: "push",
+            event_action: None,
             ref_name: &ref_name,
             base_branch: None,
             previous_sha,
@@ -540,7 +555,7 @@ async fn fail_branch_left_out_best_effort(
     }
 }
 
-/// [`trigger_pull_request_ci`] had nothing to go by for a pull request that was opened
+/// [`trigger_pull_request_ci_for_action`] had nothing to go by for a pull request that was opened
 /// while its branch's push, which began at `began`, was still starting pipelines: that
 /// the push left some out is recorded last. Look at those once more.
 pub(crate) async fn fail_branches_left_out_meanwhile(
@@ -591,33 +606,45 @@ fn failure_params<'a>(
     }
 }
 
-/// [`trigger_pull_request_ci`], with the failure logged instead of propagated.
+/// [`trigger_pull_request_ci_for_action`], with the failure logged instead of
+/// propagated, for a specific `pull_request` activity type (`opened`,
+/// `synchronize`, `reopened`, `ready_for_review`).
 ///
 /// Every caller is a side-effect of something already committed — a PR row, a
 /// pushed branch — so a pipeline that could not be created must not turn that
 /// into an error the user sees.
-pub async fn trigger_pull_request_ci_best_effort(
+pub async fn trigger_pull_request_ci_for_action_best_effort(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
+    action: Option<&str>,
     actor_id: Option<i64>,
     ci: &PipelineCi<'_>,
 ) {
-    trigger_within_best_effort(db, repo_root, pr, actor_id.into(), ci, None).await;
+    trigger_within_best_effort(db, repo_root, pr, action, actor_id.into(), ci, None).await;
 }
 
-/// [`trigger_pull_request_ci_best_effort`] for a push that brought the head and has
+/// [`trigger_pull_request_ci_for_action_best_effort`] for a push that brought the head and has
 /// started `pipelines`.
 pub(crate) async fn trigger_within_best_effort(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
+    action: Option<&str>,
     by: crate::ci::StartedBy,
     ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
 ) {
-    let triggered =
-        trigger_pull_request_ci(db, repo_root, pr, by, ci, pipelines.as_deref_mut()).await;
+    let triggered = trigger_pull_request_ci_for_action(
+        db,
+        repo_root,
+        pr,
+        action,
+        by,
+        ci,
+        pipelines.as_deref_mut(),
+    )
+    .await;
     if let Err(error) = triggered {
         let ref_name = pull_request_ref(pr);
         let recorded = match pr.head_sha.as_deref() {
@@ -657,7 +684,7 @@ pub(crate) async fn trigger_within_best_effort(
 
 /// Record a maintainer's permission for this PR's current head to run CI.
 ///
-/// The counterpart of the fork gate in [`trigger_pull_request_ci`]. Returns the
+/// The counterpart of the fork gate in [`trigger_pull_request_ci_for_action`]. Returns the
 /// reloaded pull request, whose `ci_approved_sha` now names the head that was
 /// approved — the caller triggers the pipeline from it.
 ///
@@ -895,10 +922,11 @@ mod configuration_failure_tests {
         .expect("create pull request");
 
         let trigger = RefusingPullRequestCi;
-        trigger_pull_request_ci_best_effort(
+        trigger_pull_request_ci_for_action_best_effort(
             &db,
             Path::new("/nonexistent-repo-root"),
             &pr,
+            None,
             Some(user.id),
             &PipelineCi {
                 trigger: &trigger,

@@ -1256,7 +1256,7 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
     // ten years an artifact may be kept end after January 2038.
     let twenty_years = 20 * 365;
     let far = moment(&json!("2040-01-01T00:00:00Z"));
-    let entry = rg_db::ops::ci_retention_ops::replace_cache_entry(
+    let entry = rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         db,
         repo_id,
         "far",
@@ -1265,6 +1265,8 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
         1,
         None,
         twenty_years,
+        None,
+        None,
     )
     .await
     .unwrap();

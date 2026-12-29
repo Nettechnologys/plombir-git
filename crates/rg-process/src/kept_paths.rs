@@ -16,7 +16,7 @@
 use std::path::{Component, Path, PathBuf};
 
 /// The longest pattern.
-const MAX_PATTERN_BYTES: usize = 1024;
+pub const MAX_PATTERN_BYTES: usize = 1024;
 /// The most names in a pattern: one bit of a [`Reached::At`] each, and one for
 /// the end.
 const MAX_PATTERN_NAMES: usize = 32;
@@ -46,8 +46,69 @@ fn of_home(line: &str) -> Option<&str> {
 }
 
 /// Why nothing can be kept from `line`; `Ok(false)` when it names nothing itself.
+/// Parse with the same home expansion and component rules as the archive selector.
+pub(crate) fn canonical_cache_line(raw: &str) -> String {
+    let Ok(Some(line)) = Line::read(raw) else {
+        return raw.to_owned();
+    };
+    let path = line.components().collect::<Vec<_>>().join("/");
+    let body = if path.is_empty() { "." } else { &path };
+    if line.keeps {
+        body.to_owned()
+    } else {
+        format!("!{body}")
+    }
+}
+
 pub(crate) fn check_line(line: &str) -> Result<bool, String> {
     Ok(Line::read(line)?.is_some_and(|line| line.keeps))
+}
+
+/// Why `pattern` cannot be used to filter artifact names in `actions/download-artifact`.
+pub fn check_artifact_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return Err(format!(
+            "pattern must have at most {MAX_PATTERN_BYTES} bytes"
+        ));
+    }
+    if pattern.contains('\0') {
+        return Err("pattern must not contain NUL".to_owned());
+    }
+    Ok(())
+}
+
+/// Where each of the `lines` that keep something begins to be looked for: the path it is,
+/// or what stands before its first special name.
+pub(crate) fn searched(lines: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
+    let read = lines.iter().filter_map(|line| Line::read(line).ok()?);
+    read.filter(|line| line.keeps).map(|line| {
+        let names = line.components().map(std::borrow::Cow::into_owned);
+        names
+            .take_while(|name| line.is_one_path || !has_pattern(name))
+            .collect()
+    })
+}
+
+/// Whether `pattern` matches the whole artifact `name`.
+pub(crate) fn fits_name(pattern: &str, name: &str) -> bool {
+    let mut left = 1_000_000_u64;
+    match read_name(pattern) {
+        Name::Any => true,
+        Name::One(tokens) => is_name(&tokens, name, &mut left),
+    }
+}
+
+/// Whether a directory entry name is hidden (starts with `.`).
+pub(crate) fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
+}
+
+/// Whether `path` contains any hidden normal component (e.g. `.env` or `.hidden/a`).
+pub(crate) fn has_hidden_component(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        Component::Normal(name) => is_hidden_name(name),
+        _ => false,
+    })
 }
 
 /// One `path:` line.

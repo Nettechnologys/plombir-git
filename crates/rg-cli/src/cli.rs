@@ -3448,7 +3448,11 @@ let bytes = b"env::var_os(\"PLOMBIR_GIT_AUTH_TOKEN\")";
     /// Variables the code reads that no operator is meant to set, each with the
     /// reason. The list exists so that the next undocumented variable is a
     /// decision someone made, rather than one that quietly escaped every page.
-    const NOT_OPERATOR_FACING: [(&str, &str); 8] = [
+    const NOT_OPERATOR_FACING: [(&str, &str); 9] = [
+        (
+            "WRITE_ACTION_BASELINE",
+            "test only: regenerate the Actions translation baseline from a historical revision",
+        ),
         (
             "DOCKER_HOST",
             "inherited: the `docker` CLI's own setting, read only to tell one daemon from \

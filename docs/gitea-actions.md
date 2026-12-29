@@ -279,6 +279,7 @@ jobs:
 | `push` | A push to the repository. |
 | `pull_request` | A pull request opened, updated or reopened. |
 | `merge_group` | The merge queue's speculative merge. |
+| `release` | A release published directly or transitioned from draft to published. See [Release runs](#release-runs). |
 | `workflow_dispatch` | The Run button, or the API. |
 | `schedule` | A tick of one of its `- cron:` entries. See [Scheduled runs](#scheduled-runs). |
 | `workflow_call` | Nothing — it declares the file *callable* by another workflow. See [Reusable workflows](#reusable-workflows). |
@@ -301,9 +302,55 @@ Refusing beats accepting here. A workflow declaring an event nobody emits parses
 perfectly and then never runs, and "my CI is silent" is a much worse thing to
 debug than a named error at push time.
 
+### Release runs
+
+`on: release` runs when a release is published — either directly (`POST /releases`
+with `is_draft: false`) or when a draft transitions to published (`PATCH
+/releases/{id}` with `is_draft: false`). Saving a draft, editing an already
+published release, deleting a release, and importing releases do not trigger it.
+
+```yaml
+name: Publish
+on:
+  release:
+    types: [published]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make publish
+```
+
+- **Activity types.** GitHub defines seven `release` types: `published`,
+  `unpublished`, `created`, `edited`, `deleted`, `prereleased` and `released`.
+  Plombir Git accepts bare `on: release` and any non-empty subset of
+  `published`, `created`, `released` and `prereleased`, firing once per
+  publication:
+  - direct non-prerelease publish matches `published`, `created` and `released`;
+  - direct pre-release publish matches `published`, `created` and `prereleased`;
+  - draft → published (non-prerelease) matches `published` and `released`;
+  - draft → published (pre-release) matches `published` only.
+  Unpublishing a release back to draft (`is_draft: true`) and publishing it
+  again (`is_draft: false`) triggers `on: release` again, as on GitHub.
+  Each matched workflow sees `github.event.action` (and `event.json`'s `action`)
+  set to the first type in its `types:` list that matched — or `published` for
+  bare `on: release`. `unpublished`, `edited` and `deleted` are refused by name,
+  and ref/path filter keys (`branches`, `tags`, `paths`) are refused under
+  `release:`.
+- **Commit, ref, permissions and secrets.** The workflow is read from the commit
+  the release's tag points to (peeling annotated tags to their commit), with
+  `GITHUB_SHA` set to that commit and `GITHUB_REF` set to `refs/tags/<tag>`.
+  Publishing a release enforces the same write permissions, tag-protection rules
+  and token ref scope as pushing the tag, and the run receives the same
+  repository secrets as a tag push.
+- **Two events when creating a tag.** Publishing a release whose tag did not yet
+  exist creates the tag and emits both a `push` event for the tag and a `release`
+  event — two separate events, as on GitHub.
+
 ### Events GitHub has and Plombir Git does not
 
-GitHub starts a workflow for many more events: `release`, `issues`, `deployment`,
+GitHub starts a workflow for many more events: `issues`, `deployment`,
 `workflow_run`, `pull_request_target`, `repository_dispatch` and the others of
 [its list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
 Nothing here emits them, and a file that names one is no mistake:
@@ -314,8 +361,8 @@ on:
   push:
     tags:
       - 'v*'
-  release:
-    types: [published]
+  deployment:
+    types: [created]
   pull_request_target:
     branches:
       - main
@@ -474,16 +521,45 @@ An event that changes more paths than the server compares (200 000, see
 [Large changes](features.md#large-changes)) runs the workflow whatever its path
 filters say.
 
-Anything else under an event — `types`, `branches_ignore` with an underscore, a
-misspelling — is refused with the supported six listed. `types:` in particular
-is worth calling out: it is the most-copied Actions key that does not exist
-here, and a `pull_request` restricted to `types: [opened]` would otherwise look
-like a filter that silently did nothing.
+Anything else under an event — `branches_ignore` with an underscore, a
+misspelling, or `types:` on a trigger that does not accept it — is refused with
+the supported keys listed.
 
-Patterns are globs, on refs and on paths alike: `*` matches within one segment,
-`**` crosses separators, and `\` makes the next character a literal —
-`a\*b.txt` is the file actually named with a star. Those three plus the leading
-`!` below are the whole vocabulary; every other character stands for itself.
+`pull_request` also accepts `types:` (a string or non-empty list) choosing any
+subset of `opened`, `synchronize`, `reopened` and `ready_for_review`. When
+`types:` is omitted, the default set is `opened`, `synchronize` and `reopened`
+— `ready_for_review` (emitted when a draft PR is marked ready for review) runs
+only when opted into via `types:`, matching GitHub. When narrowed (for example
+`types: [opened, reopened]`), the omitted activity types do not trigger the
+workflow; note that if branch protection requires status checks on the target
+branch and a workflow omits `synchronize` (or `opened`), new commits (or newly
+opened PRs) will produce no pipeline and block merging until a matching check
+succeeds, just as on GitHub. Other GitHub PR activity types (`closed`,
+`labeled`, `edited`, etc.) are refused by name.
+
+Patterns follow GitHub's Filter Pattern Cheat Sheet, on refs and on paths alike,
+executed by a linear-time matcher without backtracking:
+
+| Metacharacter | Meaning |
+|---------------|---------|
+| `*` | Zero or more characters, not including `/`. |
+| `**` | Zero or more characters, including `/` (`**/` also matches zero directories). |
+| `?` | **Zero or one of the preceding character or `[…]` class** — not "any one character". |
+| `+` | One or more of the preceding character or `[…]` class. |
+| `[…]` | One non-`/` character from the listed characters or inclusive ranges (`[0-9]`, `[a-z]`, `[A-Z]`). |
+| `\` | Escapes the next character as a literal (`\*`, `\+`, `\?`, `\[`, `\!`, `\\`). |
+
+```yaml
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make release
+```
 
 A pattern may open with `!` to exclude, and the list is read **in order**: a
 plain pattern selects, a `!` pattern deselects what an earlier one selected, and
@@ -503,8 +579,8 @@ jobs:
       - run: make check
 ```
 
-Three spellings of `!` cannot carry that meaning, and each is refused by name
-rather than quietly matched as a literal:
+Malformed filter patterns are refused by name rather than matched quietly as
+literals:
 
 - A list of nothing but negations — `branches: ['!main']`. Nothing is ever
   selected for `!` to subtract from, so the workflow would run on no branch at
@@ -512,28 +588,16 @@ rather than quietly matched as a literal:
 - `!` inside `branches-ignore`, `tags-ignore` or `paths-ignore`. Those keys are
   an exclusion already.
 - A pattern ending in a lone `\`, which has nothing left to escape.
-
-Three more characters carry a meaning in GitHub's filter dialect that this
-matcher does not implement, and the reason is the same for all three: that
-dialect is not a glob but half a regular expression, in which `+`, `?` and `[…]`
-quantify or enumerate the character *before* them rather than standing for one
-of their own.
-
-| Character | What GitHub's cheat sheet means by it |
-|-----------|---------------------------------------|
-| `+` | One or more of the character before it. |
-| `?` | **Zero or one of the character before it** — not "any one character". |
-| `[…]` | One character from the set or range in the brackets. |
-
-A pattern using any of them is refused by name, rather than matched byte for
-byte and quietly selecting no tag anybody pushes:
+- An unclosed `[`, empty `[]`, reversed range (`[9-0]`), `/` inside `[…]`,
+  character-class negation (`[^…]` / `[!…]`), or `+`/`?` with no preceding
+  character or `[…]` class to quantify (such as `+foo`, `?foo`, `a++`, `c++/**`).
 
 <!-- example: refused -->
 ```yaml
 on:
   push:
     tags:
-      - 'v1.[0-9]'
+      - 'v1.[9-0]'
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -541,31 +605,9 @@ jobs:
       - run: make release
 ```
 
-`?` is the one worth reading twice, because until it was refused it was the
-only one that did something. This matcher used to read it as a shell glob does
-— "any one character" — so `v1.?` selected `v1.0` here and `v1` or `v1.` on
-GitHub, and, in the direction that actually costs something, `release?/**`
-selected `releaseX/**`: a run on a branch the author never named. One spelling
-meaning two different things on two engines is worse than a spelling that is
-refused, so it is now refused.
-
-<!-- example: refused -->
-```yaml
-on:
-  push:
-    branches:
-      - 'release?/**'
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - run: make deploy
-```
-
-That refusal costs the patterns which used `+`, `?` or `[` as an ordinary
-character, and the escape is the way back: `c\+\+/**` is everything under a
-directory really named `c++`, and `docs/faq\?.md` is the file with a question
-mark in its name.
+To match a literal `+`, `?` or `[`, escape it with `\`: `c\+\+/**` is everything
+under a directory really named `c++`, and `docs/faq\?.md` is the file with a
+question mark in its name.
 
 A pattern is at most 256 bytes long, and a longer one is refused by name. The
 cost of matching grows with the length of the pattern, and a push asks every
@@ -600,7 +642,7 @@ jobs:
 |-----|------|---------|
 | `description` | string | Shown to whoever fills the form. |
 | `required` | bool | A required input with no value refuses the run. |
-| `type` | string | **Required.** See the table below. |
+| `type` | string | Defaults to `string` on `workflow_dispatch`; **required** on `workflow_call`. See the table below. |
 | `default` | string, number or bool | Must have the declared type, and be one of `options` for a `choice`. |
 | `options` | list of strings | **Required** for `choice`, and refused for every other type. Must be non-empty and free of duplicates. |
 
@@ -715,11 +757,14 @@ GitHub. What is not chosen is not evaluated: `fromJSON` of an empty output does 
 harm behind a false `&&`. Where it has a say, it is an error that fails the job
 or the step, and so is a condition of `case` that is neither `true` nor `false`.
 
-`toJSON` and `hashFiles` are refused by name when the workflow is read: the first
-takes a context as a whole, the second the files of a workspace that is not there
-yet. So are a filter over any other context, `matrix[env.NAME]` and an index that
-is no name, `needs['a b']`. A string in double quotes is read as one in single
-quotes; GitHub refuses it, so write single ones.
+`toJSON` is refused by name when the workflow is read (it takes a context as a
+whole). `hashFiles(...)` and `runner.os` are accepted in step `if:` conditions
+and in `actions/cache*` inputs — where the runner evaluates them against the
+workspace and host/container OS (requiring runner protocol 12) — and are refused
+in job-level `if:` conditions before a runner starts. A filter over any other
+context, `matrix[env.NAME]` and an index that is no name (`needs['a b']`) are
+also refused. A string in double quotes is read as one in single quotes; GitHub
+refuses it, so write single ones.
 
 The texts `format` and `join` make in one expression are at most 1 MiB together,
 which is what GitHub gives an expression, and what its names read is at most 16
@@ -823,8 +868,7 @@ is false is named in the job's log. The same goes for one whose `with:` reads
 comes out unusable there, or whose `if:` cannot be read, fails the job;
 `plombir-git-runner` 0.5.0 and older notes it in the log and goes on. Any other
 is decided before the job starts, and its cache is restored before the first
-step. Only `secrets.*` is refused. Of several caches in a job, the last whose `if:` holds is the one it
-has. `plombir-git-runner` decides these conditions from runner protocol 10; for
+step. Only `secrets.*` is refused. Each enabled cache in a multi-cache job runs at its own step. `plombir-git-runner` decides these conditions from runner protocol 10; for
 an older one see [External runners](#external-runners-of-an-older-version).
 
 A **job**'s `if:` is evaluated once and may also read `matrix.NAME`. A job
@@ -991,7 +1035,7 @@ reads the environment's secrets.
 | `env` | map string→string | Variables for this step. |
 | `if` | string | Condition, read between steps. See below. |
 | `working-directory` | string | Directory for this step's `run:`, relative to the workspace. Requires `run:`. Expressions in it (`${{ matrix.dir }}`, `${{ inputs.dir }}`) are read before the step starts, and what they became must stay inside the workspace: a `..`, or an absolute path that is not one inside the workspace (`$GITHUB_WORKSPACE/dist`), fails the step by name. |
-| `continue-on-error` | boolean | A failure of this step does not fail the job. Requires `run:`. |
+| `continue-on-error` | boolean | A failure of this step does not fail the job. Works on `run:` and on composite or JavaScript `uses:`. |
 | `timeout-minutes` | whole number, 1–1440 | The step is stopped, with everything it started, when it runs longer. Requires `run:`. |
 
 ```yaml
@@ -1072,8 +1116,10 @@ skipped. `matrix.NAME` is the value of the job's own variant, with the
 [type](#if) the matrix gives it: `if: matrix.os == 'linux'` leaves the step
 out of the other variants. Only the `if:` of `actions/checkout`, which is done
 for every job, may not read it. A status function other than `success()` on
-`actions/cache` or `actions/upload-artifact` is refused: they run once, after a
-job that succeeded, not in the sequence.
+`actions/cache` is refused: a cache is saved once, after a job that succeeded,
+not in the sequence. `actions/upload-artifact` and `actions/download-artifact`
+support `always()`, `failure()` and `!cancelled()` and run at their position
+between steps.
 
 **A failure stops the job.** After a step fails, the steps after it are
 skipped, unless their condition asks for `failure()` or `always()`. A failing
@@ -1105,7 +1151,32 @@ would read a `${NAME}` in the output as a variable of the job. One below protoco
 10 is not handed a job with a step whose `if:` it cannot read — a number, `null`,
 `<`, a filter such as `needs.*.result`, an index, `format`, `join`, `fromJSON` or
 `case` — or that spells the `id` of a step or of a needed job in another case than
-it is declared in. The log of a job that waits for a newer runner says so. Every
+it is declared in. One below protocol 11 is not handed a job that uses
+`actions/download-artifact`, multiple `actions/upload-artifact` steps, an
+`actions/upload-artifact` followed by later steps, any `actions/upload-artifact`
+in a workflow that also uses `actions/download-artifact`,
+`if-no-files-found: error|ignore`, `retention-days` (other than `0`),
+`overwrite: true`, an explicit `include-hidden-files` (`false` or `true`),
+`if: always()` / `failure()` on an upload, a runtime-evaluated or non-legacy
+artifact name, or reads `steps.<id>.outputs.artifact-id` (including in
+`environment.url`); a job whose only `actions/upload-artifact` is a simple
+trailing step with `include-hidden-files` omitted in a workflow with no
+downloads still runs on older runners (which pack workspace-relative paths
+without a global PAX root header and still include hidden files — noted in the
+job log).
+Upgrade the server first, then upgrade the runners immediately. A newer runner
+requires the server's versioned cache restore endpoint. Running a new runner
+against an older server is unsupported.
+
+A runner below protocol 12 is not handed a job that uses `actions/cache/restore`,
+`actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
+`fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
+in step or action conditions, cache or artifact inputs, workflow, job or step
+`env`, services, job outputs, step names, `run` or `working-directory`,
+uses a non-ASCII Actions cache key, or reads `cache-matched-key` /
+`cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
+still runs on older runners.
+The log of a job that waits for a newer runner says so. Every
 other job of steps goes to runners of protocols 7, 8 and 9 as it did before the
 server was upgraded, and runs there as it did. That is not always what the workflow
 says, and the job's log then names what was different:
@@ -1121,7 +1192,10 @@ says, and the job's log then names what was different:
   of another job reads `env.*` as its `outputs:` do;
 - the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
   `endsWith` tell upper case from lower case there, `==` and `!=` take `true` and
-  `'true'` for equal, and tell a letter beyond a–z from its capital.
+  `'true'` for equal, and tell a letter beyond a–z from its capital;
+- on runners below protocol 11, a trailing `actions/upload-artifact` with
+  `include-hidden-files` omitted still packs hidden files (set
+  `include-hidden-files: false` explicitly to require protocol 11).
 
 The last is named for every `if:` whose answer could differ, whether it did or
 not: `startsWith(github.ref, 'refs/tags/v')` is, `env.DEPLOY == 'true'` and
@@ -1231,24 +1305,27 @@ jobs:
 | Key | Why it is refused |
 |-----|-------------------|
 | step `continue-on-error` from an expression | It needs a value the workflow does not have when it is read. Write `true` or `false`. A *job's* `continue-on-error` may be an expression: it is rendered per matrix variant. |
-| step `shell`, `continue-on-error`, `timeout-minutes`, `working-directory` without `run` | They would apply to nothing. |
+| step `shell`, `timeout-minutes`, `working-directory` without `run` (and `continue-on-error` on built-in `uses:`) | They would apply to nothing. |
 | `container.options` | Raw `docker run` flags would let a committed workflow undo the sandbox the runner builds around the job — the dropped capabilities, `no-new-privileges`, the pid/memory/cpu limits. There is no honest partial support. A job that needs more memory or CPUs gets them from the operator: `[ci]` `job_memory` / `job_cpus` / `job_pids` for the built-in runner, `--job-memory` / `--job-cpus` / `--job-pids` on an external runner the job selects with `runs-on:`. |
 
 ## Actions
 
-A `uses:` step runs a **composite action**, or one of three actions this engine
-implements itself.
+A `uses:` step runs a **composite action**, or one of the built-in actions this
+engine implements itself.
 
 ### Built-in actions
 
 | `uses:` | What happens |
 |---------|--------------|
 | `actions/checkout@…` | Nothing — the workspace already holds the pipeline's commit, so the step is skipped. Only a host job on the embedded runner can run `git` against it; in a container, and on an external runner, the workspace is files without a usable `.git` (see [What the job sees](ci.md#what-the-job-sees)). |
-| `actions/cache@…` | Translated into the native [cache](ci.md#cache). |
-| `actions/upload-artifact@…` | Translated into the native [artifacts](ci.md#artifacts) block. |
+| `actions/cache@…` | Restores and saves an Actions cache; supports `restore-keys`, `runner.os`, `hashFiles()`, `fail-on-cache-miss`, `lookup-only`, and multiple caches per job (from runner protocol 12). |
+| `actions/cache/restore@…` | Restores (or looks up with `lookup-only: true`) a cache without scheduling a post-job save (requires runner protocol 12). |
+| `actions/cache/save@…` | Saves a cache immediately at that step, including under `if: always()` / `failure()` (requires runner protocol 12). |
+| `actions/upload-artifact@…` | Publishes files as a pipeline artifact (native [artifacts](ci.md#artifacts) store; multiple per job and in-step execution from runner protocol 11). |
+| `actions/download-artifact@…` | Downloads and unpacks artifacts published by jobs of the **same pipeline** into the workspace (requires runner protocol 11). |
 
-These three are never loaded from a repository, whatever the version after
-the `@`.
+These built-in actions are never loaded from a repository, whatever the version
+after the `@`.
 
 The `key`, `name` and `path` of a cache and of an artifact read `env.NAME` as it
 is where the action stands, with what the steps before it wrote to
@@ -1269,10 +1346,13 @@ jobs:
 ```
 
 With an `id:`, each leaves `steps.<id>.outcome` and `steps.<id>.conclusion` —
-`success`, or `skipped` when its `if:` was false or a step before it had
-failed. `actions/cache` also leaves `cache-hit`: `true` when there was a cache
-under its `key`, and empty, as on GitHub, when there was none. It is how a
-workflow installs only what no cache brought:
+`success`, `failure`, or `skipped` when its `if:` was false or a step before it
+had failed. `actions/cache` and `actions/cache/restore` also leave:
+- `cache-hit`: `'true'` on an exact match of `key`, `'false'` on a `restore-keys`
+  prefix match, and empty on a miss;
+- `cache-matched-key`: the key of the restored entry (exact or prefix match);
+- `cache-primary-key`: the resolved primary `key` (for handing to a later
+  `actions/cache/save` step).
 
 ```yaml
 on: push
@@ -1284,15 +1364,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: node_modules
-          key: modules-1
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
       - if: steps.modules.outputs.cache-hit != 'true'
         run: npm ci
       - run: npm test
 ```
 
-Of several caches in a job only the one it has is restored, so the others leave
-`cache-hit` empty. A `plombir-git-runner` below protocol 10 leaves it empty
-always, and such a step runs every time; the job's log says so
+A job may declare up to 16 cache actions (`actions/cache`,
+`actions/cache/restore`, `actions/cache/save`); each has its own key, paths, and
+outputs, and `actions/cache` steps that did not hit an exact match save in
+reverse declaration order once the job succeeds. A `plombir-git-runner` below
+protocol 10 leaves `cache-hit` empty always, and such a step runs every time;
+the job's log says so
 ([External runners](#external-runners-of-an-older-version)).
 
 ### Composite actions
@@ -1375,16 +1460,65 @@ repository's secrets, as GitLab CI variables do.
 
 What `action.yml` (or `action.yaml`) may say:
 
-- `name`, `description`, `author`, `branding` — read by people, not by the engine;
+- `name`, `description`, `author`, `branding` — read by people, not by the engine. Extra top-level metadata keys (such as `env:` in `softprops/action-gh-release`) are ignored, as on GitHub;
 - `inputs.<name>`: `description`, `required`, `default`, `deprecationMessage`. A
   `with:` key the action does not declare, and a required input the step does
   not give, fail the workflow;
-- `outputs.<name>`: `description`, `value`. The caller reads them as
-  `steps.<id>.outputs.<name>`;
+- `outputs.<name>`: `description`, `value` (unknown keys inside an output
+  entry are refused, matching GitHub's `action.yml` schema). The caller reads
+  them as `steps.<id>.outputs.<name>`;
 - `runs.using: composite` and `runs.steps`. Each step takes `name`, `id`,
   `run` with its `shell` (required, as on GitHub), `uses` — another composite
   action, at most 10 deep —, `with`, `env`, `if`, `working-directory` and
-  `continue-on-error`.
+  `continue-on-error`. Scalar numbers and booleans in `env:` and `with:` become
+  strings, as on GitHub.
+
+`continue-on-error: true` on the calling step of a composite or JavaScript
+action lets the job continue when the action fails. Inside a composite action
+called under `continue-on-error: true`, status functions (`success()`,
+`failure()`, `always()`, `!cancelled()`) read the status of the composite
+action itself (not the outer job), as in GitHub's runner: after a failing inner
+step, later steps without a status function or with `success()` are skipped,
+while steps with `failure()`, `always()`, or `!cancelled()` still run, and the
+same rule holds for nested composite actions. Outputs declared by the action
+are still evaluated after its steps finish — even when an inner step failed —
+and `steps.<id>.outcome` is `failure` while `steps.<id>.conclusion` is
+`success`. Without `continue-on-error: true` in the call chain, composite
+actions keep their original expansion (the calling step's `if:` is combined
+directly with each inner step's `if:`; if the calling `if:` reads an `env.*`
+variable that an earlier inner step mutates via `$GITHUB_ENV`, later steps
+re-evaluate that `env.*`). For a JavaScript action with `pre` under
+`continue-on-error: true`, a failing `pre` skips `main`, still runs `post` (to
+clean up after `pre`, matching GitHub), and records `steps.<id>.outcome` as
+`failure` and `conclusion` as `success`. (Two differences from GitHub's runner
+stem from running `pre` inline rather than in a separate pre-job phase: under
+`continue-on-error: true` a failing `pre` stops `main` here whereas GitHub lets
+`main` run, and when an action without `pre` precedes one with `pre` their
+`post` steps run in reverse order of entry rather than running the `pre`-bearing
+action's `post` last.)
+
+Step IDs `__step<N>`, `__action<N>` and `__action<N>__…` (positive decimal
+`<N>`) are reserved for generated steps and omitted from `steps.*` filters.
+
+Built-in actions (`actions/checkout`, `actions/cache`, `actions/cache/restore`,
+`actions/cache/save`, `actions/upload-artifact` and `actions/download-artifact`)
+inside a composite action keep their normal semantics whenever neither the
+calling step nor the inner step asks to run after a job failure — including
+when the calling step sets `continue-on-error: true` (a failing earlier step
+inside the composite action skips later built-in cache/artifact steps, and a
+runtime failure of any of these cache or artifact actions stops later
+normal steps of the action and marks the action's `outcome` as `failure`
+without failing the outer job).
+
+After a job failure, `actions/cache/restore`, `actions/cache/save` and the
+two artifact actions can still run when their conditions allow it. If the
+calling or inner `if:` asks `actions/checkout` or combined `actions/cache`
+to run after a job failure, the workflow is refused by name.
+
+A job with a built-in action that inherits `continue-on-error: true` requires
+runner protocol 13. Older runners pass over that job and receive HTTP 426
+if there is no compatible job to take. Shell-only composites and built-in
+actions without this flag retain their previous protocol requirements.
 
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
@@ -1421,12 +1555,19 @@ fails the step.
 6; an older runner is not handed such a job (`426`, naming the job), and the
 job waits for one that is.
 
-One difference from GitHub to know before writing an `if:` on it: the calling
-step's id belongs to the step that hands the action's `outputs` back, which runs
-last. When a step inside the action fails, that step does not run, so
-`steps.<id>.outcome` reads `skipped` where GitHub says `failure`. Test
-`failure()` / `success()` — they see the inner step — rather than the outcome of
-the calling step.
+The calling step's `id` belongs to the final step that evaluates the action's
+`outputs`. An observer with `if: always()` sees the following when an inner
+step fails and the call has no explicit `if:`.
+
+| Calling step | `steps.<id>.outcome` | `steps.<id>.conclusion` | Outputs |
+|---|---|---|---|
+| Default | `skipped` | `skipped` | Empty. The failure skips the final step under the implicit `success()`. |
+| `continue-on-error: true` | `failure` | `success` | The final step evaluates the declared outputs, including values written before the failure. |
+
+The default row assumes no enclosing call absorbs the failure. In that case
+each inner step and the final step evaluate their own conditions. An explicit
+`always()` can still run after a failure, even if an earlier setup step was
+skipped.
 
 Refused, by name:
 
@@ -1436,9 +1577,9 @@ Refused, by name:
 | `runs.using: docker` | A Docker action is a container the workflow builds; refused like `container.options`. |
 | `github.action_path` anywhere but whole in a step's `run:`, `env:` or `working-directory` — an `if:`, the `with:` of an action the action calls, part of a larger expression | Each of those would need the directory of a different action, or before the files are there. |
 | `secrets.*` inside the action | An action has no secrets context, as on GitHub; the workflow passes what it needs as an input. |
-| `continue-on-error`, `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
+| `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
 | `timeout-minutes` on an action's step | GitHub does not allow it either. |
-| Any other key in `action.yml` | It would be ignored. |
+| Any other key inside `outputs.<name>` or `runs:` of `action.yml` | Unknown output or execution settings cannot be honoured safely and are refused rather than silently dropped. |
 
 ### JavaScript actions
 
@@ -1513,7 +1654,7 @@ anywhere it is missing:
 
 ### Inputs of the built-in actions
 
-An input the three built-in actions do not implement fails the workflow.
+An input the four built-in actions do not implement fails the workflow.
 `actions/checkout` accepts exactly:
 
 <!-- inventory: checkout-inputs -->
@@ -1532,26 +1673,73 @@ changes what ends up in the workspace, and the workspace answers to none of
 them. A job that asked to check out a different branch would otherwise have run
 green against the pipeline's own commit.
 
-`actions/cache` accepts exactly:
+`actions/cache` and `actions/cache/restore` accept exactly:
 
 <!-- inventory: cache-inputs -->
 ```text
 path
 key
+restore-keys
+fail-on-cache-miss
+lookup-only
 ```
 
-`path` takes one path per line and, like `actions/upload-artifact`'s, is
-resolved for each matrix variant: `path: target-${{ matrix.os }}` caches
-`target-linux` and `target-mac`. It reads the same expressions and is refused
-the same way as the artifact's `path` below. Patterns, `!` and `~` are read as
-[a native cache reads them](ci.md#paths-and-patterns): `~/.npm` and
-`**/node_modules` are what they are on GitHub. A cache with nothing in it is not
-saved, so `cache-hit` is not `true` for it in the next run.
+`actions/cache/save` accepts `path` and `key` only. Unsupported inputs such as
+`enableCrossOsArchive`, `save-always` and `upload-chunk-size` are refused by
+name.
 
-`restore-keys` (a miss becomes a fallback hit), `fail-on-cache-miss` (a miss
-becomes a failure) and `lookup-only` (skip the restore) all change the outcome
-of a miss, which this cache does not implement, so accepting them would report
-the opposite of what the workflow asked for.
+- `path` takes one path or [pattern](ci.md#paths-and-patterns) per line (`!`,
+  `~`, and a leading `${{ github.workspace }}` prefix included). All Actions
+  caches fingerprint the normalized `path` list (analogous to GitHub's cache
+  `version`), so two cache steps with the same `key` and different `path` sets
+  never collide on exact or prefix restores. Positive-only lists are sorted and
+  deduplicated. With exclusions, order matters and a space after `!` is literal.
+  The root `.git` directory is excluded from saves and restores. The job log
+  warns about this. Restoring a cache cannot write through links into `.git`. Cache
+  archives can preserve links to tools outside the workspace, but extraction
+  cannot write through them. Packing skips FIFOs and logs one warning per
+  affected archive. Cache extraction uses the same entry and unpacked-byte
+  limits as artifact downloads.
+- A simple `actions/cache` and a separate restore or save can share an entry.
+  After upgrading, the first lookup of an old unversioned Actions entry can
+  miss. Native `.plombir-git-ci.yml` caches retain their own keys and behavior.
+  The first successful save wins until expiry or loss of the archive file.
+  A later save logs that the key is already present and keeps the original.
+- Keys are case-sensitive, including the exact-hit result. GitHub's
+  [cache action](https://github.com/actions/cache/blob/main/src/utils/actionUtils.ts)
+  ignores case when comparing a returned key with the requested key. This
+  comparison does not describe how its server searches for entries.
+- `key` is 1–512 UTF-8 bytes without commas or control characters; it may read
+  `${{ runner.os }}`, `${{ hashFiles(...) }}`, `env.*`, `steps.*`, `needs.*`,
+  `matrix.*`, `inputs.*`, and `github.*`. When `hashFiles(...)` matches no file
+  it returns `""` — a key like `Linux-cargo-` remains valid and succeeds, while
+  a key that becomes completely empty after substitution fails the step.
+- `restore-keys` takes up to 16 newline-separated prefixes searched in declared
+  order using byte-order prefix matching; blank lines are skipped. Matching a
+  prefix sets `cache-hit: 'false'` and `cache-matched-key` to the matched key.
+- `fail-on-cache-miss` (`true`/`false`, default `false`) fails the step when
+  neither `key` nor any `restore-keys` prefix matches.
+- `lookup-only` (`true`/`false`, default `false`) checks for a matching entry
+  and populates `cache-hit` / `cache-matched-key` without downloading,
+  unpacking, or scheduling a save.
+- **Scope:** every job writes strictly to its own ref (`refs/heads/<branch>`,
+  `refs/pull/<n>/head`, `refs/tags/<tag>`, `refs/merge-queue/<id>`) and reads
+  `[own, default_branch]`. A fork pull request can read the default branch's
+  cache (no wider than the legacy single cache) and can never write into the
+  default branch or another branch/PR. Deleting a branch or tag expires its
+  scoped entries. The retention sweep removes their files.
+- **`hashFiles(...)`:** runs on the runner against the workspace using safe
+  `openat(..., O_NOFOLLOW | O_NONBLOCK)` traversal (regular files only; FIFOs,
+  sockets, devices, and symlinks outside the workspace are skipped safely;
+  hidden files are included; `--follow-symbolic-links` is supported within the
+  workspace). Hard limits: 50 000 files, 1 GiB read per call, 64 patterns, 32
+  calls per step, and 500 000 visited entries per call. Permission errors and
+  unresolvable symlink loops fail the operation. Matching files are hashed in
+  deterministic workspace traversal order across runners. With several
+  patterns the digest can differ from GitHub's. Timeouts and cancellation
+  stop hashing and extraction.
+- A cache with nothing in it is not saved, and a job canceled or disconnected
+  mid-upload never publishes a partial archive.
 
 `actions/upload-artifact` accepts exactly:
 
@@ -1559,30 +1747,94 @@ the opposite of what the workflow asked for.
 ```text
 name
 path
+if-no-files-found
+retention-days
+overwrite
+include-hidden-files
+compression-level
 ```
 
-`path` takes one path or [pattern](ci.md#paths-and-patterns) per line, `!` and `~`
-included, as the real action does. Unlike there, the archive has every file under its path from
-the workspace, not from the directory that the patterns have in common, and hidden
-files are in it. `name`
-defaults to `artifact`, as on GitHub. Both may read `matrix.NAME`, `github.*`,
-`inputs.NAME`, `github.event.inputs.NAME` and `env.NAME` — an `env.NAME` that
-itself reads the matrix included — and are resolved for each matrix variant, so
-`name: dist-${{ matrix.os }}` with `path: out-${{ matrix.os }}` publishes
-`dist-linux` from `out-linux` and `dist-mac` from `out-mac`; any other
-expression is refused by name, and so is a resolved name outside ASCII letters,
-digits, `.`, `-` and `_`, and a path that leaves the workspace — as written
-(`/${{ matrix.os }}`) or once resolved (a matrix value `../up`). A path line that
-resolves empty is no path. The rest change behaviour this artifact store
-does not implement: `retention-days` would override a policy the repository
-owns, `if-no-files-found`, `overwrite` and `include-hidden-files` each decide
-what an empty or partial match means, and `compression-level` picks an archive
-format that is not the `tar` this engine writes.
+- `path` is required and takes one path or [pattern](ci.md#paths-and-patterns)
+  per line, `!`, `~` and a leading `${{ github.workspace }}` /
+  `${{ github.workspace }}/...` prefix included. The stored `tar` archive keeps
+  workspace-relative paths for human downloads and records the common upload
+  directory in a global PAX `comment` header so `actions/download-artifact`
+  unpacks from that common root (avoiding `dist/dist`). Archives saved before
+  this upgrade (or by a protocol-10 runner without that PAX header) have no
+  recorded root, so `actions/download-artifact` unpacks them preserving their
+  full workspace-relative paths.
+- `name` defaults to `artifact` and follows GitHub's artifact naming rules: 1–255
+  bytes, no leading or trailing whitespace, not `.` or `..`, and none of
+  `" : < > | * ? \ /`, CR, LF or control characters (spaces such as `SARIF file`
+  are accepted). Both `name` and `path` may read `matrix.NAME`, `github.*`,
+  `inputs.NAME`, `github.event.inputs.NAME` and `env.NAME`.
+- `if-no-files-found` takes `warn` (default: logs a warning and succeeds),
+  `error` (fails the step) or `ignore` (succeeds without a warning).
+- `retention-days` takes a whole number from `0` to `90` (`0` means use the
+  repository's default retention policy, as on GitHub; `1`–`90` clamps expiry to
+  the minimum of `retention-days` and the repository's configured artifact
+  retention policy).
+- `overwrite` takes `true` or `false` (default `false`). **Difference from
+  GitHub:** Plombir Git keeps uploaded artifacts append-only and downloads pick
+  the latest non-expired upload. When `overwrite` is `false` and the same name
+  was already uploaded in the pipeline (by another job or by an earlier step in
+  the same job), Plombir Git logs a warning naming the earlier job instead of
+  failing; `overwrite: true` suppresses the warning without deleting the earlier
+  row, so if a newer upload has a shorter `retention-days` and expires first, an
+  older still-live upload with the same name becomes visible again.
+- `include-hidden-files` takes `true` or `false` (default `false`, matching
+  GitHub Actions: files and directories whose names start with `.`, including
+  `.git/` and `.env`, are excluded unless `include-hidden-files: true` is set;
+  native `.plombir-git-ci.yml` `artifacts:` keeps including hidden files).
+- `compression-level` takes `0`–`9` (accepted as a no-op; archives stay `tar`).
+- A job may have multiple `actions/upload-artifact` steps (up to 128 artifacts
+  per job) and may use `if: always()` or `if: failure()` to publish reports
+  after a failed step. With an `id:`, `steps.<id>.outputs.artifact-id` holds the
+  published artifact's numeric ID.
 
-**One `actions/upload-artifact` step per job.** A second one is refused by name.
-The translation keeps one artifact per job, so a second step would silently
-replace the first and the workflow would show two uploads where only the last
-one ever existed.
+`actions/download-artifact` accepts exactly:
+
+<!-- inventory: download-artifact-inputs -->
+```text
+name
+pattern
+path
+merge-multiple
+```
+
+- Downloads are strictly scoped to non-expired artifacts of the **same pipeline**
+  (no GitHub token is used). Cross-pipeline and GitHub-API inputs (`run-id`,
+  `github-token`, `repository`, `artifact-ids`) are refused by name.
+- `name` downloads the latest artifact with that exact name directly into `path`,
+  failing the step if no such artifact exists in the pipeline.
+- `pattern` matches artifact names with a linear glob (`*`, `?`, `[…]`, up to
+  1024 bytes); zero matches succeed with no files downloaded. `name` and
+  `pattern` cannot be used together.
+- `path` defaults to the workspace root (`.`), accepts a leading
+  `${{ github.workspace }}` prefix, and must stay inside the workspace. With an
+  `id:`, `steps.<id>.outputs.download-path` holds the resolved destination path.
+- `merge-multiple` takes `true` or `false` (default `false`). When a single
+  artifact is downloaded (by `name` or a `pattern`/unfiltered download matching
+  one artifact) or `merge-multiple: true`, files unpack directly into `path`
+  (matching `actions/download-artifact` v8.0.2); multiple artifacts with
+  `merge-multiple: false` unpack into `path/<artifact-name>`. On Windows runners,
+  reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`)
+  and trailing dots are refused for destination subdirectories and `path`
+  components. On case-insensitive filesystems (macOS APFS, Windows NTFS), two
+  artifacts whose names differ only in letter case (for example `dist` and
+  `Dist`) map to the same `path/<artifact-name>` directory when
+  `merge-multiple: false`, and later downloads overwrite colliding files.
+- Downloads verify SHA-256 digests and require entry paths to match the
+  declared archive root, including letter case. Directory headers for its
+  ancestors are ignored. Symlink targets are checked within the archive.
+  Absolute targets, leading `..` components that climb above its root and
+  `..` after a normal component fail the step. Relative links such as
+  `node_modules/.bin` entries and `libfoo.so -> libfoo.so.1` are supported.
+  The destination (`into`) does not isolate files from existing workspace links.
+  Hard links may target only regular files from the same archive, special files
+  are refused, and hard limits apply (128 artifacts and 200 000 entries per step,
+  100 000 entries per archive, unpacked bytes capped by `[ci].archive_max_mb` or
+  4 GiB when unlimited).
 
 ## Expressions
 
@@ -1603,6 +1855,31 @@ contexts.
 | `github.event.schedule` | `${CI_EVENT_SCHEDULE}` — the `- cron:` entry of a `schedule` run; empty for any other event. |
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
+| `runner.os` | `${RUNNER_OS}` — `Linux` (including inside Linux containers), `macOS`, or `Windows`. |
+| `github.event.action` | `${CI_EVENT_ACTION}` — activity type (`opened`, `synchronize`, `reopened`, `ready_for_review`, `published`, …); empty when the event has none. |
+| `github.event.repository.full_name` | `${CI_EVENT_REPO_FULL_NAME}` — `<owner>/<name>` of the repository. |
+| `github.event.pull_request.number` | `${CI_EVENT_PR_NUMBER}` — PR number (numeric in `if:` conditions). |
+| `github.event.pull_request.title` | `${CI_EVENT_PR_TITLE}` — PR title (passed as data, never shell code). |
+| `github.event.pull_request.body` | `${CI_EVENT_PR_BODY}` — PR description (truncated at 16 KiB, passed as data). |
+| `github.event.pull_request.draft` | `${CI_EVENT_PR_DRAFT}` — whether the PR is a draft (boolean in `if:` conditions). |
+| `github.event.pull_request.state` | `${CI_EVENT_PR_STATE}` — PR state (`open`, `closed`, `merged`). |
+| `github.event.pull_request.head.ref` | `${CI_EVENT_PR_HEAD_REF}` — PR source branch name. |
+| `github.event.pull_request.head.sha` | `${CI_EVENT_PR_HEAD_SHA}` — PR head commit SHA. |
+| `github.event.pull_request.head.repo.full_name` | `${CI_EVENT_PR_HEAD_REPO_FULL_NAME}` — source repository `<owner>/<name>` for same-repo and public-fork PRs; empty (`null` in `$GITHUB_EVENT_PATH`) for private or deleted forks. |
+| `github.event.pull_request.base.ref` | `${CI_EVENT_PR_BASE_REF}` — PR target branch name. |
+| `github.event.pull_request.base.sha` | `${CI_EVENT_PR_BASE_SHA}` — PR base branch commit SHA. |
+| `github.event.pull_request.base.repo.full_name` | `${CI_EVENT_PR_BASE_REPO_FULL_NAME}` — target repository `<owner>/<name>`. |
+| `github.event.pull_request.user.login` | `${CI_EVENT_PR_USER_LOGIN}` — PR author's username. |
+| `github.event.head_commit.id` | `${CI_EVENT_HEAD_COMMIT_ID}` — pushed head commit SHA. |
+| `github.event.head_commit.message` | `${CI_EVENT_HEAD_COMMIT_MESSAGE}` — pushed head commit message (truncated at 16 KiB, passed as data). |
+| `github.event.before` | `${CI_EVENT_BEFORE}` — previous ref SHA on `push` (all zeros for a new ref). |
+| `github.event.after` | `${CI_EVENT_AFTER}` — new ref SHA on `push`. |
+| `github.event.ref` | `${CI_EVENT_REF}` — full ref name (`refs/heads/…`, `refs/tags/…`) for `push` / `workflow_dispatch`. |
+| `github.event.release.tag_name` | `${CI_EVENT_RELEASE_TAG_NAME}` — release tag name. |
+| `github.event.release.name` | `${CI_EVENT_RELEASE_NAME}` — release title (passed as data). |
+| `github.event.release.body` | `${CI_EVENT_RELEASE_BODY}` — release notes (truncated at 16 KiB, passed as data). |
+| `github.event.release.draft` | `${CI_EVENT_RELEASE_DRAFT}` — whether the release is a draft (boolean in `if:` conditions). |
+| `github.event.release.prerelease` | `${CI_EVENT_RELEASE_PRERELEASE}` — whether the release is a pre-release (boolean in `if:` conditions). |
 | `env.NAME` | The variable's value where the step stands: the step's own `env:`, then what an earlier step wrote to `$GITHUB_ENV`, then the workflow's `env:` maps — the job's over the workflow's over the container's. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |
@@ -1613,6 +1890,22 @@ contexts.
 secret called `INPUT_<NAME>` or `EVENT_INPUT_<NAME>`: a job that names both reads
 each where it names it. A script's own `$MATRIX_DB` is the secret there, in the
 steps that name it, and nothing when nobody has set the secret.
+
+**`$GITHUB_EVENT_PATH`** points to `event.json` in the job's step directory on
+both the embedded runner and `plombir-git-runner` (protocol 13+). It carries
+the exact same fields shown in the `github.event.*` rows above (`action`,
+`repository`, `pull_request`, `head_commit`, `before`, `after`, `ref`,
+`release`, `schedule`, `inputs`), with untrusted strings passed strictly as
+data (never raw shell code) and `pull_request.head.repo` set to `null` for
+private or deleted forks. External runners below protocol 13 are refused
+(`426 Upgrade Required`) only for jobs whose runner-evaluated step or action
+conditions reference a new `github.event.*` field; steps that only read
+`${{ github.event.* }}` in `run:` or `env:` continue to run via server-supplied
+`CI_EVENT_*`, while `$GITHUB_EVENT_PATH` on those older runners stays `{}` as
+before. Step and action `if:` conditions read runner-protected `github.*` /
+`CI_*` / `CI_EVENT_*` values (immune to `step.env` overrides) starting from
+runner protocol 13. Any other `github.event.*` expression outside that table is refused by
+name when the workflow is read.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see
 [Outputs](#outputs).
@@ -1929,7 +2222,8 @@ jobs:
 
 `image` is the image the job runs in, and `env` becomes the container's
 environment — job and workflow `env:` override it, which is the precedence
-Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run.
+Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run, and neither
+is its `ENTRYPOINT`, as on GitHub; the image [needs `sh`](ci.md#image).
 
 Whether a job may run at all depends on the instance. Docker execution, host
 execution and external runners are all off by default, so a default instance
