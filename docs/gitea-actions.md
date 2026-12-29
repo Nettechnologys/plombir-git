@@ -474,16 +474,39 @@ An event that changes more paths than the server compares (200 000, see
 [Large changes](features.md#large-changes)) runs the workflow whatever its path
 filters say.
 
-Anything else under an event — `types`, `branches_ignore` with an underscore, a
-misspelling — is refused with the supported six listed. `types:` in particular
-is worth calling out: it is the most-copied Actions key that does not exist
-here, and a `pull_request` restricted to `types: [opened]` would otherwise look
-like a filter that silently did nothing.
+Anything else under an event — `branches_ignore` with an underscore, a
+misspelling, or `types:` on a trigger that does not accept it — is refused with
+the supported keys listed.
 
-Patterns are globs, on refs and on paths alike: `*` matches within one segment,
-`**` crosses separators, and `\` makes the next character a literal —
-`a\*b.txt` is the file actually named with a star. Those three plus the leading
-`!` below are the whole vocabulary; every other character stands for itself.
+`pull_request` also accepts `types:` (a string or non-empty list) choosing any
+subset of `opened`, `synchronize` and `reopened` — the three defaults. When
+narrowed (for example `types: [opened, reopened]`), the omitted activity types
+do not trigger the workflow. Other GitHub PR activity types (`closed`,
+`labeled`, `edited`, etc.) are refused by name.
+
+Patterns follow GitHub's Filter Pattern Cheat Sheet, on refs and on paths alike,
+executed by a linear-time matcher without backtracking:
+
+| Metacharacter | Meaning |
+|---------------|---------|
+| `*` | Zero or more characters, not including `/`. |
+| `**` | Zero or more characters, including `/` (`**/` also matches zero directories). |
+| `?` | **Zero or one of the preceding character or `[…]` class** — not "any one character". |
+| `+` | One or more of the preceding character or `[…]` class. |
+| `[…]` | One non-`/` character from the listed characters or inclusive ranges (`[0-9]`, `[a-z]`, `[A-Z]`). |
+| `\` | Escapes the next character as a literal (`\*`, `\+`, `\?`, `\[`, `\!`, `\\`). |
+
+```yaml
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make release
+```
 
 A pattern may open with `!` to exclude, and the list is read **in order**: a
 plain pattern selects, a `!` pattern deselects what an earlier one selected, and
@@ -503,8 +526,8 @@ jobs:
       - run: make check
 ```
 
-Three spellings of `!` cannot carry that meaning, and each is refused by name
-rather than quietly matched as a literal:
+Malformed filter patterns are refused by name rather than matched quietly as
+literals:
 
 - A list of nothing but negations — `branches: ['!main']`. Nothing is ever
   selected for `!` to subtract from, so the workflow would run on no branch at
@@ -512,28 +535,16 @@ rather than quietly matched as a literal:
 - `!` inside `branches-ignore`, `tags-ignore` or `paths-ignore`. Those keys are
   an exclusion already.
 - A pattern ending in a lone `\`, which has nothing left to escape.
-
-Three more characters carry a meaning in GitHub's filter dialect that this
-matcher does not implement, and the reason is the same for all three: that
-dialect is not a glob but half a regular expression, in which `+`, `?` and `[…]`
-quantify or enumerate the character *before* them rather than standing for one
-of their own.
-
-| Character | What GitHub's cheat sheet means by it |
-|-----------|---------------------------------------|
-| `+` | One or more of the character before it. |
-| `?` | **Zero or one of the character before it** — not "any one character". |
-| `[…]` | One character from the set or range in the brackets. |
-
-A pattern using any of them is refused by name, rather than matched byte for
-byte and quietly selecting no tag anybody pushes:
+- An unclosed `[`, empty `[]`, reversed range (`[9-0]`), `/` inside `[…]`,
+  character-class negation (`[^…]` / `[!…]`), or `+`/`?` with no preceding
+  character or `[…]` class to quantify (such as `+foo`, `?foo`, `a++`, `c++/**`).
 
 <!-- example: refused -->
 ```yaml
 on:
   push:
     tags:
-      - 'v1.[0-9]'
+      - 'v1.[9-0]'
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -541,31 +552,9 @@ jobs:
       - run: make release
 ```
 
-`?` is the one worth reading twice, because until it was refused it was the
-only one that did something. This matcher used to read it as a shell glob does
-— "any one character" — so `v1.?` selected `v1.0` here and `v1` or `v1.` on
-GitHub, and, in the direction that actually costs something, `release?/**`
-selected `releaseX/**`: a run on a branch the author never named. One spelling
-meaning two different things on two engines is worse than a spelling that is
-refused, so it is now refused.
-
-<!-- example: refused -->
-```yaml
-on:
-  push:
-    branches:
-      - 'release?/**'
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - run: make deploy
-```
-
-That refusal costs the patterns which used `+`, `?` or `[` as an ordinary
-character, and the escape is the way back: `c\+\+/**` is everything under a
-directory really named `c++`, and `docs/faq\?.md` is the file with a question
-mark in its name.
+To match a literal `+`, `?` or `[`, escape it with `\`: `c\+\+/**` is everything
+under a directory really named `c++`, and `docs/faq\?.md` is the file with a
+question mark in its name.
 
 A pattern is at most 256 bytes long, and a longer one is refused by name. The
 cost of matching grows with the length of the pattern, and a push asks every
@@ -600,7 +589,7 @@ jobs:
 |-----|------|---------|
 | `description` | string | Shown to whoever fills the form. |
 | `required` | bool | A required input with no value refuses the run. |
-| `type` | string | **Required.** See the table below. |
+| `type` | string | Defaults to `string` on `workflow_dispatch`; **required** on `workflow_call`. See the table below. |
 | `default` | string, number or bool | Must have the declared type, and be one of `options` for a `choice`. |
 | `options` | list of strings | **Required** for `choice`, and refused for every other type. Must be non-empty and free of duplicates. |
 

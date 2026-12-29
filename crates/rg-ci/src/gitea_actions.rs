@@ -3932,26 +3932,15 @@ impl GiteaWorkflow {
                         // full; the length is the whole answer.
                         continue;
                     }
-                    if ends_with_dangling_escape(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` ends in a lone `\\`, which escapes \
-                             nothing and matches nothing"
-                        ));
-                    }
-                    for (metacharacter, meaning) in unimplemented_metacharacters(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` uses `{metacharacter}`, a filter \
-                             metacharacter this engine does not implement — GitHub reads it as \
-                             \"{meaning}\", and here it would be matched as the literal \
-                             character. Write `\\{metacharacter}` if the literal character is \
-                             what you meant"
-                        ));
-                    }
                     if ignore_alternative.is_none() && negated_pattern(pattern).is_some() {
                         defects.push(format!(
                             "{trigger_name}.{key}: `{pattern}` negates a pattern inside an \
                              exclusion list, which has nothing to exclude it from"
                         ));
+                    }
+                    let body = negated_pattern(pattern).unwrap_or(pattern);
+                    if let Err(reason) = crate::filter_pattern::validate_pattern(body) {
+                        defects.push(format!("{trigger_name}.{key}: {reason}"));
                     }
                 }
                 if let Some(ignore_alternative) = ignore_alternative {
@@ -6147,74 +6136,6 @@ const MAX_FILTER_PATTERN_BYTES: usize = 256;
 /// The most patterns one such list may have: the other factor its author chooses.
 const MAX_FILTER_PATTERNS: usize = 200;
 
-/// Does the pattern end in a backslash with nothing left to escape?
-///
-/// Counted as a run, not as one byte: `a\\` ends in an escaped backslash and is
-/// a perfectly good pattern, while `a\` ends in a dangling one.
-fn ends_with_dangling_escape(pattern: &str) -> bool {
-    pattern
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count()
-        % 2
-        == 1
-}
-
-/// The filter metacharacters GitHub's dialect defines and this matcher lacks,
-/// each with the meaning that dialect gives it, in the order they first appear
-/// in the pattern.
-///
-/// GitHub's cheat sheet gives `+` the meaning "one or more of the preceding
-/// character" and `[…]` "one alphanumeric character listed in the brackets or
-/// included in ranges". [`glob_segments`] knows neither, so both reach the
-/// literal arm of [`glob_tokens`]: `tags: ['v1.[0-9]']` parses, validates, and
-/// then matches only a tag spelled with those five characters. No such tag is
-/// ever pushed, the release workflow never runs, and the author's only evidence
-/// is the silence (card_61e3349073d7).
-///
-/// `?` is the third character of that cheat sheet and the one that used to be
-/// worse than either, because it did not fall through: this matcher read it as
-/// "any one character", the way a shell glob does, while the dialect the page
-/// is copied from reads it as "zero or one of the *preceding* character". Two
-/// engines, two different pattern languages, one spelling — and the divergence
-/// runs both ways. `v1.?` selects `v1.0` here and `v1` / `v1.` there; the
-/// direction that matters is the other one, where `release?/**` selected
-/// `releaseX/**` — a run on a branch the author never named (card_eeffc067afdd).
-/// So `?` is refused by name for the same reason and with the same wording as
-/// `+`: this engine implements a glob, not the half-regular expression the
-/// cheat sheet documents, and a spelling it cannot honour as written is a
-/// refusal rather than a second meaning.
-///
-/// The escape is honoured, because it is the answer the refusal offers: `\+`,
-/// `\[` and `\?` already reach the literal character through
-/// [`glob_tokens`]'s backslash arm, so a pattern for a ref or file genuinely
-/// named with one is still writable and is not reported here.
-fn unimplemented_metacharacters(pattern: &str) -> Vec<(char, &'static str)> {
-    let mut found: Vec<(char, &'static str)> = Vec::new();
-    let mut escaped = false;
-    for character in pattern.chars() {
-        let meaning = match character {
-            _ if escaped => {
-                escaped = false;
-                continue;
-            }
-            '\\' => {
-                escaped = true;
-                continue;
-            }
-            '+' => "one or more of the character before it",
-            '[' => "one character from the set or range in the brackets",
-            '?' => "zero or one of the character before it — not \"any one character\"",
-            _ => continue,
-        };
-        if !found.iter().any(|(seen, _)| *seen == character) {
-            found.push((character, meaning));
-        }
-    }
-    found
-}
-
 /// The files an event changed, computed on demand.
 ///
 /// Lazy because most workflows declare no path filter at all, and a tree diff
@@ -6402,186 +6323,26 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
 
 /// Match one repository-relative path against one filter pattern.
 ///
-/// Separate from [`match_glob`], which matches branch and tag names: those have
-/// no meaningful path separator, while a path pattern's whole vocabulary is
-/// built around one. GitHub's rules — `*` matches any run of characters except
-/// `/`, `**` matches any run including `/` — and a pattern ending in `/` or
-/// `/**` covers everything under that directory.
+/// Delegates to [`crate::filter_pattern::match_path_pattern`] (linear Thompson
+/// NFA supporting `*`, `**`, `?`, `+`, `[…]`, and `\` escapes).
 fn match_path_pattern(path: &str, pattern: &str) -> bool {
-    // `docs/` and `docs/**` both mean "everything under docs".
-    if let Some(dir) = pattern.strip_suffix("/**").or(pattern.strip_suffix('/')) {
-        if path == dir || path.starts_with(&format!("{dir}/")) {
-            return true;
-        }
-    }
-    glob_segments(path.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::match_path_pattern(path, pattern)
 }
 
-/// One unit of a filter pattern, as [`glob_segments`] reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GlobToken {
-    /// A byte that has to be there: an ordinary one, or one a `\` escaped.
-    Byte(u8),
-    /// `*` — any run of bytes that holds no `/`.
-    Star,
-    /// `**` — any run of bytes, separators included.
-    DoubleStar,
-    /// A trailing `\` that escapes nothing. No input gets past it.
-    Dead,
-}
-
-/// Read a filter pattern into [`GlobToken`]s.
-///
-/// `?` is deliberately absent, and its absence is the decision recorded in
-/// [`unimplemented_metacharacters`]: the character means "zero or one of the
-/// preceding character" in the dialect this file's documentation points at, and
-/// implementing that would make the pattern language half regular. So it lands
-/// on the literal arm below, exactly as `+` and `[` do — which is what the
-/// refusal promises the author ("it would be matched as the literal
-/// character"), and the promise has to be true for the workflows that never
-/// reach the validator.
-fn glob_tokens(pattern: &[u8]) -> Vec<GlobToken> {
-    let mut tokens = Vec::with_capacity(pattern.len());
-    let mut at = 0;
-    while let Some(&byte) = pattern.get(at) {
-        match byte {
-            b'*' if pattern.get(at + 1) == Some(&b'*') => {
-                tokens.push(GlobToken::DoubleStar);
-                at += 2;
-                // `**` spans separators. Swallowing an optional `/` right after
-                // it is what makes `**/x.rs` match a top-level `x.rs`, exactly
-                // as GitHub documents.
-                if pattern.get(at) == Some(&b'/') {
-                    at += 1;
-                }
-            }
-            b'*' => {
-                tokens.push(GlobToken::Star);
-                at += 1;
-            }
-            // GitHub's escape: a backslash makes the next byte a literal, so `\*`
-            // reaches the file actually named with a star and `\!` a pattern that
-            // opens with an exclamation mark instead of negating. Without this arm
-            // the backslash stayed in the pattern as an ordinary byte and could
-            // only match a path that physically carried one (card_8dc2adb75578) —
-            // the same defect `pattern_matches` had in CODEOWNERS.
-            b'\\' => match pattern.get(at + 1) {
-                Some(&literal) => {
-                    tokens.push(GlobToken::Byte(literal));
-                    at += 2;
-                }
-                // A trailing backslash escapes nothing.
-                // `unhonourable_filter_patterns` refuses one where the file is
-                // read, so this arm is only reached through the matcher's other
-                // callers.
-                None => {
-                    tokens.push(GlobToken::Dead);
-                    at += 1;
-                }
-            },
-            literal => {
-                tokens.push(GlobToken::Byte(literal));
-                at += 1;
-            }
-        }
-    }
-    tokens
-}
-
-/// Match a path or ref name against a filter pattern of `*` and `**`.
-///
-/// Run as a set of live pattern positions advanced one input byte at a time,
-/// so the cost is bounded by `input length × pattern length` whatever the
-/// pattern looks like, and no recursion is involved.
-///
-/// It used to be a recursive backtracker in which every star tried every
-/// possible skip and asked the rest of the pattern again, without remembering
-/// the answers. That is exponential in the number of stars:
-/// `*a*a*a*a*a*a*a*a*a*b` against a branch of 250 `a`s never returns. The
-/// pattern comes from a workflow file any user with push rights writes, and the
-/// match runs on the async worker that handles the push — a few such pushes
-/// stopped every HTTP and SSH request sharing the runtime (card_7b3ccbd2a12c).
-/// [`MAX_FILTER_PATTERN_BYTES`] caps the second factor of the bound.
+#[cfg(test)]
 fn glob_segments(path: &[u8], pattern: &[u8]) -> bool {
-    let tokens = glob_tokens(pattern);
-    let accept = tokens.len();
-    let mut live = GlobStates::new(accept);
-    let mut next = GlobStates::new(accept);
-    live.insert(&tokens, 0);
-    for &byte in path {
-        next.clear();
-        for &position in &live.positions {
-            match tokens.get(position) {
-                Some(GlobToken::Byte(expected)) if *expected == byte => {
-                    next.insert(&tokens, position + 1);
-                }
-                Some(GlobToken::Star) if byte != b'/' => next.insert(&tokens, position),
-                Some(GlobToken::DoubleStar) => next.insert(&tokens, position),
-                _ => {}
-            }
-        }
-        if next.positions.is_empty() {
-            return false;
-        }
-        std::mem::swap(&mut live, &mut next);
-    }
-    live.contains(accept)
-}
-
-/// The pattern positions a prefix of the input can leave [`glob_segments`] at.
-struct GlobStates {
-    positions: Vec<usize>,
-    present: Vec<bool>,
-}
-
-impl GlobStates {
-    fn new(accept: usize) -> Self {
-        Self {
-            positions: Vec::new(),
-            present: vec![false; accept + 1],
-        }
-    }
-
-    fn contains(&self, position: usize) -> bool {
-        self.present[position]
-    }
-
-    /// Add a position, and every position a star in front of it can reach by
-    /// matching nothing at all.
-    fn insert(&mut self, tokens: &[GlobToken], mut position: usize) {
-        while !self.present[position] {
-            self.present[position] = true;
-            self.positions.push(position);
-            match tokens.get(position) {
-                Some(GlobToken::Star | GlobToken::DoubleStar) => position += 1,
-                _ => return,
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        for position in self.positions.drain(..) {
-            self.present[position] = false;
-        }
-    }
+    let (Ok(path), Ok(pattern)) = (std::str::from_utf8(path), std::str::from_utf8(pattern)) else {
+        return false;
+    };
+    crate::filter_pattern::matches(path, pattern)
 }
 
 /// Match a branch or tag name against a `branches:` / `tags:` pattern.
 ///
-/// The same matcher the path filters use, on a ref name instead of a file
-/// path. A ref is hierarchical for exactly the same reason a path is
-/// (`release/1.0`, `v1/rc`), and GitHub draws the `*` / `**` distinction on
-/// `/` in both.
-///
-/// It used to be a ladder of `starts_with` / `ends_with` special cases, and a
-/// pattern with a star anywhere but at one end fell through it to `false`:
-/// `releases/**` was tested as `starts_with("releases/*")`, and `*-rc*` — the
-/// shape every `tags-ignore` is written in — was tested as
-/// `starts_with("*-rc")`. Both are workflows that read as configured and match
-/// nothing. (The `*middle*` arm that was meant to catch the second could never
-/// be reached: the `strip_suffix('*')` arm above it answered first.)
+/// Uses the same linear Thompson NFA matcher as path filters
+/// ([`crate::filter_pattern::matches`]).
 fn match_glob(s: &str, pattern: &str) -> bool {
-    glob_segments(s.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::matches(s, pattern)
 }
 
 /// A step `id:` as GitHub accepts it.
@@ -10051,35 +9812,46 @@ jobs:
             .expect("an exclusion with a preceding selection is honoured, not refused");
     }
 
-    /// `+`, `?` and `[…]` carry a meaning in the filter dialect this page's
-    /// author is reading, and this matcher has none of the three: they fall
-    /// through to its literal arm, so `tags: ['v1.[0-9]']` selects no tag that
-    /// anybody pushes and the release workflow silently never runs
-    /// (card_61e3349073d7). The refusal has to name the author's key *and* the
-    /// character, because the only other evidence of the defect is a job that
-    /// did not happen.
+    /// `+`, `?` and `[…]` now implement GitHub's filter dialect linearly
+    /// (card_6192557f2471), while malformed spellings of them are refused by
+    /// name.
     #[test]
-    fn filter_metacharacters_this_engine_lacks_are_refused_by_name() {
+    fn filter_metacharacters_are_accepted_when_well_formed_and_refused_when_malformed() {
+        for filter in [
+            "tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'",
+            "branches:\n      - 'release+'",
+            "branches:\n      - 'releases?/**'",
+            "tags-ignore:\n      - 'v1.?'",
+        ] {
+            let yaml = format!(
+                "on:\n  push:\n    {filter}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            );
+            GiteaWorkflow::parse(&yaml)
+                .expect("parse")
+                .validate_supported_triggers()
+                .expect("well-formed GitHub filter metacharacters must be accepted");
+        }
+
         for (filter, expected) in [
             (
-                "tags:\n      - 'v1.[0-9]'",
-                vec!["push.tags", "v1.[0-9]", "`[`", "\\["],
+                "tags:\n      - 'v1.[0-9'",
+                vec!["push.tags", "v1.[0-9", "unclosed `[`"],
             ),
             (
-                "branches:\n      - 'release+'",
-                vec!["push.branches", "release+", "`+`", "\\+"],
+                "branches:\n      - '+release'",
+                vec!["push.branches", "+release", "without a preceding"],
             ),
             (
                 "paths-ignore:\n      - 'c++/[a-z]*'",
-                vec!["push.paths-ignore", "`+`", "`[`"],
+                vec!["push.paths-ignore", "c++/[a-z]*", "without a preceding"],
             ),
             (
-                "branches:\n      - 'release?/**'",
-                vec!["push.branches", "release?/**", "`?`", "\\?"],
+                "tags:\n      - 'v1.[9-0]'",
+                vec!["push.tags", "v1.[9-0]", "reversed character range"],
             ),
             (
-                "tags-ignore:\n      - 'v1.?'",
-                vec!["push.tags-ignore", "v1.?", "`?`"],
+                "tags-ignore:\n      - '?v1'",
+                vec!["push.tags-ignore", "?v1", "without a preceding"],
             ),
         ] {
             let yaml = format!(
@@ -10089,9 +9861,7 @@ jobs:
                 GiteaWorkflow::parse(&yaml).expect("the pattern parses; the validator judges it");
             let error = workflow
                 .validate_supported_triggers()
-                .expect_err(
-                    "a pattern whose metacharacter this matcher lacks must not be run as a literal",
-                )
+                .expect_err("a malformed filter pattern must be refused by name")
                 .to_string();
             for needle in expected {
                 assert!(error.contains(needle), "missing {needle:?}: {error}");
@@ -10099,10 +9869,8 @@ jobs:
         }
     }
 
-    /// The escape the refusal offers has to be a real way out, or the gate has
-    /// simply banned three bytes from every ref and file name: `\+`, `\[` and
-    /// `\?` stay accepted, and they match the character itself and nothing
-    /// else.
+    /// The escaped spelling `\+`, `\[` and `\?` stays accepted, and matches the
+    /// character itself and nothing else.
     #[test]
     fn the_escaped_spelling_of_those_metacharacters_stays_accepted_and_matches() {
         let workflow = GiteaWorkflow::parse(
@@ -10111,7 +9879,7 @@ jobs:
         .expect("parse");
         workflow
             .validate_supported_triggers()
-            .expect("an escaped metacharacter is a literal, which this matcher does implement");
+            .expect("an escaped metacharacter is a literal");
 
         assert!(match_path_pattern("c++/main.cc", "c\\+\\+/**"));
         assert!(!match_path_pattern("cc/main.cc", "c\\+\\+/**"));
@@ -10121,59 +9889,31 @@ jobs:
         assert!(!match_path_pattern("docs/faqx.md", "docs/faq\\?.md"));
     }
 
-    /// The decision `card_eeffc067afdd` asked for, written down where a reader
-    /// meets it: **both** meanings of `?` are named here, so neither can be
-    /// "fixed" from memory by somebody who knows only one of them.
-    ///
-    /// - GitHub's filter cheat sheet: "zero or one of the **preceding**
-    ///   character", which makes `v1.?` match `v1` and `v1.` and nothing else.
-    /// - A shell glob, which is what this matcher used to implement: "any one
-    ///   character", which makes the same `v1.?` match `v1.0`.
-    ///
-    /// Neither is implemented now. The first would make the pattern language
-    /// half a regular expression — and `+`, its other half, was refused by name
-    /// one card earlier (card_61e3349073d7). The second is the one that shipped,
-    /// and it is the reason this card exists: the divergence runs both ways, and
-    /// the expensive direction is the wide one, where `release?/**` selected
-    /// `releaseX/**` and ran a job on a branch nobody named. So `?` is refused,
-    /// like the other two, and `\?` is the way to a name that carries one.
+    /// `?` implements GitHub's filter dialect ("zero or one of the preceding
+    /// character") and never the shell-glob meaning ("any one character").
     #[test]
-    fn both_meanings_of_a_question_mark_are_named_and_neither_is_implemented() {
-        // The refusal quotes GitHub's meaning, so the author reading it learns
-        // what their pattern would have meant on the engine they copied it from.
+    fn question_mark_follows_github_dialect_and_not_shell_glob() {
         let workflow = GiteaWorkflow::parse(
             "on:\n  push:\n    branches:\n      - 'v1.?'\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
         )
-        .expect("the pattern parses; the validator judges it");
-        let error = workflow
+        .expect("parse");
+        workflow
             .validate_supported_triggers()
-            .expect_err("`?` is not this engine's, so it is refused rather than given a meaning")
-            .to_string();
-        for needle in [
-            "push.branches",
-            "v1.?",
-            "`?`",
-            "zero or one of the character before it",
-            "any one character",
-            "\\?",
-        ] {
-            assert!(error.contains(needle), "missing {needle:?}: {error}");
-        }
+            .expect("`v1.?` is valid in GitHub's filter dialect");
 
-        // And the matcher agrees with the refusal's promise: a `?` that never
-        // reaches the validator is the literal character, not either meaning.
-        assert!(match_glob("v1.?", "v1.?"), "the literal arm still matches");
+        assert!(match_glob("v1", "v1.?"), "`?` makes `.` optional");
+        assert!(match_glob("v1.", "v1.?"), "`?` matches one `.`");
         assert!(
             !match_glob("v1.0", "v1.?"),
-            "the shell-glob meaning is gone: `?` no longer stands for any one character"
+            "`?` does not stand for any one character"
         );
         assert!(
-            !match_glob("v1", "v1.?"),
-            "GitHub's meaning is not implemented either: `?` does not make `.` optional"
+            !match_glob("v1.?", "v1.?"),
+            "unescaped `?` is a quantifier, not a literal"
         );
         assert!(
             !match_path_pattern("releaseX/deploy.sh", "release?/**"),
-            "the wide direction that ran a job on an unnamed branch is closed"
+            "`release?/**` must never match `releaseX/deploy.sh`"
         );
     }
 
