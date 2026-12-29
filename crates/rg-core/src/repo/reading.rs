@@ -73,10 +73,6 @@ async fn if_it_is_at(directory: &Path, held: HeldDirectory) -> Result<Option<Hel
         .context("could not look at a repository directory")
 }
 
-fn is_missing(held: &io::Result<HeldDirectory>) -> bool {
-    matches!(held, Err(error) if error.kind() == io::ErrorKind::NotFound)
-}
-
 /// Repository `repo_id` with nobody who moves it, for as long as the lock is kept.
 async fn settled(repo_root: &Path, repo_id: i64) -> Result<OperationLock> {
     let shared = Subject::Repository(repo_id);
