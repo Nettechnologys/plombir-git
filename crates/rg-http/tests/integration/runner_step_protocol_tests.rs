@@ -8299,7 +8299,7 @@ jobs:
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base2,
         runner_id2,
@@ -8307,6 +8307,8 @@ jobs:
         &runner_token2,
         "legacy-dist",
         &staged,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -10487,7 +10489,7 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         seeded.runner_id,
@@ -10498,6 +10500,8 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
         &seeded.runner_token,
         "heavy",
         &staged1,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -10649,7 +10653,7 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         seeded.runner_id,
@@ -10660,6 +10664,8 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
         &seeded.runner_token,
         "heavy",
         &staged2,
+        None,
+        false,
     )
     .await
     .unwrap();

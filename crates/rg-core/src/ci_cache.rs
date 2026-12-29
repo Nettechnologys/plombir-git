@@ -1,7 +1,7 @@
 //! CI cache publication across the filesystem and its mutable metadata row.
 //!
 //! The HTTP runner route and the embedded runner both spool an archive beside
-//! `_ci_cache/<repo_id>/`, then hand it to [`publish_from_spool`]. The durable
+//! `_ci_cache/<repo_id>/`, then hand it to [`publish_cache_for_job`]. The durable
 //! recovery intent must exist before the same-directory rename makes the final
 //! request-private path visible: graceful rollback cannot run after `SIGKILL`,
 //! and row-driven retention has no other way to discover that path.
@@ -305,43 +305,7 @@ async fn refuse_over_budget(
 /// embedded runner both publish through this function, and a check that lived
 /// in the route alone let a job on the embedded runner store caches past every
 /// ceiling. A refusal drops `spool`, which deletes it.
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_from_spool(
-    db: &rg_db::DatabaseConnection,
-    repo_root: &Path,
-    repo_id: i64,
-    key_hash: &str,
-    spool: tempfile::TempPath,
-    size: i64,
-    sha256: &str,
-    limits: &crate::storage_quota::StorageLimits,
-) -> Result<rg_db::entities::ci_cache_entry::Model> {
-    publish_from_spool_with_meta(
-        db, repo_root, repo_id, key_hash, spool, size, sha256, limits, None,
-    )
-    .await
-}
-
-/// [`publish_from_spool`] storing optional protocol-12 scope/version/key metadata.
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_from_spool_with_meta(
-    db: &rg_db::DatabaseConnection,
-    repo_root: &Path,
-    repo_id: i64,
-    key_hash: &str,
-    spool: tempfile::TempPath,
-    size: i64,
-    sha256: &str,
-    limits: &crate::storage_quota::StorageLimits,
-    meta: Option<rg_db::ops::ci_retention_ops::CacheKeyMeta<'_>>,
-) -> Result<rg_db::entities::ci_cache_entry::Model> {
-    publish_cache_for_job(
-        db, repo_root, repo_id, key_hash, spool, size, sha256, limits, meta, None,
-    )
-    .await
-    .map(|(entry, _)| entry)
-}
-
+///
 /// Returns the winning entry and whether this call published it.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_cache_for_job(

@@ -172,7 +172,7 @@ impl Instance {
     async fn publish_cache(&self) -> anyhow::Result<ci_cache_entry::Model> {
         let mut spool = tempfile::NamedTempFile::new_in(&self.root).expect("spool");
         std::io::Write::write_all(&mut spool, BYTES).expect("fill the spool");
-        rg_core::ci_cache::publish_from_spool(
+        rg_core::ci_cache::publish_cache_for_job(
             &self.db,
             &self.root,
             self.repo_id,
@@ -181,8 +181,11 @@ impl Instance {
             BYTES.len() as i64,
             "digest",
             &StorageLimits::default(),
+            None,
+            None,
         )
         .await
+        .map(|(entry, _)| entry)
     }
 
     /// Have the row of that key name `archive`.
@@ -192,7 +195,7 @@ impl Instance {
                 .await
                 .expect("read the row of the cache")
                 .map(|entry| entry.file_path);
-        rg_db::ops::ci_retention_ops::replace_cache_entry(
+        rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
             &self.db,
             self.repo_id,
             REPLACED_KEY,
@@ -201,6 +204,8 @@ impl Instance {
             BYTES.len() as i64,
             Some("digest"),
             7,
+            None,
+            None,
         )
         .await
         .expect("write the row of the cache");
@@ -344,7 +349,7 @@ async fn a_cache_keeps_its_archive_until_its_commit_is_known() {
         let mut spool = tempfile::NamedTempFile::new_in(&instance.root).expect("spool");
         std::io::Write::write_all(&mut spool, BYTES).expect("fill the spool");
 
-        rg_core::ci_cache::publish_from_spool(
+        rg_core::ci_cache::publish_cache_for_job(
             &instance.db,
             &instance.root,
             instance.repo_id,
@@ -353,6 +358,8 @@ async fn a_cache_keeps_its_archive_until_its_commit_is_known() {
             BYTES.len() as i64,
             "digest",
             &StorageLimits::default(),
+            None,
+            None,
         )
         .await
         .expect_err("the commit failed");
@@ -364,7 +371,7 @@ async fn a_cache_keeps_its_archive_until_its_commit_is_known() {
         );
         instance.mend("ci_cache_entries").await;
         if row_is_there {
-            rg_db::ops::ci_retention_ops::replace_cache_entry(
+            rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
                 &instance.db,
                 instance.repo_id,
                 KEY,
@@ -373,6 +380,8 @@ async fn a_cache_keeps_its_archive_until_its_commit_is_known() {
                 BYTES.len() as i64,
                 Some("digest"),
                 7,
+                None,
+                None,
             )
             .await
             .expect("the row that had been committed");
@@ -932,7 +941,7 @@ async fn a_running_server_settles_what_a_lost_commit_left() {
                 let mut spool = tempfile::NamedTempFile::new_in(&instance.root).expect("spool");
                 std::io::Write::write_all(&mut spool, BYTES).expect("fill the spool");
                 (
-                    rg_core::ci_cache::publish_from_spool(
+                    rg_core::ci_cache::publish_cache_for_job(
                         &instance.db,
                         &instance.root,
                         instance.repo_id,
@@ -941,6 +950,8 @@ async fn a_running_server_settles_what_a_lost_commit_left() {
                         BYTES.len() as i64,
                         "digest",
                         &limits,
+                        None,
+                        None,
                     )
                     .await
                     .is_err(),

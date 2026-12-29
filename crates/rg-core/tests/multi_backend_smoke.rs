@@ -2349,7 +2349,7 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         let answers = futures::future::join_all((0..6).map(|job| {
             let before = before.clone();
             async move {
-                rg_db::ops::ci_retention_ops::replace_cache_entry(
+                rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
                     db,
                     repo_id,
                     "portable-cache-race",
@@ -2358,6 +2358,8 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
                     job,
                     Some(&format!("sha-{round}-{job}")),
                     7,
+                    None,
+                    None,
                 )
                 .await
                 .expect("a publication beside others of its key")
@@ -2375,7 +2377,7 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
     }
 
     let key = "portable-cache-eviction";
-    let old = rg_db::ops::ci_retention_ops::replace_cache_entry(
+    let old = rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         db,
         repo_id,
         key,
@@ -2384,10 +2386,12 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         3,
         Some("portable-old-sha"),
         7,
+        None,
+        None,
     )
     .await
     .expect("publish the initial portable cache entry");
-    let fresh = rg_db::ops::ci_retention_ops::replace_cache_entry(
+    let fresh = rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         db,
         repo_id,
         key,
@@ -2396,6 +2400,8 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         5,
         Some("portable-fresh-sha"),
         7,
+        None,
+        None,
     )
     .await
     .expect("replace the portable cache entry");
@@ -2464,7 +2470,7 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         "the exact expired publication was not deleted",
     );
 
-    rg_db::ops::ci_retention_ops::replace_cache_entry(
+    rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         db,
         repo_id,
         key,
@@ -2473,6 +2479,8 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         7,
         Some("portable-after-eviction-sha"),
         7,
+        None,
+        None,
     )
     .await
     .expect("recreate the cache entry after ordinary eviction");
@@ -2481,7 +2489,7 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         .await
         .expect("delete the portable cache repository");
     assert!(
-        rg_db::ops::ci_retention_ops::replace_cache_entry(
+        rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
             db,
             repo_id,
             key,
@@ -2490,6 +2498,8 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
             11,
             Some("portable-must-not-resurrect-sha"),
             7,
+            None,
+            None,
         )
         .await
         .is_err(),

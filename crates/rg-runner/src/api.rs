@@ -1934,7 +1934,7 @@ async fn artifact_refusal(step: &str, response: reqwest::Response) -> anyhow::Er
 /// The publish call below takes JSON metadata only — an artifact-sized request
 /// body is exactly what it exists to avoid — so the bytes travel here and only
 /// the resulting path travels there. Kept a separate call rather than folded
-/// into [`publish_artifact`] so each URL is one function, which is what
+/// into [`publish_artifact_with_options`] so each URL is one function, which is what
 /// `runner_route_coverage_tests` can hold against the route table.
 pub async fn stage_artifact(
     client: &reqwest::Client,
@@ -1983,39 +1983,16 @@ pub async fn stage_artifact(
 }
 
 /// Outcome of publishing one staged artifact on the server.
-pub(crate) struct PublishedArtifact {
-    pub(crate) id: i64,
-    pub(crate) warning: Option<String>,
+#[derive(Debug)]
+pub struct PublishedArtifact {
+    pub id: i64,
+    pub warning: Option<String>,
 }
 
 /// Publish the metadata row that names an already-staged archive, which is what
 /// makes the artifact appear on the pipeline.
-pub async fn publish_artifact(
-    client: &reqwest::Client,
-    server: &str,
-    runner_id: i64,
-    job: impl Into<ClaimedJob>,
-    token: &str,
-    name: &str,
-    staged_path: &str,
-) -> Result<()> {
-    publish_artifact_with_options(
-        client,
-        server,
-        runner_id,
-        job,
-        token,
-        name,
-        staged_path,
-        None,
-        false,
-    )
-    .await
-    .map(|_| ())
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn publish_artifact_with_options(
+pub async fn publish_artifact_with_options(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
@@ -2352,8 +2329,8 @@ mod tests {
 
     use super::{
         body_excerpt, error_chain, finish_job, finish_request, job_liveness, pack_cache_archive,
-        publish_artifact, report_end_within, send_heartbeat, stage_artifact, start_job,
-        trim_log_for_upload, unpack_archive_from_file, upload_log, upload_log_within,
+        publish_artifact_with_options, report_end_within, send_heartbeat, stage_artifact,
+        start_job, trim_log_for_upload, unpack_archive_from_file, upload_log, upload_log_within,
         AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness, JobStart, FINISH_JOB_TIMEOUT,
         LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
     };
@@ -2587,7 +2564,18 @@ mod tests {
         ] {
             let server = spawn_fake_server(status, of_a_proxy).await;
             let staged = stage_artifact(&client, &server.url, 1, job, "t", &archive).await;
-            let published = publish_artifact(&client, &server.url, 1, job, "t", "a", "p").await;
+            let published = publish_artifact_with_options(
+                &client,
+                &server.url,
+                1,
+                job,
+                "t",
+                "a",
+                "p",
+                None,
+                false,
+            )
+            .await;
             for refused in [staged.unwrap_err(), published.unwrap_err()] {
                 assert_eq!(refused.is::<AnsweredTooLarge>(), too_large, "{refused:#}");
                 let said = refused.to_string();

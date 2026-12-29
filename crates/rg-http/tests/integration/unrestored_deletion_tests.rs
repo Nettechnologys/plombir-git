@@ -184,7 +184,7 @@ async fn expired_cache(db: &rg_db::DatabaseConnection, root: &Path) -> PathBuf {
         .expect("create the repository");
     let mut spool = tempfile::NamedTempFile::new_in(root).expect("spool");
     std::io::Write::write_all(&mut spool, ARCHIVE).expect("fill the spool");
-    let entry = rg_core::ci_cache::publish_from_spool(
+    let (entry, _) = rg_core::ci_cache::publish_cache_for_job(
         db,
         root,
         repo.id,
@@ -193,6 +193,8 @@ async fn expired_cache(db: &rg_db::DatabaseConnection, root: &Path) -> PathBuf {
         ARCHIVE.len() as i64,
         "digest",
         &rg_core::storage_quota::StorageLimits::default(),
+        None,
+        None,
     )
     .await
     .expect("publish the cache");

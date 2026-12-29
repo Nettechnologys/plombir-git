@@ -216,7 +216,7 @@ const ROUTE_EXPECTATIONS: [RouteExpectation; 18] = [
         route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts/staging",
     },
     RouteExpectation {
-        probe: "publish_artifact",
+        probe: "publish_artifact_with_options",
         method: "POST",
         route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts",
     },
@@ -594,9 +594,9 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
         .await,
     );
     record_probe(
-        "publish_artifact",
-        probe(&recorder, "publish_artifact", async {
-            rg_runner::api::publish_artifact(
+        "publish_artifact_with_options",
+        probe(&recorder, "publish_artifact_with_options", async {
+            rg_runner::api::publish_artifact_with_options(
                 &client,
                 &base,
                 runner_id,
@@ -604,6 +604,8 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 token,
                 "probe.tar",
                 artifact.to_string_lossy().as_ref(),
+                None,
+                false,
             )
             .await
         })
