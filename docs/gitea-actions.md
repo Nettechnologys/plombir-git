@@ -325,14 +325,19 @@ jobs:
 - **Activity types.** GitHub defines seven `release` types: `published`,
   `unpublished`, `created`, `edited`, `deleted`, `prereleased` and `released`.
   Plombir Git accepts bare `on: release` and any non-empty subset of
-  `published`, `created`, `released` and `prereleased`, firing at most once per
+  `published`, `created`, `released` and `prereleased`, firing once per
   publication:
   - direct non-prerelease publish matches `published`, `created` and `released`;
   - direct pre-release publish matches `published`, `created` and `prereleased`;
   - draft → published (non-prerelease) matches `published` and `released`;
   - draft → published (pre-release) matches `published` only.
-  `unpublished`, `edited` and `deleted` are refused by name, and ref/path filter
-  keys (`branches`, `tags`, `paths`) are refused under `release:`.
+  Unpublishing a release back to draft (`is_draft: true`) and publishing it
+  again (`is_draft: false`) triggers `on: release` again, as on GitHub.
+  Each matched workflow sees `github.event.action` (and `event.json`'s `action`)
+  set to the first type in its `types:` list that matched — or `published` for
+  bare `on: release`. `unpublished`, `edited` and `deleted` are refused by name,
+  and ref/path filter keys (`branches`, `tags`, `paths`) are refused under
+  `release:`.
 - **Commit, ref, permissions and secrets.** The workflow is read from the commit
   the release's tag points to (peeling annotated tags to their commit), with
   `GITHUB_SHA` set to that commit and `GITHUB_REF` set to `refs/tags/<tag>`.
@@ -521,9 +526,15 @@ misspelling, or `types:` on a trigger that does not accept it — is refused wit
 the supported keys listed.
 
 `pull_request` also accepts `types:` (a string or non-empty list) choosing any
-subset of `opened`, `synchronize` and `reopened` — the three defaults. When
-narrowed (for example `types: [opened, reopened]`), the omitted activity types
-do not trigger the workflow. Other GitHub PR activity types (`closed`,
+subset of `opened`, `synchronize`, `reopened` and `ready_for_review`. When
+`types:` is omitted, the default set is `opened`, `synchronize` and `reopened`
+— `ready_for_review` (emitted when a draft PR is marked ready for review) runs
+only when opted into via `types:`, matching GitHub. When narrowed (for example
+`types: [opened, reopened]`), the omitted activity types do not trigger the
+workflow; note that if branch protection requires status checks on the target
+branch and a workflow omits `synchronize` (or `opened`), new commits (or newly
+opened PRs) will produce no pipeline and block merging until a matching check
+succeeds, just as on GitHub. Other GitHub PR activity types (`closed`,
 `labeled`, `edited`, etc.) are refused by name.
 
 Patterns follow GitHub's Filter Pattern Cheat Sheet, on refs and on paths alike,
@@ -1781,7 +1792,7 @@ contexts.
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
 | `runner.os` | `${RUNNER_OS}` — `Linux` (including inside Linux containers), `macOS`, or `Windows`. |
-| `github.event.action` | `${CI_EVENT_ACTION}` — activity type (`opened`, `synchronize`, `reopened`, `published`, …); empty when the event has none. |
+| `github.event.action` | `${CI_EVENT_ACTION}` — activity type (`opened`, `synchronize`, `reopened`, `ready_for_review`, `published`, …); empty when the event has none. |
 | `github.event.repository.full_name` | `${CI_EVENT_REPO_FULL_NAME}` — `<owner>/<name>` of the repository. |
 | `github.event.pull_request.number` | `${CI_EVENT_PR_NUMBER}` — PR number (numeric in `if:` conditions). |
 | `github.event.pull_request.title` | `${CI_EVENT_PR_TITLE}` — PR title (passed as data, never shell code). |
@@ -1817,13 +1828,18 @@ each where it names it. A script's own `$MATRIX_DB` is the secret there, in the
 steps that name it, and nothing when nobody has set the secret.
 
 **`$GITHUB_EVENT_PATH`** points to `event.json` in the job's step directory on
-both the embedded runner and `plombir-git-runner`. It carries the exact same
-fields shown in the `github.event.*` rows above (`action`, `repository`,
-`pull_request`, `head_commit`, `before`, `after`, `ref`, `release`, `schedule`,
-`inputs`), with untrusted strings passed strictly as data (never raw shell code)
-and `pull_request.head.repo` set to `null` for private or deleted forks. Any
-other `github.event.*` expression outside that table is refused by name when
-the workflow is read.
+both the embedded runner and `plombir-git-runner` (protocol 13+). It carries
+the exact same fields shown in the `github.event.*` rows above (`action`,
+`repository`, `pull_request`, `head_commit`, `before`, `after`, `ref`,
+`release`, `schedule`, `inputs`), with untrusted strings passed strictly as
+data (never raw shell code) and `pull_request.head.repo` set to `null` for
+private or deleted forks. External runners below protocol 13 are refused
+(`426 Upgrade Required`) only for jobs whose runner-evaluated step or action
+conditions reference a new `github.event.*` field; steps that only read
+`${{ github.event.* }}` in `run:` or `env:` continue to run via server-supplied
+`CI_EVENT_*`, while `$GITHUB_EVENT_PATH` on those older runners stays `{}` as
+before. Any other `github.event.*` expression outside that table is refused by
+name when the workflow is read.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see
 [Outputs](#outputs).
