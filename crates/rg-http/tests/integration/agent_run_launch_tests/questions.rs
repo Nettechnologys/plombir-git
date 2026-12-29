@@ -1636,6 +1636,32 @@ async fn a_job_gets_no_credentials_after_the_repository_leaves_the_allow_list() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_token_cannot_be_stored_after_the_repository_leaves_the_allow_list() {
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    f.answer_with("yes").await;
+    let run = f.last_run().await;
+    let attempt = f.attempts(run.id).await.pop().unwrap();
+    let pipeline = f.pipeline(attempt.pipeline_id.unwrap()).await;
+    let credentials = rg_core::agent::job::job_credentials(
+        &f.db,
+        true,
+        &f.state.encryption_key,
+        Some(&f.base),
+        &pipeline,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    f.save_profile(|p| p.repository_ids = vec![f.other_repo_id])
+        .await;
+    let stored = rg_core::agent::job::store_token(&f.db, &credentials.token).await;
+    assert!(stored.is_err());
+    assert_eq!(f.last_run().await.status, run.status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recording_the_same_pull_request_again_keeps_it() {
     use sea_orm::ConnectionTrait as _;
     let f = fixture().await;
