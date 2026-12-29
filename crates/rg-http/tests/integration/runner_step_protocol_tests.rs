@@ -6999,15 +6999,7 @@ jobs:
           test -n "${{ steps.dl_sarif.outputs.download-path }}"
 "#;
     for runner in RUNNERS {
-        let ran = run_within_options(
-            Default::default(),
-            true,
-            runner,
-            &[],
-            workflow,
-            Started::Push,
-        )
-        .await;
+        let ran = run_on(runner, workflow).await;
         assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
         let build_log = ran.log("build");
         assert!(
@@ -7169,15 +7161,7 @@ jobs:
           echo "latest [$(cat latest/a.txt)]"
 "#;
     for runner in RUNNERS {
-        let ran = run_within_options(
-            Default::default(),
-            true,
-            runner,
-            &[],
-            workflow,
-            Started::Push,
-        )
-        .await;
+        let ran = run_on(runner, workflow).await;
         assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
         let first_log = ran.log("first_owner");
         assert!(
@@ -7447,9 +7431,17 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
 
     // Settle earlier jobs so poll picks job_b.
     for done in [job_a, job_b_prev] {
-        rg_db::ops::pipeline_ops::update_job_result(&db, done, "success", Some(0), None, None, None)
-            .await
-            .unwrap();
+        rg_db::ops::pipeline_ops::update_job_result(
+            &db,
+            done,
+            "success",
+            Some(0),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     }
     let job_b = job(&db, stage_b.id, "consume-b", &["echo c"]).await;
     let polled = poll(&base, &seeded, Some("11")).await;
