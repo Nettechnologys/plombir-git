@@ -296,37 +296,34 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
                 .join("\n")
         }
         DatabaseBackend::MySql => {
-            let rows = db
-                .query_all(Statement::from_sql_and_values(
-                    backend,
-                    "EXPLAIN \
-                     SELECT id FROM ci_cache_entries \
-                     WHERE repo_id = ? AND scope_hash = ? AND version_hash = ? \
-                       AND cache_key_exact >= ? AND cache_key_exact < ? \
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    [
-                        repo.id.into(),
-                        scope_main.clone().into(),
-                        ver_cargo.clone().into(),
-                        b"Linux-cargo-".to_vec().into(),
-                        b"Linux-cargo.".to_vec().into(),
-                    ],
-                ))
+            use rg_db::sea_orm::sqlx::{raw_sql, Row as _};
+            let sql = format!(
+                "EXPLAIN FORMAT=TRADITIONAL \
+                 SELECT id FROM ci_cache_entries \
+                 WHERE repo_id = {} AND scope_hash = '{scope_main}' AND version_hash = '{ver_cargo}' \
+                   AND cache_key_exact >= _binary'Linux-cargo-' AND cache_key_exact < _binary'Linux-cargo.' \
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                repo.id
+            );
+            let rows = raw_sql(&sql)
+                .fetch_all(db.get_mysql_connection_pool())
                 .await
                 .unwrap();
             rows.iter()
                 .map(|row| {
-                    let key = row
-                        .try_get::<Option<String>>("", "key")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    let possible = row
-                        .try_get::<Option<String>>("", "possible_keys")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    format!("key={key} possible_keys={possible}")
+                    let col = |name: &str| {
+                        row.try_get_unchecked::<Option<String>, _>(name)
+                            .unwrap_or(None)
+                            .unwrap_or_else(|| "NULL".into())
+                    };
+                    format!(
+                        "type={} key={} key_len={} possible_keys={} extra={}",
+                        col("type"),
+                        col("key"),
+                        col("key_len"),
+                        col("possible_keys"),
+                        col("Extra"),
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
