@@ -5992,6 +5992,43 @@ mod tests {
         assert_eq!(res3.exit_code, 0, "{}", res3.log);
         assert_eq!(res3.steps[2].outcome, StepOutcome::Success, "{}", res3.log);
         assert!(res3.steps[2].log.contains("BRACKET_OK"), "{}", res3.log);
+
+        // 4. A normal user step (not synthetic `Outputs of ...`) reading another
+        // step's 640 KiB outputs in `env:` and writing 640 KiB of its own must
+        // NOT release the earlier step's outputs — total 1.28 MiB hits the 1 MiB
+        // budget.
+        let mut p_lines = Vec::new();
+        let mut u_lines = Vec::new();
+        let mut u_env = BTreeMap::new();
+        for i in 0..8 {
+            p_lines.push(format!(
+                "head -c 80000 /dev/zero | tr '\\0' a | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\""
+            ));
+            u_env.insert(
+                format!("PLOMBIR_GIT_ACTION_OUTPUT_{i}"),
+                format!("${{{{ steps.big_src.outputs.p{i} }}}}"),
+            );
+            u_lines.push(format!(
+                "printf 'q{i}=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_{i}\" >> \"$GITHUB_OUTPUT\""
+            ));
+        }
+        let big_src = with_id(step("BigSrc", &p_lines.join("\n")), "big_src");
+        let mut user_fwd = with_id(step("UserCopy", &u_lines.join("\n")), "user_copy");
+        user_fwd.env = u_env;
+        let (res4, _root) = run_with(
+            &[big_src, user_fwd],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_ne!(res4.exit_code, 0, "{}", res4.log);
+        assert_eq!(res4.steps[1].outcome, StepOutcome::Failure);
+        assert!(
+            res4.steps[1].log.contains("takes the job's outputs past"),
+            "{}",
+            res4.steps[1].log
+        );
     }
 
     /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,

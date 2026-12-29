@@ -26148,6 +26148,8 @@ jobs:
             ("PATH".into(), path_env),
             ("GITHUB_EVENT_NAME".into(), "push".into()),
         ];
+        let mut cond_ctx = std::collections::BTreeMap::new();
+        cond_ctx.insert("github.event_name".to_string(), "push".to_string());
         let mask = rg_core::auth::log_mask::LogMask::new(&[]);
         let run = rg_process::ci_steps::run_job_steps(
             steps,
@@ -26156,7 +26158,7 @@ jobs:
             None,
             None,
             &mask,
-            &std::collections::BTreeMap::new(),
+            &cond_ctx,
             &std::collections::BTreeMap::new(),
             None,
             rg_process::ci_steps::JobSupport::default(),
