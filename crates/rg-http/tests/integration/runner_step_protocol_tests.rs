@@ -6953,245 +6953,253 @@ async fn an_old_runner_gives_the_address_of_a_job_that_succeeded() {
     }
 }
 
-/// Review 301 (#6): expanded composite and JS `pre` + `continue-on-error` steps
-/// respect runner protocol gates: a JS `Outputs of ...` step forwarding
-/// `${{ steps.<main>.outputs.<name> }}` in `env:` requires `TEXT_OUTPUTS_PROTOCOL`
-/// (8), while composite status-scoped conditions (`always() && steps.__step1...`)
-/// stay readable on protocol 9 and execute end-to-end through the real external
-/// runner (`rg-runner`).
+/// Review 301 (#6) + Review 309 (#8.1): real `rg_ci::CiEngine` expansion
+/// (`expand_actions` + `to_ci_config`) of composite and JS `pre` +
+/// `continue-on-error` workflows respects runner protocol gates (`protocol 7`
+/// -> 426, `protocol 8` -> 200 for JS output forwarding, `protocol 9` -> 200
+/// for composite status-scoped conditions) and executes end-to-end through the
+/// real external runner (`rg-runner`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
-    let (base, db) = spawn_test_app_with_db().await;
-    let seeded = seed(&base, &db, "coe-proto").await;
+    use rg_db::entities::pipeline_job;
+    use sea_orm::EntityTrait;
 
-    // Job 1: JS action with `pre` + `continue-on-error: true` forwarding an output
-    // through `Outputs of ...` in `env:`.
-    let js_job_id = job(&db, seeded.stage_id, "js-coe", &[]).await;
-    let js_steps = serde_json::json!([
-        {
-            "name": "Set up acme/js@v1",
-            "id": "__step1",
-            "run": "echo ok",
-            "shell": "sh",
-        },
-        {
-            "name": "Pre acme/js@v1",
-            "id": "__step2",
-            "run": "",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (always())",
-            "action": {
-                "files": { "kind": "workspace", "path": ".github/actions/js" },
-                "repository": "",
-                "git_ref": "",
-                "using": "node20",
-                "entry": "pre.js",
-                "state": "js",
-            },
-        },
-        {
-            "name": "acme/js@v1",
-            "id": "__step3",
-            "run": "",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && steps.__step2.outcome != 'failure' && !cancelled()",
-            "action": {
-                "files": { "kind": "workspace", "path": ".github/actions/js" },
-                "repository": "",
-                "git_ref": "",
-                "using": "node20",
-                "entry": "main.js",
-                "state": "js",
-            },
-        },
-        {
-            "name": "Outputs of acme/js@v1",
-            "id": "js",
-            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0|$PLOMBIR_GIT_ACTION_OUTCOME_1\" in *failure*) exit 1 ;; esac",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success'",
-            "env": {
-                "PLOMBIR_GIT_ACTION_MAIN_OUTCOME": "${{ steps.__step3.outcome }}",
-                "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.__step3.outputs.val }}",
-                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
-                "PLOMBIR_GIT_ACTION_OUTCOME_1": "${{ steps.__step3.outcome }}",
-            },
-        },
-    ]);
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        js_job_id,
-        &js_steps.to_string(),
-        &[
-            "Set up acme/js@v1".to_string(),
-            "Pre acme/js@v1".to_string(),
-            "acme/js@v1".to_string(),
-            "Outputs of acme/js@v1".to_string(),
-        ],
-    )
+    let (db, dir) = crate::common::setup_test_db().await;
+    // Give the external runner its own workspace ids, as in run_within.
+    db.execute_unprepared(&format!(
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('pipeline_jobs', {})",
+        3_000_000 + i64::from(std::process::id()) * 10
+    ))
     .await
     .unwrap();
-
-    // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 because `Outputs` puts
-    // `steps.__step3.outputs.val` in `env:`.
-    let old = poll(
-        &base,
-        &seeded,
-        Some(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()),
-    )
-    .await;
-    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
-
-    // Protocol 8+ can claim the job.
-    let ok = poll(
-        &base,
-        &seeded,
-        Some(&rg_core::ci::TEXT_OUTPUTS_PROTOCOL.to_string()),
-    )
-    .await;
-    assert_eq!(ok.status(), StatusCode::OK);
-    let body = ok.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(body["job_id"].as_i64(), Some(js_job_id));
-
-    // Job 2: composite action with action-scoped status conditions and outcome check.
-    let comp_steps = serde_json::json!([
-        {
-            "name": "Set up ./comp",
-            "id": "__step1",
-            "run": "echo setup",
-            "shell": "sh",
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
         },
-        {
-            "name": "./comp / fail",
-            "id": "__step2",
-            "run": "exit 1",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (!cancelled())",
-        },
-        {
-            "name": "./comp / on-fail",
-            "id": "__step3",
-            "run": "echo caught",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (((steps.__step2.outcome == 'failure') && !cancelled()))",
-        },
-        {
-            "name": "Outputs of ./comp",
-            "id": "comp",
-            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0\" in *failure*) exit 1 ;; esac",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success'",
-            "env": {
-                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
-            },
-        },
-        {
-            "name": "Check",
-            "run": "echo \"out=${{ steps.comp.outcome }}/${{ steps.comp.conclusion }}\"",
-            "shell": "sh",
-        },
-    ]);
-    let comp_names = [
-        "Set up ./comp".to_string(),
-        "./comp / fail".to_string(),
-        "./comp / on-fail".to_string(),
-        "Outputs of ./comp".to_string(),
-        "Check".to_string(),
-    ];
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    // Protocol 9 runner accepts the composite job without 426.
-    let proto9_job_id = job(&db, seeded.stage_id, "comp-coe-p9", &[]).await;
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        proto9_job_id,
-        &comp_steps.to_string(),
-        &comp_names,
-    )
-    .await
-    .unwrap();
-    let claimed = poll(&base, &seeded, Some("9")).await;
-    assert_eq!(claimed.status(), StatusCode::OK);
-    let body = claimed.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(body["job_id"].as_i64(), Some(proto9_job_id));
-
-    // Job 3: real external runner executes the expanded composite steps end-to-end
-    // on a real initialized repository and reports per-step outcomes/conclusions
-    // and logs back to the server.
+    let (owner_token, _) = register_full(&base, "coe-proto", "coe-proto@example.test").await;
     let client = reqwest::Client::new();
     let created = client
         .post(format!("{base}/api/v1/repos"))
-        .bearer_auth(&seeded.owner_token)
-        .json(&serde_json::json!({"name": "coe-run", "auto_init": true, "readme": "default"}))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "name": "coe", "is_private": true }))
         .send()
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
-    let run_repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
-    let sha = client
-        .get(format!("{base}/api/v1/repos/{}/coe-run/log", seeded.owner))
-        .bearer_auth(&seeded.owner_token)
-        .send()
-        .await
-        .unwrap()
-        .json::<serde_json::Value>()
-        .await
-        .unwrap()["commits"][0]["sha"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let run_pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+
+    // Commit real local JS + composite actions and one workflow so `CiEngine`
+    // itself runs `expand_actions` + `to_ci_config` and writes the jobs.
+    let js_action = "\
+outputs:
+  val:
+    description: result
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+";
+    let comp_action = "\
+runs:
+  using: composite
+  steps:
+    - name: fail
+      shell: sh
+      run: exit 1
+    - name: on-fail
+      shell: sh
+      if: failure()
+      run: echo caught
+";
+    let workflow = "\
+on: workflow_dispatch
+jobs:
+  js-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo \"val=${{ steps.js.outputs.val }}\"
+  comp-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - id: comp
+        uses: ./.github/actions/comp
+        continue-on-error: true
+      - name: Check
+        run: echo \"out=${{ steps.comp.outcome }}/${{ steps.comp.conclusion }}\"
+  builtin-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/upload
+        continue-on-error: true
+";
+    let upload = "runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pkg
+        path: out.txt
+";
+    for (path, content) in [
+        (".github/actions/upload/action.yml", upload),
+        (".github/actions/js/action.yml", js_action),
+        (".github/actions/js/pre.js", "console.log('pre');\n"),
+        (".github/actions/js/main.js", "console.log('main');\n"),
+        (".github/actions/comp/action.yml", comp_action),
+        (".gitea/workflows/ci.yml", workflow),
+    ] {
+        let res = client
+            .post(format!("{base}/api/v1/repos/coe-proto/coe/contents/{path}"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({
+                "branch": "main",
+                "content": content,
+                "message": format!("add {path}"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{path}: {}", res.status());
+    }
+
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
-        run_repo_id,
-        &sha,
-        "refs/heads/main",
-        "push",
+        None,
+        repo_id,
+        "coe-proto-runner",
+        r#"["ubuntu-latest"]"#,
+        None,
+        None,
         None,
     )
     .await
     .unwrap();
-    let run_stage = rg_db::ops::pipeline_ops::create_stage(&db, run_pipeline.id, "build", 0)
+    let poll_proto = |protocol: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = runner_token.clone();
+        let runner_id = runner.id;
+        let proto = protocol.to_string();
+        async move {
+            client
+                .get(format!(
+                    "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=10"
+                ))
+                .bearer_auth(token)
+                .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, proto)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Put the three calls in the same stage so none waits on another workflow.
+    let dispatched = client
+        .post(format!("{base}/api/v1/repos/coe-proto/coe/pipelines"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "ref": "main" }))
+        .send()
         .await
         .unwrap();
-    let created_comp_id = job(&db, run_stage.id, "comp-coe-run", &[]).await;
-    let comp_job_id = 3_000_000 + i64::from(std::process::id());
+    assert_eq!(dispatched.status(), StatusCode::CREATED);
+    let jobs = pipeline_job::Entity::find().all(&db).await.unwrap();
+    let js_job = jobs
+        .iter()
+        .find(|j| j.name.ends_with("js-coe"))
+        .expect("expanded js-coe job");
+    let comp_job = jobs
+        .iter()
+        .find(|j| j.name.ends_with("comp-coe"))
+        .expect("expanded comp-coe job");
+
+    let builtin = jobs
+        .iter()
+        .find(|j| j.name.ends_with("builtin-coe"))
+        .unwrap();
+    assert_eq!(js_job.stage_id, builtin.stage_id);
+    assert_eq!(comp_job.stage_id, builtin.stage_id);
+    assert_eq!(builtin.status, "pending", "{:?}", builtin.log);
+    // Poll each job separately to check its minimum protocol.
     db.execute_unprepared(&format!(
-        "UPDATE pipeline_jobs SET id = {comp_job_id} WHERE id = {created_comp_id}"
+        "UPDATE pipeline_jobs SET status = 'manual' WHERE id IN ({}, {})",
+        comp_job.id, js_job.id
     ))
     .await
     .unwrap();
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        comp_job_id,
-        &comp_steps.to_string(),
-        &comp_names,
-    )
+
+    for protocol in ["9", "10", "11", "12"] {
+        let response = poll_proto(protocol).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "{protocol}"
+        );
+        assert!(response.text().await.unwrap().contains("13"));
+    }
+    let response = poll_proto("13").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], builtin.id);
+    assert_eq!(body["actions"][0]["continue_on_error"], true);
+    serde_json::from_value::<rg_runner::api::PollJobResponse>(body).unwrap();
+
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        js_job.id
+    ))
     .await
     .unwrap();
-    let (run_runner, run_runner_token) = rg_db::ops::runner_ops::register_runner(
-        &db,
-        None,
-        run_repo_id,
-        "coe-run-runner",
-        "[]",
-        None,
-        None,
-        None,
-    )
+    // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 on real expanded JS job.
+    let old = poll_proto(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()).await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+
+    // Protocol 8+ can claim the real expanded JS job.
+    let ok = poll_proto(&rg_core::ci::TEXT_OUTPUTS_PROTOCOL.to_string()).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = ok.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(js_job.id));
+
+    // Restore `comp-coe` to pending: protocol 9 accepts it without 426.
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        comp_job.id
+    ))
     .await
     .unwrap();
+    let claimed_p9 = poll_proto("9").await;
+    assert_eq!(claimed_p9.status(), StatusCode::OK);
+    let body_p9 = claimed_p9.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body_p9["job_id"].as_i64(), Some(comp_job.id));
+
+    // Run the same composite end-to-end through the external runner.
+    let run_job_id = comp_job.id;
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending', runner_id = NULL, started_at = NULL WHERE id = {run_job_id}"
+    )).await.unwrap();
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
         reqwest::Client::new(),
         base.clone(),
-        run_runner.id,
-        run_runner_token,
+        runner.id,
+        runner_token,
         rg_runner::JobLimits::default(),
         async {
             drop(stopped.await);
@@ -7201,7 +7209,7 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let finished_job = loop {
-        let current = rg_db::ops::pipeline_ops::get_job(&db, comp_job_id)
+        let current = rg_db::ops::pipeline_ops::get_job(&db, run_job_id)
             .await
             .unwrap()
             .unwrap();
@@ -7224,7 +7232,7 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
     assert_eq!(finished_job.status, "success", "{:?}", finished_job.log);
     let mut rows = Vec::new();
     for number in 1..=5 {
-        let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, comp_job_id, number)
+        let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, run_job_id, number)
             .await
             .unwrap()
             .unwrap();

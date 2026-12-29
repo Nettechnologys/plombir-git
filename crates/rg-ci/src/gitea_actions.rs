@@ -1607,6 +1607,11 @@ pub struct GiteaStep {
     /// Node, in place of `run:`.
     #[serde(skip)]
     pub(crate) action: Option<rg_process::ci_steps::ActionStep>,
+
+    /// Never in a workflow: set on a built-in action step inside a composite
+    /// action whose caller set `continue-on-error: true`.
+    #[serde(skip)]
+    pub(crate) absorbed_error: bool,
 }
 
 /// The secrets `text` names: every `secrets.<name>` in it, read the way
@@ -1648,6 +1653,7 @@ pub(crate) fn secrets_named_by_step(step: &GiteaStep, names: &mut BTreeSet<Strin
         with,
         granted_secrets: _,
         action: _,
+        absorbed_error: _,
     } = step;
     for text in [name, uses, run, shell, working_directory, condition]
         .into_iter()
@@ -5610,6 +5616,7 @@ impl GiteaWorkflow {
                 after: steps.len(),
                 id: step.id.clone(),
                 uses: step.uses.clone().unwrap_or_default(),
+                continue_on_error: step.absorbed_error,
             };
             let of_a_variant = step
                 .condition

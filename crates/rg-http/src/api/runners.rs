@@ -1572,6 +1572,7 @@ enum Lacking {
     Expressions,
     Artifacts,
     Caches,
+    BuiltInContinueOnError,
 }
 
 impl Lacking {
@@ -1587,6 +1588,15 @@ impl Lacking {
             Self::Expressions => expressions_protocol_refusal(runner_id, job),
             Self::Artifacts => artifacts_protocol_refusal(runner_id, job),
             Self::Caches => caches_protocol_refusal(runner_id, job),
+            Self::BuiltInContinueOnError => (
+                StatusCode::UPGRADE_REQUIRED,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "job #{} ({}) uses continue-on-error on a built-in action. Upgrade plombir-git-runner to protocol {} or later.",
+                        job.id, job.name, rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
+                    ),
+                })),
+            ).into_response(),
         }
     }
 
@@ -1597,6 +1607,10 @@ impl Lacking {
             Self::TextOutputs => Some((
                 "puts an output of a step or of a needed job into `env:` or `working-directory`",
                 rg_core::ci::TEXT_OUTPUTS_PROTOCOL,
+            )),
+            Self::BuiltInContinueOnError => Some((
+                "uses continue-on-error on a built-in action",
+                rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL,
             )),
             Self::Expressions => Some((
                 "has an `if:` of a step, or an expression, that older runners do not know",
@@ -1630,7 +1644,7 @@ fn lacking(
     protocol: u32,
     agent_jobs: &std::collections::HashSet<i64>,
 ) -> Option<Lacking> {
-    if protocol >= rg_core::ci::CACHES_PROTOCOL {
+    if protocol >= rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL {
         return None;
     }
     if !confines_egress(protocol) && agent_jobs.contains(&job.id) {
@@ -1639,8 +1653,18 @@ fn lacking(
     if protocol < rg_core::ci::STEPS_PROTOCOL && job.steps.is_some() {
         return Some(Lacking::Steps);
     }
-    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
     let context: StoredJobContext = stored(job.job_context.as_deref());
+    if context
+        .actions
+        .iter()
+        .any(|action| action["continue_on_error"] == true)
+    {
+        return Some(Lacking::BuiltInContinueOnError);
+    }
+    if protocol >= rg_core::ci::CACHES_PROTOCOL {
+        return None;
+    }
+    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
     let names_a_secret = context
         .secrets
         .iter()
@@ -5790,3 +5814,6 @@ mod cache_upload_staging_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod action_baseline;

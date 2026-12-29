@@ -1458,30 +1458,44 @@ What `action.yml` (or `action.yaml`) may say:
   strings, as on GitHub.
 
 `continue-on-error: true` on the calling step of a composite or JavaScript
-action lets the job continue when the action fails. Inside a composite action,
-status functions (`success()`, `failure()`, `always()`, `!cancelled()`) read
-the status of the composite action itself (not the outer job), as in GitHub's
-runner: after a failing inner step, later steps without a status function or
-with `success()` are skipped, while steps with `failure()`, `always()`, or
-`!cancelled()` still run, and the same rule holds for nested composite actions.
-Outputs declared by the action are still evaluated after its steps finish —
-even when an inner step failed — and `steps.<id>.outcome` is `failure` while
-`steps.<id>.conclusion` is `success` under `continue-on-error: true` (or
-`failure` without it). For a JavaScript action with `pre` under
+action lets the job continue when the action fails. Inside a composite action
+called under `continue-on-error: true`, status functions (`success()`,
+`failure()`, `always()`, `!cancelled()`) read the status of the composite
+action itself (not the outer job), as in GitHub's runner: after a failing inner
+step, later steps without a status function or with `success()` are skipped,
+while steps with `failure()`, `always()`, or `!cancelled()` still run, and the
+same rule holds for nested composite actions. Outputs declared by the action
+are still evaluated after its steps finish — even when an inner step failed —
+and `steps.<id>.outcome` is `failure` while `steps.<id>.conclusion` is
+`success`. Without `continue-on-error: true` in the call chain, composite
+actions keep their original expansion (the calling step's `if:` is combined
+directly with each inner step's `if:`; if the calling `if:` reads an `env.*`
+variable that an earlier inner step mutates via `$GITHUB_ENV`, later steps
+re-evaluate that `env.*`). For a JavaScript action with `pre` under
 `continue-on-error: true`, a failing `pre` skips `main`, still runs `post` (to
 clean up after `pre`, matching GitHub), and records `steps.<id>.outcome` as
-`failure` and `conclusion` as `success`. (One difference from GitHub's runner:
-GitHub runs `pre` in a separate pre-job phase without a step id, so under
-`continue-on-error: true` a failing `pre` there still lets `main` run; here
-`pre` runs inline immediately before `main` and stops `main` on failure.)
+`failure` and `conclusion` as `success`. (Two differences from GitHub's runner
+stem from running `pre` inline rather than in a separate pre-job phase: under
+`continue-on-error: true` a failing `pre` stops `main` here whereas GitHub lets
+`main` run, and when an action without `pre` precedes one with `pre` their
+`post` steps run in reverse order of entry rather than running the `pre`-bearing
+action's `post` last.)
 
 Built-in actions (`actions/checkout`, `actions/cache`, `actions/upload-artifact`)
 inside a composite action keep their normal semantics whenever neither the
 calling step nor the inner step asks to run after a job failure — including
 when the calling step sets `continue-on-error: true` (a failing earlier step
-inside the composite action skips later built-in cache/artifact steps). If the
-calling or inner `if:` asks a built-in action to run after a job failure
-(`always()`, `failure()`, `!cancelled()`), the workflow is refused by name.
+inside the composite action skips later built-in cache/artifact steps, and a
+runtime failure of `actions/cache` or `actions/upload-artifact` stops later
+normal steps of the action and marks the action's `outcome` as `failure`
+without failing the outer job). If the calling or inner `if:` asks a built-in
+action to run after a job failure (`always()`, `failure()`, `!cancelled()`),
+the workflow is refused by name.
+
+A job with a built-in action that inherits `continue-on-error: true` requires
+runner protocol 13. Older runners pass over that job and receive HTTP 426
+if there is no compatible job to take. Shell-only composites and built-in
+actions without this flag retain their previous protocol requirements.
 
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
@@ -1518,12 +1532,19 @@ fails the step.
 6; an older runner is not handed such a job (`426`, naming the job), and the
 job waits for one that is.
 
-The calling step's `id` belongs to a final step that evaluates the action's
-`outputs` and reflects whether any inner step failed: if the calling step was
-skipped, `steps.<id>.outcome` is `skipped`; if the action ran and an inner step
-failed, outputs are still written and `steps.<id>.outcome` is `failure` (with
-`conclusion` `success` under `continue-on-error: true`, or `failure` without
-it), matching GitHub.
+The calling step's `id` belongs to the final step that evaluates the action's
+`outputs`. An observer with `if: always()` sees the following when an inner
+step fails and the call has no explicit `if:`.
+
+| Calling step | `steps.<id>.outcome` | `steps.<id>.conclusion` | Outputs |
+|---|---|---|---|
+| Default | `skipped` | `skipped` | Empty. The failure skips the final step under the implicit `success()`. |
+| `continue-on-error: true` | `failure` | `success` | The final step evaluates the declared outputs, including values written before the failure. |
+
+The default row assumes no enclosing call absorbs the failure. In that case
+each inner step and the final step evaluate their own conditions. An explicit
+`always()` can still run after a failure, even if an earlier setup step was
+skipped.
 
 Refused, by name:
 

@@ -129,8 +129,12 @@ pub const ARTIFACTS_PROTOCOL: u32 = 11;
 /// actions per job ([`BuiltIn::CacheRestore`], [`BuiltIn::CacheSave`]).
 pub const CACHES_PROTOCOL: u32 = 12;
 
+/// A built-in action under continue-on-error carries a field that older
+/// runners cannot decode. Only jobs with such an action need this protocol.
+pub const BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL: u32 = 13;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = CACHES_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL;
 
 /// `runner.os` value for this host machine (`"Linux"`, `"macOS"`, or `"Windows"`).
 pub fn host_runner_os() -> &'static str {
@@ -308,6 +312,11 @@ pub struct BuiltInAction {
     /// that knows of no such actions ([`JobContext::settled_actions`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered_before: bool,
+    /// When set (e.g. a built-in action inside a composite action under
+    /// `continue-on-error: true`), a runtime failure records `outcome = failure`
+    /// and `conclusion = success` without failing the outer job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
 }
 
 /// What a [`BuiltInAction`] has the runner do.
@@ -1799,22 +1808,26 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             // An `if:` that read a variable that was left out has no answer.
             Ok(runs) => runs || environment.refused.is_some() && condition.contains("env."),
             Err(error) => {
+                let mut log =
+                    format!("[plombir-git-runner] the step's if: could not be read: {error:#}\n");
+                let conclusion =
+                    step_conclusion(StepOutcome::Failure, step.continue_on_error, &mut log);
                 let result = StepResult {
                     number,
                     name: step.name.clone(),
                     outcome: StepOutcome::Failure,
-                    conclusion: StepOutcome::Failure,
+                    conclusion,
                     exit_code: None,
-                    log: format!(
-                        "[plombir-git-runner] the step's if: could not be read: {error:#}\n"
-                    ),
+                    log,
                     started_at: None,
                     finished_at: None,
                     outputs: BTreeMap::new(),
                 };
-                status.failed = true;
-                if exit_code == 0 {
-                    exit_code = -1;
+                if conclusion == StepOutcome::Failure {
+                    status.failed = true;
+                    if exit_code == 0 {
+                        exit_code = -1;
+                    }
                 }
                 remember(&mut states, step, &result);
                 tell_if_last(
@@ -1948,15 +1961,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         } else {
             StepOutcome::Success
         };
-        let conclusion = if failed && step.continue_on_error {
-            push_line(
-                &mut log,
-                "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
-            );
-            StepOutcome::Success
-        } else {
-            outcome
-        };
+        let conclusion = step_conclusion(outcome, step.continue_on_error, &mut log);
         if conclusion == StepOutcome::Failure {
             status.failed = true;
             if exit_code == 0 {
@@ -2395,8 +2400,10 @@ impl BuiltInRun {
             }
             if let Some(reason) = &failure {
                 self.say(action, &format!("failed: {reason}"));
-                self.failed = true;
-                status.failed = true;
+                if !action.continue_on_error {
+                    self.failed = true;
+                    status.failed = true;
+                }
             }
             let mut found = false;
             if let BuiltIn::Decided {
@@ -2448,11 +2455,16 @@ impl BuiltInRun {
             } else {
                 StepOutcome::Skipped
             };
+            let conclusion = if failure.is_some() && action.continue_on_error {
+                StepOutcome::Success
+            } else {
+                outcome
+            };
             states.insert(
                 id.clone(),
                 StepState {
                     outcome,
-                    conclusion: outcome,
+                    conclusion,
                     outputs,
                 },
             );
@@ -2902,6 +2914,18 @@ fn tell_if_last(
     }
 }
 
+fn step_conclusion(outcome: StepOutcome, continue_on_error: bool, log: &mut String) -> StepOutcome {
+    if outcome == StepOutcome::Failure && continue_on_error {
+        push_line(
+            log,
+            "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
+        );
+        StepOutcome::Success
+    } else {
+        outcome
+    }
+}
+
 /// Keep what a step with an `id:` left, for the steps after it.
 fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &StepResult) {
     if let Some(id) = &step.id {
@@ -2916,10 +2940,14 @@ fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &S
     }
 }
 
-/// Release outputs of earlier steps whose `.outputs.*` this step forwarded in
-/// its `env:` and that no later step, job output, or built-in action reads, so
+/// Release outputs of earlier steps whose `.outputs.*` a synthetic
+/// `Outputs of ...` step forwarded via `PLOMBIR_GIT_ACTION_OUTPUT_*` in its
+/// `env:` and that no later step, job output, or built-in action reads, so
 /// forwarding an action's outputs through a summary step does not count them
 /// twice against [`MAX_JOB_OUTPUT_BYTES`].
+///
+/// Never runs after user steps; if any later expression might read outputs
+/// dynamically or via wildcard, leaves all outputs untouched.
 fn release_forwarded_outputs(
     run: &StepRun<'_>,
     index: usize,
@@ -2927,40 +2955,47 @@ fn release_forwarded_outputs(
     states: &mut HashMap<String, StepState>,
     output_bytes: &mut usize,
 ) {
+    if !declared.name.starts_with("Outputs of ")
+        || !declared.run.contains("PLOMBIR_GIT_ACTION_OUTPUT_")
+    {
+        return;
+    }
     let mut forwarded = BTreeSet::new();
-    for value in declared.env.values() {
-        referenced_output_steps(value, &mut forwarded);
+    for (key, value) in &declared.env {
+        if key.starts_with("PLOMBIR_GIT_ACTION_OUTPUT_") {
+            let _ = referenced_output_steps(value, &mut forwarded);
+        }
     }
     if forwarded.is_empty() {
         return;
     }
     let mut still_needed = BTreeSet::new();
-    let mut wildcard = false;
+    let mut uncertain = false;
     for later in &run.steps[index + 1..] {
-        wildcard |= referenced_output_steps(&later.run, &mut still_needed);
+        uncertain |= referenced_output_steps(&later.run, &mut still_needed);
         if let Some(dir) = &later.working_directory {
-            wildcard |= referenced_output_steps(dir, &mut still_needed);
+            uncertain |= referenced_output_steps(dir, &mut still_needed);
         }
         for value in later.env.values() {
-            wildcard |= referenced_output_steps(value, &mut still_needed);
+            uncertain |= referenced_output_steps(value, &mut still_needed);
         }
         if let Some(condition) = &later.condition {
-            wildcard |= condition_reads_step_outputs(condition, &mut still_needed);
+            uncertain |= condition_reads_step_outputs(condition, &mut still_needed);
         }
     }
     for template in run.outputs.values() {
-        wildcard |= referenced_output_steps(template, &mut still_needed);
+        uncertain |= referenced_output_steps(template, &mut still_needed);
     }
     for action in run.support.built_in.iter().filter(|a| a.after > index) {
-        wildcard |= condition_reads_step_outputs(&action.condition, &mut still_needed);
+        uncertain |= condition_reads_step_outputs(&action.condition, &mut still_needed);
         for value in action.env.values() {
-            wildcard |= referenced_output_steps(value, &mut still_needed);
+            uncertain |= referenced_output_steps(value, &mut still_needed);
         }
         match &action.does {
             BuiltIn::Cache { key, paths } | BuiltIn::CacheSave { key, paths } => {
-                wildcard |= referenced_output_steps(key, &mut still_needed);
+                uncertain |= referenced_output_steps(key, &mut still_needed);
                 for path in paths {
-                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
                 }
             }
             BuiltIn::CacheRestore {
@@ -2969,18 +3004,18 @@ fn release_forwarded_outputs(
                 paths,
                 ..
             } => {
-                wildcard |= referenced_output_steps(key, &mut still_needed);
+                uncertain |= referenced_output_steps(key, &mut still_needed);
                 for rk in restore_keys {
-                    wildcard |= referenced_output_steps(rk, &mut still_needed);
+                    uncertain |= referenced_output_steps(rk, &mut still_needed);
                 }
                 for path in paths {
-                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
                 }
             }
             BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
-                wildcard |= referenced_output_steps(name, &mut still_needed);
+                uncertain |= referenced_output_steps(name, &mut still_needed);
                 for path in paths {
-                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
                 }
             }
             BuiltIn::Download {
@@ -2990,17 +3025,17 @@ fn release_forwarded_outputs(
                 ..
             } => {
                 if let Some(name) = name {
-                    wildcard |= referenced_output_steps(name, &mut still_needed);
+                    uncertain |= referenced_output_steps(name, &mut still_needed);
                 }
                 if let Some(pattern) = pattern {
-                    wildcard |= referenced_output_steps(pattern, &mut still_needed);
+                    uncertain |= referenced_output_steps(pattern, &mut still_needed);
                 }
-                wildcard |= referenced_output_steps(path, &mut still_needed);
+                uncertain |= referenced_output_steps(path, &mut still_needed);
             }
             BuiltIn::Decided { .. } => {}
         }
     }
-    if wildcard {
+    if uncertain {
         return;
     }
     for src in forwarded {
@@ -3027,42 +3062,55 @@ fn release_forwarded_outputs(
     }
 }
 
-/// Collect lowercased step ids referenced as `${{ steps.<id>.outputs.<name> }}`
-/// in `text`. Returns `true` if `text` reads `steps.*.outputs` (wildcard).
+/// Collect lowercased step ids whose outputs `text` may read via `${{ ... }}`.
+/// Returns `true` when uncertain (unclosed expression, wildcard, or dynamic
+/// indexing), instructing the caller not to release any outputs.
 fn referenced_output_steps(text: &str, ids: &mut BTreeSet<String>) -> bool {
-    let mut wildcard = false;
+    let mut uncertain = false;
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
         let Some(close) = end_of_expression(after) else {
-            break;
+            return true;
         };
         let body = after[..close].trim();
-        let lower = body.to_ascii_lowercase();
-        if lower.contains("steps.*.outputs") {
-            wildcard = true;
-        }
-        if let Some(RuntimeKey::StepOutput { step, .. }) = RuntimeKey::parse(body) {
-            ids.insert(step.to_ascii_lowercase());
-        }
+        uncertain |= condition_reads_step_outputs(body, ids);
         rest = &after[close + 2..];
     }
-    wildcard
+    uncertain
 }
 
-/// Collect lowercased step ids referenced as `steps.<id>.outputs.<name>` in an
-/// `if:` condition. Returns `true` if the condition reads `steps.*.outputs`.
+/// Collect lowercased step ids whose outputs `condition` may read, including
+/// `steps.<id>.outputs.<name>`, `steps.<id>.outputs.*`, `steps.<id>.outputs`,
+/// and bracket notation (`steps['id']['outputs']['k']`). Returns `true` when
+/// uncertain (e.g. `steps.*`, `steps`, or dynamic `steps[expr]`).
 fn condition_reads_step_outputs(condition: &str, ids: &mut BTreeSet<String>) -> bool {
-    let mut wildcard = false;
+    let dotted = crate::ci_condition::dotted(condition);
+    let lowered = dotted.to_ascii_lowercase();
+    if lowered.contains("steps[") {
+        return true;
+    }
+    let mut uncertain = false;
     for name in crate::ci_condition::names(condition) {
-        if name.to_ascii_lowercase().starts_with("steps.*.outputs") {
-            wildcard = true;
+        let lower = name.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('.').collect();
+        if parts.first() != Some(&"steps") {
+            continue;
         }
-        if let Some(RuntimeKey::StepOutput { step, .. }) = RuntimeKey::parse(&name) {
-            ids.insert(step.to_ascii_lowercase());
+        match parts.as_slice() {
+            ["steps"] | ["steps", "*", ..] => uncertain = true,
+            ["steps", _, "outcome" | "conclusion"] => {}
+            ["steps", step] | ["steps", step, "outputs", ..] => {
+                if *step == "*" || step.is_empty() {
+                    uncertain = true;
+                } else {
+                    ids.insert((*step).to_string());
+                }
+            }
+            _ => uncertain = true,
         }
     }
-    wildcard
+    uncertain
 }
 
 /// Count a step's outputs against the job's budget, naming the key that
@@ -5340,6 +5388,7 @@ mod tests {
                     matrix: BTreeMap::new(),
                     does,
                     answered_before: false,
+                    continue_on_error: false,
                 };
                 let support = JobSupport {
                     built_in: std::slice::from_ref(&action),
@@ -6074,6 +6123,7 @@ mod tests {
                 matrix: BTreeMap::new(),
                 does,
                 answered_before: false,
+                continue_on_error: false,
             }];
             let declared = if expected_out.is_some() {
                 BTreeMap::from([(
@@ -6724,7 +6774,10 @@ mod tests {
             read_parts.push(format!("${{{{ steps.caller.outputs.p{i} }}}}"));
         }
         let produce = with_id(step("Inner", &produce_lines.join("\n")), "__step_inner");
-        let mut forward = with_id(step("Outputs", &forward_lines.join("\n")), "caller");
+        let mut forward = with_id(
+            step("Outputs of ./act", &forward_lines.join("\n")),
+            "caller",
+        );
         forward.env = forward_env;
         let check = step(
             "Read",
@@ -6767,6 +6820,161 @@ mod tests {
             over.steps[1].log.contains("takes the job's outputs past"),
             "{}",
             over.steps[1].log
+        );
+    }
+
+    /// Review 309 (#1, high):
+    /// 1. A user step reading `${{ steps.produce.outputs.k }}` in `env:` must
+    ///    never release `produce`'s outputs for later `steps.produce.outputs.*`.
+    /// 2. Even after a synthetic `Outputs of ...` step, a later `steps.<id>.outputs.*`,
+    ///    `steps['<id>']['outputs']['k']`, or `steps.<id>.outputs` must keep
+    ///    those outputs alive.
+    #[tokio::test]
+    async fn user_step_reading_outputs_does_not_clear_outputs_for_wildcard_or_bracket_if() {
+        let produce = with_id(
+            step("Produce", "echo 'k=match' >> \"$GITHUB_OUTPUT\""),
+            "produce",
+        );
+        let mut use_env = with_id(step("UseEnv", "echo \"v=$V\""), "use_env");
+        use_env
+            .env
+            .insert("V".into(), "${{ steps.produce.outputs.k }}".into());
+
+        // 1. User step + standalone wildcard filter (failed before fix #1).
+        let mut check_wild = with_id(step("CheckWild", "echo 'WILD_OK'"), "check_wild");
+        check_wild.condition = Some("contains(steps.produce.outputs.*, 'match')".into());
+        let (res, _root) = run_with(
+            &[produce.clone(), use_env.clone(), check_wild.clone()],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(res.steps[2].log.contains("WILD_OK"), "{}", res.log);
+
+        // 2. Synthetic `Outputs of ...` step + standalone wildcard filter.
+        let mut synth = with_id(
+            step(
+                "Outputs of ./act",
+                "echo \"k=$PLOMBIR_GIT_ACTION_OUTPUT_0\" >> \"$GITHUB_OUTPUT\"",
+            ),
+            "caller",
+        );
+        synth.env.insert(
+            "PLOMBIR_GIT_ACTION_OUTPUT_0".into(),
+            "${{ steps.produce.outputs.k }}".into(),
+        );
+        let (res2, _root) = run_with(
+            &[produce.clone(), synth.clone(), check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res2.exit_code, 0, "{}", res2.log);
+        assert_eq!(res2.steps[2].outcome, StepOutcome::Success, "{}", res2.log);
+        assert!(res2.steps[2].log.contains("WILD_OK"), "{}", res2.log);
+
+        // 3. Synthetic `Outputs of ...` step + bracket notation `steps['produce']['outputs']['k']`.
+        let mut check_bracket = with_id(step("CheckBracket", "echo 'BRACKET_OK'"), "check_bracket");
+        check_bracket.condition = Some("steps['produce']['outputs']['k'] == 'match'".into());
+        let (res3, _root) = run_with(
+            &[produce, synth, check_bracket],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res3.exit_code, 0, "{}", res3.log);
+        assert_eq!(res3.steps[2].outcome, StepOutcome::Success, "{}", res3.log);
+        assert!(res3.steps[2].log.contains("BRACKET_OK"), "{}", res3.log);
+
+        // 4. A normal user step (not synthetic `Outputs of ...`) reading another
+        // step's 640 KiB outputs in `env:` and writing 640 KiB of its own must
+        // NOT release the earlier step's outputs — total 1.28 MiB hits the 1 MiB
+        // budget.
+        let mut p_lines = Vec::new();
+        let mut u_lines = Vec::new();
+        let mut u_env = BTreeMap::new();
+        for i in 0..8 {
+            p_lines.push(format!(
+                "head -c 80000 /dev/zero | tr '\\0' a | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\""
+            ));
+            u_env.insert(
+                format!("PLOMBIR_GIT_ACTION_OUTPUT_{i}"),
+                format!("${{{{ steps.big_src.outputs.p{i} }}}}"),
+            );
+            u_lines.push(format!(
+                "printf 'q{i}=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_{i}\" >> \"$GITHUB_OUTPUT\""
+            ));
+        }
+        let big_src = with_id(step("BigSrc", &p_lines.join("\n")), "big_src");
+        let mut user_fwd = with_id(step("UserCopy", &u_lines.join("\n")), "user_copy");
+        user_fwd.env = u_env;
+        let (res4, _root) = run_with(
+            &[big_src, user_fwd],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_ne!(res4.exit_code, 0, "{}", res4.log);
+        assert_eq!(res4.steps[1].outcome, StepOutcome::Failure);
+        assert!(
+            res4.steps[1].log.contains("takes the job's outputs past"),
+            "{}",
+            res4.steps[1].log
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_keeps_user_double_underscore_ids_alongside_generated_ids() {
+        let mut hidden = with_id(step("Set up", "exit 1"), "__action2");
+        hidden.continue_on_error = true;
+        let user = with_id(step("Build", "echo ok"), "__build");
+        let mut check = step("Check", "echo found");
+        check.condition = Some(
+            "contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure')".into(),
+        );
+        let (res, _) = run_with(
+            &[hidden, user, check],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+    }
+
+    /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,
+    /// internal composite steps) are hidden from `steps.*` wildcard filters while
+    /// remaining directly addressable via `steps.__step1.outcome`.
+    #[tokio::test]
+    async fn synthetic_double_underscore_step_ids_are_hidden_from_steps_wildcard() {
+        let internal = with_id(step("Set up", "exit 1"), "__step1");
+        let mut internal = internal;
+        internal.continue_on_error = true;
+        let user = with_id(step("User", "echo ok"), "build");
+        let mut check_wild = step("CheckWild", "echo 'NO_SYNTHETIC_FAILURE'");
+        check_wild.condition = Some(
+            "!contains(steps.*.outcome, 'failure') && steps.__step1.outcome == 'failure' && contains(steps.*.outcome, 'success')"
+                .into(),
+        );
+        let (res, _root) = run_with(
+            &[internal, user, check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(
+            res.steps[2].log.contains("NO_SYNTHETIC_FAILURE"),
+            "{}",
+            res.log
         );
     }
 
@@ -7283,6 +7491,7 @@ mod cache_protocol_12_tests {
                     lookup_only: false,
                 },
                 answered_before: false,
+                continue_on_error: false,
             },
             BuiltInAction {
                 after: 0,
@@ -7301,6 +7510,7 @@ mod cache_protocol_12_tests {
                     lookup_only: false,
                 },
                 answered_before: false,
+                continue_on_error: false,
             },
             BuiltInAction {
                 after: 1,
@@ -7314,6 +7524,7 @@ mod cache_protocol_12_tests {
                     paths: vec!["target".into()],
                 },
                 answered_before: false,
+                continue_on_error: false,
             },
         ];
         let steps = vec![
@@ -7396,6 +7607,7 @@ mod cache_protocol_12_tests {
                     lookup_only: false,
                 },
                 answered_before: false,
+                continue_on_error: false,
             },
             BuiltInAction {
                 after: 0,
@@ -7413,6 +7625,7 @@ mod cache_protocol_12_tests {
                     lookup_only: false,
                 },
                 answered_before: false,
+                continue_on_error: false,
             },
         ];
         let env = vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())];
