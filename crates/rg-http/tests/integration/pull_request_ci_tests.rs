@@ -2411,3 +2411,381 @@ async fn pull_request_ready_for_review_and_retry_preserve_action_and_commit_head
 
     server.abort();
 }
+
+/// Review 7.8 + M4:
+/// 1. With `required_status_checks: ["check"]`, a draft PR whose job has
+///    `if: github.event.pull_request.draft == false` produces a skipped job and
+///    stays blocked from merging; marking the PR ready for review fires
+///    `ready_for_review`, creates a runnable job on the same `head_sha`, and
+///    unblocks merge once that check passes.
+/// 2. With a narrow `pull_request.types: [opened]` (omitting `synchronize`),
+///    pushing a second commit C2 creates no pipeline and blocks merging — the
+///    passing status from C1 never carries over to C2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn required_status_checks_with_draft_if_and_narrow_pull_request_types() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "prchecks", "prchecks@example.com").await;
+    let client = reqwest::Client::new();
+
+    // --- Part 1: draft `if: github.event.pull_request.draft == false` + ready_for_review ---
+    let repo1_id = create_repo(&base, &jwt, "draft-checks").await;
+    let repo1_url = format!("{base}/api/v1/repos/prchecks/draft-checks");
+    let wf1 = "\
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+jobs:
+  check:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+";
+    let resp = client
+        .post(format!("{repo1_url}/contents/.github/workflows/ci.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf1,
+            "message": "add ci workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "seed wf1").await;
+
+    let prot1 = client
+        .post(format!("{repo1_url}/branches/protection"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "branch_name": "main",
+            "require_pr": true,
+            "require_status_check": true,
+            "required_status_checks": ["check"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prot1.status(), 201, "{}", prot1.text().await.unwrap());
+
+    assert!(client
+        .post(format!("{repo1_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let c1 = client
+        .post(format!("{repo1_url}/contents/a.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "a\n",
+            "message": "add a",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c1.status().is_success(), "{}", c1.text().await.unwrap());
+    let c1_sha = c1.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drain_delivery_tracker(&tracker, "push repo1 c1").await;
+
+    let pr1 = client
+        .post(format!("{repo1_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Draft PR",
+            "head_branch": "feat",
+            "base_branch": "main",
+            "draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr1.status(), 201, "{}", pr1.text().await.unwrap());
+    let pr1_num = pr1.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open draft pr1").await;
+
+    let mut pipes1 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo1_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    pipes1.sort_by_key(|p| p.id);
+    assert_eq!(pipes1.len(), 1);
+    let draft_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes1[0].id)
+        .await
+        .unwrap();
+    assert_eq!(draft_jobs.len(), 1);
+    assert_eq!(draft_jobs[0].name, "check");
+    assert_eq!(draft_jobs[0].status, "skipped");
+
+    // Merging while still draft is refused.
+    let merge_draft = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !merge_draft.status().is_success(),
+        "draft PR with skipped check must not merge: {}",
+        merge_draft.status()
+    );
+
+    // Mark ready for review -> `ready_for_review` creates a runnable pipeline on c1_sha.
+    let undraft = client
+        .patch(format!("{repo1_url}/pulls/{pr1_num}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undraft.status(), 200, "{}", undraft.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "undraft pr1").await;
+
+    let mut pipes1 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo1_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    pipes1.sort_by_key(|p| p.id);
+    assert_eq!(pipes1.len(), 2, "ready_for_review must trigger a pipeline");
+    let rfr_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes1[1].id)
+        .await
+        .unwrap();
+    assert_eq!(rfr_jobs.len(), 1);
+    assert_eq!(rfr_jobs[0].name, "check");
+    assert_eq!(rfr_jobs[0].status, "pending");
+
+    // Before the check passes, merge is still blocked.
+    let merge_pending = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merge_pending.status(), 403);
+
+    // Complete the `ready_for_review` check -> merge now succeeds.
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, rfr_jobs[0].id, None)
+            .await
+            .unwrap()
+    );
+    rg_db::ops::pipeline_ops::finish_embedded_job(
+        &db,
+        pipes1[1].id,
+        rfr_jobs[0].stage_id,
+        rfr_jobs[0].id,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap();
+
+    let merge_ok = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        merge_ok.status().is_success(),
+        "PR must merge after ready_for_review check passes: {} {}",
+        merge_ok.status(),
+        merge_ok.text().await.unwrap()
+    );
+
+    // --- Part 2: narrow `types: [opened]` (no `synchronize`) does not carry C1 pass to C2 ---
+    let repo2_id = create_repo(&base, &jwt, "narrow-types").await;
+    let repo2_url = format!("{base}/api/v1/repos/prchecks/narrow-types");
+    let wf2 = "\
+on:
+  pull_request:
+    types: [opened]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+";
+    assert!(client
+        .post(format!("{repo2_url}/contents/.github/workflows/ci.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf2,
+            "message": "add narrow workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "seed wf2").await;
+
+    assert_eq!(
+        client
+            .post(format!("{repo2_url}/branches/protection"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "branch_name": "main",
+                "require_pr": true,
+                "require_status_check": true,
+                "required_status_checks": ["check"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert!(client
+        .post(format!("{repo2_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(format!("{repo2_url}/contents/b1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "one\n",
+            "message": "c1",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push repo2 c1").await;
+
+    let pr2 = client
+        .post(format!("{repo2_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Narrow PR",
+            "head_branch": "feat",
+            "base_branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr2.status(), 201);
+    let pr2_num = pr2.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open pr2").await;
+
+    let pipes2 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo2_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(pipes2.len(), 1);
+    let p2_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes2[0].id)
+        .await
+        .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, p2_jobs[0].id, None)
+            .await
+            .unwrap()
+    );
+    rg_db::ops::pipeline_ops::finish_embedded_job(
+        &db,
+        pipes2[0].id,
+        p2_jobs[0].stage_id,
+        p2_jobs[0].id,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap();
+
+    // Push C2: `synchronize` is excluded by `types: [opened]`, so no new pipeline is created.
+    let c2 = client
+        .post(format!("{repo2_url}/contents/b2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "two\n",
+            "message": "c2",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c2.status().is_success());
+    let c2_sha = c2.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drain_delivery_tracker(&tracker, "push repo2 c2").await;
+
+    let pipes2_after = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo2_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        pipes2_after.len(),
+        1,
+        "synchronize must not trigger a workflow with types: [opened]"
+    );
+
+    let merge_c2 = client
+        .post(format!("{repo2_url}/pulls/{pr2_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c2_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        merge_c2.status(),
+        403,
+        "passing check on C1 must never allow merging C2 when synchronize produced no pipeline"
+    );
+
+    server.abort();
+}

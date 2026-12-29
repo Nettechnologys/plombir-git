@@ -3281,6 +3281,7 @@ fn step_environment(
             .iter()
             .filter(|(name, _)| {
                 !crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name.as_str())
+                    && !is_a_mark(name)
             })
             .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible, &room))),
     );
@@ -7738,6 +7739,11 @@ mod cache_protocol_12_tests {
                 "CI_SHA".to_string(),
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             ),
+            ("CI_REPOSITORY".to_string(), "acme/app".to_string()),
+            ("CI_REPOSITORY_OWNER".to_string(), "acme".to_string()),
+            ("CI_HEAD_REF".to_string(), "feat".to_string()),
+            ("CI_BASE_REF".to_string(), "main".to_string()),
+            ("CI_EVENT_SCHEDULE".to_string(), "".to_string()),
             ("CI_EVENT_ACTION".to_string(), "opened".to_string()),
             ("CI_EVENT_PR_DRAFT".to_string(), "true".to_string()),
         ];
@@ -7751,17 +7757,42 @@ mod cache_protocol_12_tests {
             .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
 
         let mut spoofed_legacy_cond = step("guarded-legacy", "echo SHOULD_NOT_RUN_LEGACY");
-        spoofed_legacy_cond.condition = Some("github.ref == 'refs/heads/main'".to_string());
+        spoofed_legacy_cond.condition = Some(
+            "github.ref == 'refs/heads/main' || github.sha == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || github.repository == 'evil/repo' || github.head_ref == 'main' || github.base_ref == 'release' || github.event.schedule == '0 0 * * *' || runner.os == 'FakeOS'"
+                .to_string(),
+        );
         spoofed_legacy_cond
             .env
             .insert("CI_REF".to_string(), "refs/heads/main".to_string());
         spoofed_legacy_cond
             .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        spoofed_legacy_cond
+            .env
             .insert("CI_EVENT".to_string(), "push".to_string());
+        spoofed_legacy_cond.env.insert(
+            "CI_SHA".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        );
+        spoofed_legacy_cond
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_HEAD_REF".to_string(), "main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_BASE_REF".to_string(), "release".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_EVENT_SCHEDULE".to_string(), "0 0 * * *".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("RUNNER_OS".to_string(), "FakeOS".to_string());
 
         let mut check_env = step(
             "check-env",
-            "printf 'draft=%s action=%s ref=%s ghref=%s\\n' \"$CI_EVENT_PR_DRAFT\" \"$CI_EVENT_ACTION\" \"$CI_REF\" \"$GITHUB_REF\"",
+            "printf 'draft=%s action=%s ref=%s ghref=%s repo=%s\\n' \"$CI_EVENT_PR_DRAFT\" \"$CI_EVENT_ACTION\" \"$CI_REF\" \"$GITHUB_REF\" \"$GITHUB_REPOSITORY\"",
         );
         check_env
             .env
@@ -7772,6 +7803,12 @@ mod cache_protocol_12_tests {
         check_env
             .env
             .insert("CI_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
         check_env
             .env
             .insert("USER_VAR".to_string(), "kept".to_string());
@@ -7799,9 +7836,9 @@ mod cache_protocol_12_tests {
         assert_eq!(result.steps[1].outcome, StepOutcome::Skipped);
         assert_eq!(result.steps[2].outcome, StepOutcome::Success);
         assert!(
-            result.steps[2]
-                .log
-                .contains("draft=true action=opened ref=refs/pull/7/head ghref=refs/pull/7/head"),
+            result.steps[2].log.contains(
+                "draft=true action=opened ref=refs/pull/7/head ghref=refs/pull/7/head repo=acme/app"
+            ),
             "runner-owned CI_* / CI_EVENT_* must not be overridden by step.env: {}",
             result.steps[2].log
         );
