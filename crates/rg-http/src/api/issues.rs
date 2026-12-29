@@ -526,7 +526,7 @@ pub async fn get_issue(
 ///
 /// The id is a global `milestones` primary key wherever it arrives — in the
 /// path (`/milestones/{id}`) and in the request body of `create_issue` /
-/// `update_issue` alike — while the gate above it only ever proves something
+/// `update_issue`, `create_pr` and `update_pr` alike — while the gate above it only ever proves something
 /// about `{owner}/{name}`. Attaching an issue to a foreign milestone is a write
 /// into someone else's repository — their milestone counts and lists an issue
 /// that is not theirs — and the ids are guessable, private repositories
@@ -538,7 +538,7 @@ pub async fn get_issue(
 /// The three `/milestones/{id}` routes each used to spell this comparison
 /// inline. One named helper is the form `global_id_anchor_guard` can read, so a
 /// fourth route that forgets it now fails the build rather than review.
-async fn milestone_in_repo(
+pub(super) async fn milestone_in_repo(
     state: &AppState,
     repo_id: i64,
     milestone_id: i64,

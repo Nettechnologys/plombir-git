@@ -1351,6 +1351,7 @@
     padding: 12px 16px; background: var(--bg-primary); border-radius: var(--radius);
     flex-wrap: wrap;
   }
+  .detail-info .waits-for, .detail-info .all-skipped { flex-basis: 100%; color: var(--text-secondary); }
   .detail-info code { font-size: 12px; background: var(--bg-tertiary); padding: 1px 6px; border-radius: 3px; }
 
   /* ── Visual Pipeline Flow ── */

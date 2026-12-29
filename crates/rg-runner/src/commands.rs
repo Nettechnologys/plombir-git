@@ -183,6 +183,25 @@ fn mask_polled_job_token(log: &str, variables: Option<&serde_json::Value>) -> St
 }
 
 #[cfg(test)]
+mod unsaved_cache_tests {
+    use super::{unsaved_cache, Canceled, OutOfTime};
+
+    /// A job canceled over its cache is told of as one canceled over its artifact.
+    #[test]
+    fn only_a_canceled_job_is_not_successful_without_its_cache() {
+        let canceled = unsaved_cache(1, "deps", &Canceled.into());
+        assert!(canceled.fails_the_job);
+        assert!(!canceled.said.contains("successful"), "{}", canceled.said);
+        assert!(canceled.said.contains("canceled"), "{}", canceled.said);
+        for error in [OutOfTime { seconds: 3 }.into(), anyhow::anyhow!("no disk")] {
+            let unsaved = unsaved_cache(1, "deps", &error);
+            assert!(!unsaved.fails_the_job);
+            assert!(unsaved.said.contains("remains successful"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod token_mask_tests {
     use super::mask_polled_job_token;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -504,7 +523,38 @@ async fn publish_job_artifact(
     }
 }
 
-/// An artifact that was not published.
+/// What comes of a cache that was not saved.
+///
+/// The job stays successful: a cache is an optimisation, not a result. The notice goes
+/// into the job log for the same reason the artifact one does: whoever has to act on a
+/// build that keeps recompiling from scratch is reading the pipeline, not this
+/// process's stderr. Only a job that was canceled meanwhile has not succeeded.
+fn unsaved_cache(job_id: i64, key: &str, error: &anyhow::Error) -> Unpublished {
+    if error.is::<Canceled>() {
+        tracing::info!(job_id, cache_key = %key, "the cache was given up: {error}");
+        return Unpublished {
+            said: format!("CI cache '{key}' was not saved: {error}"),
+            fails_the_job: true,
+        };
+    }
+    tracing::warn!(
+        job_id,
+        cache_key = %key,
+        error = %format!("{error:#}"),
+        "cache save failed; job remains successful"
+    );
+    let why = match rg_process::archive_limit::refusal(error) {
+        Some(refusal) => format!("its archive {refusal}"),
+        None if error.is::<OutOfTime>() => format!("its archive {error}"),
+        None => format!("{error:#}"),
+    };
+    Unpublished {
+        said: format!("CI cache '{key}' was not saved; job remains successful: {why}"),
+        fails_the_job: false,
+    }
+}
+
+/// An artifact or a cache that was not published.
 struct Unpublished {
     /// The line for the log of the job.
     said: String,
@@ -552,6 +602,8 @@ pub struct JobRules {
     /// Run no job on this host: one without an `image:` fails, and nothing of it
     /// is run.
     pub containers_only: bool,
+    /// The image of a job that names none, by a label it asks for.
+    pub label_images: rg_process::label_images::LabelImages,
     /// What the tool caches of all refs may take on this machine together; `None`
     /// is no limit.
     pub tool_caches_max_bytes: Option<u64>,
@@ -605,6 +657,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         job_limits,
         tool_caches_max_bytes,
         containers_only,
+        label_images,
     } = resolve_runner(
         RunnerCliArgs {
             server,
@@ -735,6 +788,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         JobRules {
             limits: job_limits,
             containers_only,
+            label_images,
             tool_caches_max_bytes,
             state_permissions,
         },
@@ -870,8 +924,16 @@ while the job ran. How far the job got is unknown, so it is not run again by its
 /// `containers_only` was handed.
 const REFUSED_HOST_JOB: &str = "[plombir-git-runner] This job names no container image, and its \
 runner runs jobs only in containers (containers_only). Nothing of the job was run. Give it an \
-`image:` (`container:` in an Actions workflow), or send it with `tags:` (`runs-on:`) to a runner \
-that runs jobs on its own machine.";
+`image:` (`container:` in an Actions workflow), have the operator of the runner name an image for \
+a label of the job (label_images), or send it with `tags:` (`runs-on:`) to a runner that runs jobs \
+on its own machine.";
+
+/// What the log of a job without an image says that a server handed out without
+/// its labels, to a runner that has images for some.
+const REFUSED_UNLABELLED_JOB: &str = "[plombir-git-runner] This job names no container image. Its \
+runner has images for labels (label_images), but this server is too old to say which labels the job \
+asks for. Nothing of the job was run. Upgrade the server, or give the job an `image:` (`container:` \
+in an Actions workflow).";
 
 /// How far this runner is with the job it holds.
 enum Progress {
@@ -1131,6 +1193,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
     let JobRules {
         limits,
         containers_only,
+        label_images,
         tool_caches_max_bytes,
         state_permissions,
     } = rules.into();
@@ -1160,9 +1223,29 @@ pub async fn run_jobs_until_shutdown_checking_every(
         // by the mark `stop_abandoned_jobs` finds both once the job is over.
         let container_is_gone = AtomicBool::new(true);
         let cycle = async {
-            match poll_job(client, server, runner_id, token, containers_only).await {
-                Ok(Some(job)) => {
+            match poll_job(
+                client,
+                server,
+                runner_id,
+                token,
+                containers_only,
+                &label_images,
+            )
+            .await
+            {
+                Ok(Some(mut job)) => {
                     let claimed = job.claimed();
+                    // From here on a job with an image of its label is a job in a
+                    // container like any other.
+                    let of_label = match &job.image {
+                        Some(_) => None,
+                        None => label_images.of(job.tags.as_deref().unwrap_or_default()),
+                    };
+                    if let Some(found) = of_label {
+                        job.image = Some(found.image.clone());
+                    }
+                    let of_label = of_label.map(|found| found.said("label_images"));
+                    let job = job;
                     held.take_on(claimed);
                     server_reads_names.fetch_or(claimed.attempt.is_some(), Ordering::Relaxed);
                     println!(
@@ -1209,6 +1292,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             "refused a job without an image: this runner runs jobs only in containers"
                         );
                         end_job(REFUSED_HOST_JOB, JobEnd::failed()).await;
+                        return;
+                    }
+                    if job.image.is_none() && job.tags.is_none() && !label_images.is_empty() {
+                        tracing::warn!(
+                            job_id = job.job_id,
+                            "refused a job without an image: this server does not say which labels \
+                             it asks for, and this runner has images for labels"
+                        );
+                        end_job(REFUSED_UNLABELLED_JOB, JobEnd::failed()).await;
                         return;
                     }
 
@@ -1549,7 +1641,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     };
                     forget_live_container(live_container);
 
-                    let mut log = log;
+                    let mut log = match &of_label {
+                        Some(said) => format!("[plombir-git-runner] {said}\n{log}"),
+                        None => log,
+                    };
                     if exit_code == 0 {
                         if let Some(problem) = &cache_problem {
                             if !log.is_empty() {
@@ -1595,32 +1690,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             )
                             .await
                             {
-                                tracing::warn!(
-                                    job_id = job.job_id,
-                                    cache_key = %key,
-                                    error = %format!("{error:#}"),
-                                    "cache save failed; job remains successful"
-                                );
-                                // The job stays successful — a cache is an
-                                // optimisation, not a result — but the notice
-                                // goes into the job log for the same reason the
-                                // artifact one does: whoever has to act on a
-                                // build that keeps recompiling from scratch is
-                                // reading the pipeline, not this process's
-                                // stderr.
-                                let why = match rg_process::archive_limit::refusal(&error) {
-                                    Some(refusal) => format!("its archive {refusal}"),
-                                    None if error.is::<OutOfTime>() => {
-                                        format!("its archive {error}")
-                                    }
-                                    None => format!("{error:#}"),
-                                };
+                                let unsaved = unsaved_cache(job.job_id, key, &error);
                                 if !log.is_empty() {
                                     log.push('\n');
                                 }
-                                log.push_str(&format!(
-                                    "CI cache '{key}' was not saved; job remains successful: {why}"
-                                ));
+                                log.push_str(&unsaved.said);
+                                if unsaved.fails_the_job {
+                                    end = JobEnd::of(1, end.outputs);
+                                    held.ended(&end);
+                                }
                             }
                         }
                     }

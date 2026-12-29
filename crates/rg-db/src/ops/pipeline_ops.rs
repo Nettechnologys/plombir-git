@@ -2199,19 +2199,26 @@ pub async fn next_pending_job(
 }
 
 /// [`next_pending_job`] for a runner that runs jobs only in containers: one that
-/// names no image is passed over unread.
+/// names no image is passed over unread, unless it asks for one of `image_labels`,
+/// for which the runner has an image.
 pub async fn next_pending_container_job(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    image_labels: &[String],
     after: i64,
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<Option<pipeline_job::Model>> {
-    Ok(
-        first_runnable(db, repo_id, runner_labels, Some(true), after, accept)
-            .await?
-            .0,
+    Ok(first_runnable(
+        db,
+        repo_id,
+        runner_labels,
+        Some(image_labels),
+        after,
+        accept,
     )
+    .await?
+    .0)
 }
 
 /// The jobs [`next_pending_container_job`] passes over although `runner_labels`
@@ -2220,6 +2227,7 @@ pub async fn pending_jobs_without_an_image(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    image_labels: &[String],
     limit: u64,
 ) -> Result<Vec<i64>> {
     let jobs: Vec<QueuedJob> = pending_jobs_page_query(repo_id, Some(false), 0, limit)
@@ -2229,7 +2237,7 @@ pub async fn pending_jobs_without_an_image(
         .context("db: find the pending jobs without an image")?;
     Ok(jobs
         .into_iter()
-        .filter(|job| labels_cover(job, runner_labels))
+        .filter(|job| labels_cover(job, runner_labels) && !has_an_image(job, image_labels))
         .map(|job| job.id)
         .collect())
 }
@@ -2280,6 +2288,7 @@ const WHOLE_JOBS: usize = 100;
 struct QueuedJob {
     id: i64,
     stage_id: i64,
+    image: Option<String>,
     tags: Option<String>,
     matrix_group: Option<String>,
     matrix_max_parallel: Option<i32>,
@@ -2287,8 +2296,8 @@ struct QueuedJob {
 
 /// The first pending job after `after`, in the order of the queue, that may run
 /// now, that `runner_labels` cover and `accept` takes, and the first such one it
-/// turned down. With `with_image` only jobs that name an image are looked at, or
-/// only those that name none.
+/// turned down. With `in_containers` only jobs that name an image are looked at, or
+/// that ask for one of these labels.
 ///
 /// The queue is read a page at a time and to its end: a job is not missed
 /// because many that are not this runner's stand before it (card_50e3a84d1a54).
@@ -2296,11 +2305,14 @@ async fn first_runnable(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
-    with_image: Option<bool>,
+    in_containers: Option<&[String]>,
     mut after: i64,
     mut accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
     let mut declined = None;
+    let with_image = in_containers
+        .is_some_and(<[String]>::is_empty)
+        .then_some(true);
     // Whether a matrix with `max-parallel` may give out one more variant.
     let mut has_room = std::collections::HashMap::<(i64, Option<String>), bool>::new();
     let mut whole = 1;
@@ -2316,7 +2328,9 @@ async fn first_runnable(
 
         let mut fitting = Vec::new();
         for job in page {
-            if !labels_cover(&job, runner_labels) {
+            if !labels_cover(&job, runner_labels)
+                || in_containers.is_some_and(|labels| !has_an_image(&job, labels))
+            {
                 continue;
             }
             // A matrix at its `max-parallel` keeps its next variant back; the
@@ -2376,6 +2390,18 @@ fn labels_cover(job: &QueuedJob, runner_labels: &[String]) -> bool {
             false
         }
     }
+}
+
+/// Whether `job` names an image or asks for one of `image_labels`.
+fn has_an_image(job: &QueuedJob, image_labels: &[String]) -> bool {
+    job.image.is_some()
+        || decode_job_tags(job.tags.as_deref()).is_ok_and(|tags| {
+            let with_images = |tag: &String| {
+                let tag = tag.to_lowercase();
+                image_labels.iter().any(|label| label.to_lowercase() == tag)
+            };
+            tags.iter().any(with_images)
+        })
 }
 
 /// The first of the jobs `ids` that `accept` takes; the first one it does not
@@ -2448,6 +2474,7 @@ pub(crate) fn pending_jobs_page_query(
         .columns([
             pipeline_job::Column::Id,
             pipeline_job::Column::StageId,
+            image,
             pipeline_job::Column::Tags,
             pipeline_job::Column::MatrixGroup,
             pipeline_job::Column::MatrixMaxParallel,

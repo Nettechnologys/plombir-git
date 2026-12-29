@@ -228,17 +228,16 @@ pub fn checks_the_commit(trigger_type: &str) -> bool {
 /// Whether what waits to be merged is looked at again, now that `pipeline` has
 /// come to its status.
 ///
-/// A success may be the one a merge waited for. The merge queue also goes on
-/// after a group that has failed, was canceled or had every job skipped, and one that
-/// has failed may say so only by waiting for a person: the queue is what finds that out.
+/// They are whatever that status is, once nothing more happens to the pipeline by
+/// itself. A rule that names its checks may be content with a pipeline that ran
+/// nothing, or with the one job it names of a branch's pipeline that failed, was
+/// canceled or waits for a person; and the merge queue goes on after any of them.
+/// Whether a merge may take place is for the rule to say, not for this.
 pub fn moves_waiting_merges(pipeline: &rg_db::entities::pipeline::Model) -> bool {
-    match pipeline.status.as_str() {
-        "success" => checks_the_commit(&pipeline.trigger_type),
-        "failed" | "canceled" | "skipped" | "manual" | "waiting_approval" => {
-            pipeline.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER
-        }
-        _ => false,
-    }
+    matches!(
+        pipeline.status.as_str(),
+        "success" | "failed" | "canceled" | "skipped" | "manual" | "waiting_approval"
+    ) && checks_the_commit(&pipeline.trigger_type)
 }
 
 /// The event a cron tick of `on: schedule` runs a workflow under.
@@ -440,6 +439,10 @@ pub use rg_process::ci_steps::{
 pub use rg_process::claimed_job::{
     parse_held_jobs, ClaimedJob, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
+
+/// Which waiting jobs a runner that runs jobs only in containers has an image for,
+/// for the HTTP layer — see [`rg_process::label_images`].
+pub use rg_process::label_images::{parse_image_labels, IMAGE_LABELS_HEADER};
 
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step
 /// that has the action's files beside it.
@@ -821,7 +824,8 @@ pub struct WorkflowDispatchSchema {
     pub workflows: Vec<WorkflowDispatchWorkflow>,
     /// Deterministically name-sorted, compatible union used to render inputs.
     pub inputs: Vec<WorkflowDispatchInput>,
-    /// Of the workflow files that name an event this server never emits.
+    /// Of the workflow files that name an event this server never emits, and of a
+    /// native file that a manual run does not start.
     pub notes: Vec<WorkflowNote>,
 }
 
@@ -1209,14 +1213,14 @@ pub trait CiTrigger: Send + Sync {
         Box::pin(async move { answer })
     }
 
-    /// Whether a workflow at `commit_sha` is actually triggered by `event`.
+    /// Whether a workflow or the native file at `commit_sha` is actually triggered
+    /// by `event`.
     ///
-    /// The gate for events the *native* `.plombir-git-ci.yml` format has no notion
-    /// of. [`has_ci_config`](Self::has_ci_config) answers the weaker question
+    /// [`has_ci_config`](Self::has_ci_config) answers the weaker question
     /// "is there a pipeline definition here at all", which for `pull_request`
-    /// is a false yes on every repository driving CI from a native config: it
-    /// describes one push pipeline and would be run a second time, identically,
-    /// on every PR open and every PR sync.
+    /// is a false yes on every repository whose native config does not name it in
+    /// `on:`: that one describes a push pipeline, which would be run a second time,
+    /// identically, on every PR open and every PR sync.
     ///
     /// `base_branch` is the PR's target branch (see
     /// [`TriggerPipelineParams::base_branch`]); `None` for events without one.
@@ -1262,6 +1266,17 @@ pub trait CiTrigger: Send + Sync {
         query: WorkflowEventQuery<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
         self.has_ci_config_checked_async(query.repo_path, query.commit_sha)
+    }
+
+    /// Why nothing at the commit runs for `event`, when no CI file there names it;
+    /// `None` when one does, and when that cannot be told.
+    fn unnamed_event_async<'a>(
+        &'a self,
+        _repo_path: &'a Path,
+        _commit_sha: &'a str,
+        _event: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Return the validated manual-run form at an immutable commit.

@@ -312,9 +312,13 @@ pub(crate) async fn insert_with_repo_number(
     Ok(issue)
 }
 
-/// Refuse to put an issue into a milestone that was deleted since the caller
-/// found it, and keep it from being deleted until `txn` has committed.
-async fn hold_milestone(txn: &DatabaseTransaction, milestone: Option<i64>) -> Result<()> {
+/// Refuse to put an issue or a pull request into a milestone that was deleted
+/// since the caller found it, and keep it from being deleted until `txn` has
+/// committed.
+pub(crate) async fn hold_milestone(
+    txn: &DatabaseTransaction,
+    milestone: Option<i64>,
+) -> Result<()> {
     match milestone {
         Some(id) if !rg_db::ops::milestone_ops::hold(txn, id).await? => {
             Err(crate::error::not_found("milestone"))

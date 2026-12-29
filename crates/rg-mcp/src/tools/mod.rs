@@ -236,7 +236,8 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "body":  { "type": "string", "description": "PR body (Markdown)" },
                     "head":  { "type": "string", "description": "Head branch. 'owner:branch' for a fork, or 'branch' for same-repo." },
                     "base":  { "type": "string", "description": "Base branch to merge into" },
-                    "draft": { "type": "boolean", "description": "Open as draft" }
+                    "draft": { "type": "boolean", "description": "Open as draft" },
+                    "milestone_id": { "type": "number", "description": "Milestone id. Needs write access to the repository." }
                 },
                 "required": ["owner", "repo", "title", "head", "base"]
             }
@@ -1295,7 +1296,10 @@ fn tool_create_pr(state: &AppState, args: &Value) -> String {
         return "Error: title, head and base are required".into();
     }
     let api_path = repo.api("/pulls");
-    let body = body_from(args, &["title", "body", "head", "base", "draft"]);
+    let body = body_from(
+        args,
+        &["title", "body", "head", "base", "draft", "milestone_id"],
+    );
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }

@@ -35,6 +35,7 @@ pub mod kept_files;
 // Elsewhere patterns are read, to be refused, and never matched.
 #[cfg_attr(not(unix), expect(dead_code))]
 pub mod kept_paths;
+pub mod label_images;
 pub mod leftover;
 pub mod live_log;
 pub mod log_cut;

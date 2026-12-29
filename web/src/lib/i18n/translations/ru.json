@@ -1001,6 +1001,8 @@
     "meta": "№{number} · {author} · {date}",
     "draft": "Черновик",
     "mark_ready": "Отметить как готовый к проверке",
+    "branch_of_a_fork": "{branch} (из форка)",
+    "milestones_unavailable": "Не удалось загрузить этапы.",
     "convert_draft": "Преобразовать в черновик",
     "state": {
       "open": "⑂ Открыт",
@@ -1052,6 +1054,7 @@
       "queue_title": "Очередь слияния репозитория",
       "queue_position": "Позиция в очереди слияния: {position}",
       "queue_waiting": "Слияние способом «{strategy}», когда пул-реквест окажется первым в очереди и будут выполнены правила защиты.",
+      "queue_unchecked": "Результат слияния не проверит ни один пайплайн: {reason}",
       "queue_entry": "№{position} · PR №{number} · {title}"
     },
     "verdict": {

@@ -1001,6 +1001,8 @@
     "meta": "#{number} 由 {author} 于 {date} 创建",
     "draft": "草稿",
     "mark_ready": "标记为可审查",
+    "branch_of_a_fork": "{branch}（来自复刻）",
+    "milestones_unavailable": "无法加载里程碑。",
     "convert_draft": "转为草稿",
     "state": {
       "open": "⑂ 开放",
@@ -1052,6 +1054,7 @@
       "queue_title": "仓库合并队列",
       "queue_position": "当前位于合并队列第 {position} 位",
       "queue_waiting": "轮到此请求且保护规则满足后使用 {strategy} 合并。",
+      "queue_unchecked": "没有流水线检查合并后的结果：{reason}",
       "queue_entry": "#{position} · 拉取请求 #{number} · {title}"
     },
     "verdict": {

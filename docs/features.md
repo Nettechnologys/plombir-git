@@ -129,7 +129,8 @@ clone does. The merge queue needs git 2.41 or newer on the server for that.
 ## Merge queue
 
 The queue builds a speculative merge against the current base branch and waits
-for its CI before merging. A pull request from a fork requires explicit CI approval of its current
+for its CI before merging. That CI is of the event `merge_group`. If no CI file names
+it, nothing checks the merge itself, and the pull request in the queue says so. A pull request from a fork requires explicit CI approval of its current
 head by an active human maintainer with write access to the base repository,
 even if no CI is configured. Enqueueing by a human or bot does not grant that
 approval. A changed head or an approver who no longer meets those requirements

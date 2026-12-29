@@ -1001,6 +1001,8 @@
     "meta": "#{number} opened {date} by {author}",
     "draft": "Draft",
     "mark_ready": "Mark ready for review",
+    "branch_of_a_fork": "{branch} (from a fork)",
+    "milestones_unavailable": "The milestones could not be loaded.",
     "convert_draft": "Convert to draft",
     "state": {
       "open": "⑂ Open",
@@ -1052,6 +1054,7 @@
       "queue_title": "Repository merge queue",
       "queue_position": "Position {position} in the merge queue",
       "queue_waiting": "Merge with {strategy} when this request reaches the head and protection rules pass.",
+      "queue_unchecked": "No pipeline checks the merged result: {reason}",
       "queue_entry": "#{position} · PR #{number} · {title}"
     },
     "verdict": {

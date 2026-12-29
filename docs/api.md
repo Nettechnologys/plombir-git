@@ -32,8 +32,10 @@ or not the target exists; `GET /repos/{owner}` answers `404` for a private
 organization the caller can see nothing of. `GET /artifacts/{id}` is `404` once
 the repository is deleted, and no longer carries `file_path`. The lists of
 one's own tokens, agent profiles and agent runs leave out the name of a
-repository the reader can no longer read. A token confined to repositories is
-not redirected to the new address of one outside its list.
+repository the reader can no longer read. A pull request says in
+`head_repository` which fork its `head_branch` is in only to those who can read
+the fork; `head_repo_id` tells everybody that it is one. A token confined to
+repositories is not redirected to the new address of one outside its list.
 
 On a public repository, who has access is told only to those who can write to
 it: `GET …/collaborators` needs write access, and the branch and tag protection

@@ -78,12 +78,16 @@ impl QueueFixture {
     }
 
     async fn is_skipped(&self, pipeline_id: i64) {
+        self.comes_to(pipeline_id, "skipped").await;
+    }
+
+    async fn comes_to(&self, pipeline_id: i64, wanted: &str) {
         let last = std::sync::Mutex::new(String::new());
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&self.db, pipeline_id).await;
                 let status = pipeline.unwrap().unwrap().status;
-                if status == "skipped" {
+                if status == wanted {
                     break;
                 }
                 *last.lock().unwrap() = status;
@@ -92,6 +96,46 @@ impl QueueFixture {
         })
         .await
         .unwrap_or_else(|_| panic!("the pipeline is {}", last.lock().unwrap()));
+    }
+
+    /// Protect `main` with a rule that names `check`, and turn auto-merge on, which
+    /// waits for that.
+    async fn waits_for_check(&self, owner: &str, check: &str) {
+        let rule = json!({
+            "branch_name": "main", "require_pr": true, "require_status_check": true,
+            "required_status_checks": [check],
+        });
+        let (status, body) = self
+            .ask(owner, Method::POST, "/branches/protection", rule)
+            .await;
+        assert_eq!(status, 201, "{owner}: {body}");
+        let url = format!("{}/api/v1/repos/{owner}/app/pulls/1/auto-merge", self.base);
+        let auto = merge_of(&url, &self.token).await;
+        let (status, waits) = self
+            .ask(owner, Method::PUT, "/pulls/1/auto-merge", auto)
+            .await;
+        assert_eq!(status, 200, "{owner}: {waits}");
+        assert_eq!(waits["status"], "pending", "{owner}: {waits}");
+        assert!(
+            waits["reason"].to_string().contains(check),
+            "{owner}: {waits}"
+        );
+    }
+
+    /// The auto-merge takes place, without a regular pass.
+    async fn is_merged(&self, what: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let pr = rg_db::ops::pull_request_ops::find_by_id(&self.db, self.pr_id).await;
+            if pr.unwrap().unwrap().state == "merged" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what}: nobody looked at the auto-merge"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The latest pipeline of `trigger`, once there is one.
@@ -119,7 +163,7 @@ impl QueueFixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_with_nothing_to_run_is_answered_shown_and_told_as_skipped() {
-    use sea_orm::EntityTrait;
+    use sea_orm::{ConnectionTrait, EntityTrait};
 
     for (kind, external, later) in KINDS {
         let owner = format!("told-{kind}");
@@ -178,6 +222,11 @@ async fn a_run_with_nothing_to_run_is_answered_shown_and_told_as_skipped() {
             for stage in shown["stages"].as_array().expect("the stages") {
                 assert_eq!(stage["stage"]["status"], "skipped", "{kind}: {shown}");
             }
+            // As an older server has stored it.
+            let old = format!("UPDATE pipelines SET status = 'success' WHERE id = {id}");
+            stand.db.execute_unprepared(&old).await.unwrap();
+            let (_, shown) = stand.ask(&owner, Method::GET, &path, json!({})).await;
+            assert_eq!(shown["pipeline"]["status"], "skipped", "{kind}: {shown}");
         }
 
         let hook = hook["id"].as_i64().expect("the hook");
@@ -417,5 +466,175 @@ async fn a_merge_group_nothing_has_checked_leaves_the_queue() {
         if external {
             assert_eq!(stand.main(), before, "{kind}: `main` has moved");
         }
+    }
+}
+
+/// A rule that names its checks may let a merge through on a pipeline that ran nothing.
+/// When that pipeline is the last thing the merge waits for, its end is what wakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_merge_with_a_named_check_goes_on_when_the_pipeline_is_skipped() {
+    for (kind, external, later) in KINDS {
+        let owner = format!("named-{kind}");
+        let stand = stand(&owner, &workflow("pull_request", "push", later), external).await;
+        let first = stand.pipeline_of("pull_request").await;
+        if external && later {
+            stand.a_runner_asks("asks").await;
+        }
+        stand.is_skipped(first).await;
+        stand.waits_for_check(&owner, "external-ci").await;
+
+        // The check is there before the next pipeline ends, and wakes nobody itself.
+        let pr = rg_db::ops::pull_request_ops::find_by_id(&stand.db, stand.pr_id).await;
+        let pr = pr.unwrap().unwrap();
+        rg_core::repo::service::create_commit_status(
+            &stand.db,
+            stand.repo_id,
+            pr.head_sha.as_deref().expect("a head"),
+            "success",
+            "external-ci",
+            None,
+            None,
+            pr.author_id,
+        )
+        .await
+        .unwrap();
+        let again = format!("/pipelines/{first}/retry");
+        let (status, run) = stand.ask(&owner, Method::POST, &again, json!({})).await;
+        assert_eq!(status, 201, "{kind}: {run}");
+        if external && later {
+            stand.a_runner_asks("asks-again").await;
+        }
+        stand.is_skipped(run["id"].as_i64().unwrap()).await;
+        stand.is_merged(kind).await;
+    }
+}
+
+/// So may it on one job of the branch's own pipeline, whatever that comes to in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_merge_goes_on_when_the_pipeline_with_its_check_ends_otherwise() {
+    let steps = "    runs-on: ubuntu-latest\n    steps:\n";
+    for (end, after) in [
+        ("failed", format!("{steps}      - run: exit 1\n")),
+        ("canceled", format!("{steps}      - run: sleep 120\n")),
+        (
+            "waiting_approval",
+            format!("    environment: production\n{steps}      - run: echo ran\n"),
+        ),
+    ] {
+        let owner = format!("beside-{}", end.replace('_', "-"));
+        let test = format!("on: pull_request\njobs:\n  test:\n{steps}      - run: echo ran\n");
+        let branch = format!(
+            "on: workflow_dispatch\njobs:\n  lint:\n{steps}      - run: echo ran\n  after:\n    needs: lint\n{after}"
+        );
+        let files = [
+            (".gitea/workflows/ci.yml", test.as_str()),
+            (".gitea/workflows/branch.yml", branch.as_str()),
+        ];
+        let stand = QueueFixture::build_on(&owner, "app", &files, |state| {
+            state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+            state.allow_host_runner = true;
+        })
+        .await;
+        let now = chrono::Utc::now();
+        rg_db::ops::ci_environment_ops::create_with_approvers(
+            &stand.db,
+            None,
+            rg_db::entities::ci_environment::ActiveModel {
+                repo_id: sea_orm::ActiveValue::Set(stand.repo_id),
+                name: sea_orm::ActiveValue::Set("production".to_string()),
+                protected: sea_orm::ActiveValue::Set(true),
+                required_approvals: sea_orm::ActiveValue::Set(1),
+                allowed_approver_ids: sea_orm::ActiveValue::Set(None),
+                created_at: sea_orm::ActiveValue::Set(now),
+                updated_at: sea_orm::ActiveValue::Set(now),
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let of_the_pull_request = stand.pipeline_of("pull_request").await;
+        stand.comes_to(of_the_pull_request, "success").await;
+        stand.waits_for_check(&owner, "branch/lint").await;
+
+        let (status, run) = stand
+            .ask(
+                &owner,
+                Method::POST,
+                "/pipelines",
+                json!({ "ref": "feature" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{end}: {run}");
+        let id = run["id"].as_i64().unwrap();
+        if end == "canceled" {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let jobs = rg_db::ops::pipeline_ops::job_names_and_statuses(&stand.db, id).await;
+                let jobs = jobs.unwrap();
+                if jobs.contains(&("branch/after".to_string(), "running".to_string())) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{jobs:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let path = format!("/pipelines/{id}/cancel");
+            let (status, body) = stand.ask(&owner, Method::POST, &path, json!({})).await;
+            assert_eq!(status, 200, "{end}: {body}");
+        }
+        stand.comes_to(id, end).await;
+        stand.is_merged(end).await;
+    }
+}
+
+/// W27N-N3: a job that the pull request's pipeline leaves to the one of the branch is
+/// waited for there, by the merge queue as by an auto-merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_the_pull_request_skips_is_waited_for_in_the_pipeline_of_the_branch() {
+    let steps = "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ran\n";
+    let workflow = format!(
+        "on: [pull_request, workflow_dispatch]\njobs:\n  test:\n{steps}  deploy:\n    \
+         if: github.event_name != 'pull_request'\n{steps}"
+    );
+    for queued in [true, false] {
+        let owner = if queued { "left-queue" } else { "left-auto" };
+        let stand = stand(owner, &workflow, false).await;
+        let of_the_pull_request = stand.pipeline_of("pull_request").await;
+        stand.comes_to(of_the_pull_request, "success").await;
+        if queued {
+            let rule = json!({
+                "branch_name": "main", "require_pr": true, "require_status_check": true,
+                "required_status_checks": ["ci/test", "ci/deploy"],
+            });
+            let (status, body) = stand
+                .ask(owner, Method::POST, "/branches/protection", rule)
+                .await;
+            assert_eq!(status, 201, "{body}");
+            let path = "/pulls/1/merge-queue";
+            let url = format!("{}/api/v1/repos/{owner}/app{path}", stand.base);
+            let merge = merge_of(&url, &stand.token).await;
+            let (status, waits) = stand.ask(owner, Method::PUT, path, merge).await;
+            assert_eq!(status, 200, "{waits}");
+            let reason = waits["process"]["waiting_reason"].as_str();
+            let reason = reason.unwrap_or_else(|| panic!("it does not wait: {waits}"));
+            assert!(
+                reason.contains("[\"ci/deploy\"] are missing or failed"),
+                "{reason}"
+            );
+        } else {
+            stand.waits_for_check(owner, "ci/deploy").await;
+        }
+
+        let (status, run) = stand
+            .ask(
+                owner,
+                Method::POST,
+                "/pipelines",
+                json!({ "ref": "feature" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{run}");
+        stand.comes_to(run["id"].as_i64().unwrap(), "success").await;
+        stand.is_merged(owner).await;
     }
 }

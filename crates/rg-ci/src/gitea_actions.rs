@@ -604,7 +604,7 @@ const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
     "workflow_run",
 ];
 
-fn is_without_a_source(name: &str) -> bool {
+pub(crate) fn is_without_a_source(name: &str) -> bool {
     EVENTS_WITHOUT_A_SOURCE.contains(&name)
 }
 
@@ -4363,6 +4363,15 @@ impl GiteaWorkflow {
             }
         }
         remaining.into_iter().map(str::to_owned).collect()
+    }
+
+    /// Whether the file names `event` at all, whatever filters it puts on it.
+    pub(crate) fn names(&self, event: &str) -> bool {
+        // The merge queue's alias, as below.
+        let is_named = |name: &String| {
+            name == event || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
+        };
+        self.on.declared().iter().any(is_named)
     }
 
     /// Check if this workflow should be triggered for the given event and ref.

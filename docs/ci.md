@@ -14,7 +14,8 @@ so a pipeline always runs the configuration that was committed with the code.
 **Which format wins:** the Actions workflows are tried first, from the first of
 `.forgejo/workflows`, `.gitea/workflows` and `.github/workflows` the commit has —
 Forgejo's order. The native file is used when none of these directories is at
-the commit, or when no workflow in the one read is triggered by this event. If
+the commit, or when no workflow in the one read is triggered by this event, and
+its own [`on`](#on) has to name the event too. If
 nothing exists the trigger is refused with a message naming every path. Workflows that exist but sit out the event are not
 that refusal: a push to the branch of a repository whose only workflow is
 `on: pull_request` simply runs nothing — no pipeline, the way Gitea and GitHub
@@ -23,6 +24,10 @@ the event and the ref. A manual run takes a branch or a tag; any other ref, such
 as the ones the server keeps for pull requests, is answered like one that does not
 exist. The native format is also the supported escape hatch
 for everything the Actions subset cannot express.
+
+**Which events start it:** a file that does not say runs for a push, for a manual
+run and for the [merge queue](features.md#merge-queue), and **not for a pull
+request**. The key [`on`](#on) chooses.
 
 **Unknown keys are refused, not ignored.** Every job block, the `concurrency`
 block and the `cache` block carry a closed schema: a misspelled key fails the
@@ -45,6 +50,10 @@ name before its blob is loaded:
 Every key the format accepts, in one file:
 
 ```yaml
+on:
+  - push
+  - workflow_dispatch
+
 stages:
   - build
   - test
@@ -106,6 +115,7 @@ deploy:
 
 | Key | Type | Meaning |
 |-----|------|---------|
+| `on` | string or list of strings | The events that start the file. See [`on`](#on). |
 | `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Jobs of a stage are started and shown in the order of the file. Optional — see the note below. |
 | `concurrency` | block | Serializes or cancels pipelines that share a group. See [Concurrency](#concurrency). |
 | *anything else* | block | A **job**. The key is the job's name and the value is a [job block](#jobs). |
@@ -125,6 +135,58 @@ deploy:
 > second declaration would take the jobs and leave the first stage permanently
 > empty), and a file that declares no jobs at all is refused rather than run as
 > an empty, and therefore green, pipeline.
+
+## `on`
+
+Which events start the file, one name or a list of them:
+
+```yaml
+on: [push, pull_request]
+
+check:
+  image: python:3-slim
+  script:
+    - python3 ci/check.py
+```
+
+| Event | Emitted by | Without `on` |
+|-------|------------|--------------|
+| `push` | A push of a branch or a tag. | runs |
+| `pull_request` | A pull request opened, updated or reopened. | **does not run** |
+| `workflow_dispatch` | The Run button, or the API. | runs |
+| `merge_group` | The merge queue's speculative merge. | runs |
+
+With the key the file runs for what it names and for nothing else. `on: pull_request`
+alone starts nothing on a push, has no manual run, and has no pipeline for the merge
+queue, which then merges by the checks of the pull request alone. The form of a manual
+run and the pull request in the queue say which event is missing.
+
+- **A pull request** runs the file and the code of its head, not those of its base. The
+  head of a fork, or of an agent, is not read before somebody with write access has
+  approved it. `CI_EVENT` and `github.event_name` are `pull_request`, `CI_REF` is
+  `refs/pull/<n>/head`, `CI_HEAD_REF` and `CI_BASE_REF` name the two branches. A job
+  with [`only`](#only) and the name of a branch is left out: that is not its ref.
+- **`on: [push, pull_request]` starts two pipelines at one commit** when the branch of an
+  open pull request is pushed, one for each event. To check only what is to be merged,
+  write `on: pull_request`. A [`concurrency`](#concurrency) group with `${{ ref }}` in it
+  and `cancel_in_progress: true` stops the run of the older commit in each of the two;
+  one group for both would have them cancel each other.
+- **A [branch rule](branch-protection.md#which-status-checks-count) goes by the pipeline
+  of the pull request** when there are two. One that names no checks lets the merge
+  through when that one is green, also when the pipeline of the push has failed: name
+  the jobs, or do without `push`. A job the rule names and the pull request's pipeline
+  skipped, for its `if: github.event_name == 'push'`, is looked for in the pipeline of
+  the push.
+- **There are no filters** of branches or paths here, as an Actions workflow has under
+  its `on`. A job has [`only`](#only) and [`if`](#if).
+- An unknown name, a name that is there twice, an empty list or an empty value is
+  refused, with the name. `schedule` and `workflow_call` are for Actions workflows. An
+  event that [only GitHub has](gitea-actions.md#events-github-has-and-plombir-git-does-not),
+  such as `release`, is no mistake: a skipped job `CI configuration: .plombir-git-ci.yml`
+  tells of it, and a file that names no other never runs.
+- A job may still be called `on`: a block with a `script` is a job there as well.
+- YAML 1.1 reads an unquoted `on` as `true`. Plombir Git does not, but an editor or a
+  linter may complain; `"on":` is the same key.
 
 ## Jobs
 
@@ -239,8 +301,9 @@ runnable at all, and both refuse loudly rather than falling back:
 - `image` is **not** set and host execution is disabled (`ci.allow_host_runner`
   is `false`, which is the default) — the job fails immediately. Give the job an
   image, route it to a dedicated runner with `tags` (which needs
-  `ci.external_runners`, see [`tags`](#tags)), or have the operator enable host
-  execution on a trusted instance.
+  `ci.external_runners`, see [`tags`](#tags)), or have the operator name an
+  [image for one of its labels](#an-image-for-a-label) or enable host execution on a
+  trusted instance.
 
 **An external runner runs such a job unless it is told not to:** as a shell on its
 own host, as the user the runner runs as, so whoever may push a workflow may run
@@ -252,7 +315,7 @@ the authors of its jobs may not read.
 
 So a default instance — Docker execution off, host execution off, no external
 runners — runs no job at all. The operator turns one of the three on first; with
-Docker on, every job wants an `image`.
+Docker on, every job wants an `image`, its own or that of its label.
 
 The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 (an IPv6 registry is written in brackets, digests are `sha256:`, `sha384:` or
@@ -272,6 +335,50 @@ capabilities stay dropped. That needs the runner to run as the user that runs
 the rootless daemon. The runner asks the daemon once per process; when
 `docker info` does not answer, the job runs as the runner's uid and its log
 says that writing to `/workspace` may fail on a rootless daemon.
+
+#### An image for a label
+
+Nearly every Actions workflow says `runs-on: ubuntu-latest` and names no container.
+The operator says once what such a label means, and the workflow runs as it is:
+
+```toml
+[ci]
+docker = true
+label_images = { "ubuntu-latest" = "node:22-bookworm" }
+```
+
+- A job **without** an `image` (`container:` in an Actions workflow) that asks for
+  the label, in `runs-on:` or in [`tags`](#tags), runs in that image. An image the
+  job names itself comes first.
+- The label must also be among `ci.runner_labels`, or the server's own runner does not
+  take the job. `self-hosted`, `ubuntu-latest` and the other `ubuntu-*` are there unless
+  the setting names others.
+- Of several labels the first one in the job's own order that has an image decides.
+  Upper and lower case are the same, and two entries that differ in nothing else stop
+  the start, as an entry does that is no image.
+- It is a job in a container like any other: services, caches, artifacts and actions
+  work the same, `ci.allow_host_runner` does not matter for it, and with
+  `ci.docker = false` it is refused rather than run on the host.
+- The first line of its log names the image, the label and the setting.
+
+The setting is only for the server's own runner. An external runner has a
+[`label_images`](runner.md#an-image-for-a-label) of its own, in its `runner.toml`.
+Without the setting no label has an image.
+
+The image needs `bash` and `git`, and Node.js for JavaScript actions
+(`actions/setup-node` and most others). It is not the machine GitHub gives a job:
+that one has hundreds of programs installed, and a workflow that relies on one of
+them needs an image that has it, or a step that installs it. These run the starter
+workflows of GitHub unchanged:
+
+| Label | Image | For |
+|-------|-------|-----|
+| `ubuntu-latest` | `node:22-bookworm` | Node.js, and what an action such as `setup-node` or `setup-go` installs. Has Git, Python 3 and a C compiler |
+| `ubuntu-latest` | `rust:1-bookworm` | Rust, with `run:` steps only: it has no Node.js |
+
+Actions such as `actions/setup-node` also have to be
+allowed to load from where they are: `[ci]` `actions_sources`, see
+[Composite actions](gitea-actions.md#composite-actions).
 
 ### `only`
 
@@ -363,6 +470,11 @@ accepted as a synonym.
   `case(condition, value, …, otherwise)`, `success()`. What each does is described
   with the [`if:` of a workflow](gitea-actions.md#if).
 
+`if` chooses among the jobs of a pipeline that has started, and starts none: with
+`github.event_name == 'pull_request'` a job is skipped every time unless
+[`on`](#on) names that event. In the example above `lint` runs for a push and is
+skipped in a manual run.
+
 Anything else — an unknown context name, an unsupported function — is refused
 when the pipeline is triggered, naming the job and the reason.
 
@@ -377,7 +489,9 @@ It ends at once if there was nothing to run from the start, and the answer to
 comes first: the pipeline is `failed` or `canceled`.
 
 - A [branch rule](branch-protection.md#a-pipeline-that-ran-nothing) that asks for a
-  green pipeline and names no checks does not accept it, and it starts no auto-merge.
+  green pipeline and names no checks does not accept it, and auto-merge stays pending.
+- A rule that names its checks is judged by them, and an auto-merge that waits for one
+  is tried again when the pipeline is over, whatever it came to.
 - The [merge queue](features.md#merge-queue) fails the entry, with the reason, and
   goes on with the next one.
 - The webhook `ci.status` is sent once with `"status": "skipped"`, and the metric

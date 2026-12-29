@@ -663,6 +663,14 @@ pub async fn get_pipeline(
     if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
         return error.into_response();
     }
+    // An older server stored a pipeline that ran nothing as a success, and a merge is
+    // refused on it like on one stored as skipped.
+    let nothing_ran = !jobs.is_empty() && jobs.iter().all(|job| job.status == "skipped");
+    let status = if nothing_ran && pipeline.status == "success" {
+        "skipped".to_string()
+    } else {
+        pipeline.status.clone()
+    };
     let mut jobs_by_stage: std::collections::HashMap<i64, Vec<JobSummaryResponse>> =
         std::collections::HashMap::new();
     for mut job in jobs {
@@ -727,7 +735,7 @@ pub async fn get_pipeline(
             repo_id: pipeline.repo_id,
             commit_sha: pipeline.commit_sha,
             ref_name: pipeline.ref_name,
-            status: pipeline.status,
+            status,
             trigger_type: pipeline.trigger_type,
             triggered_by: pipeline.triggered_by,
             run_name: pipeline.run_name,
@@ -1472,7 +1480,7 @@ pub async fn cancel_pipeline(
             crate::live_job_log::forget_ended(&state).await;
             state
                 .post_push_context()
-                .spawn_queue_after_cancel(&state.db, &pipeline);
+                .spawn_merges_after_cancel(&state.db, &pipeline);
             Json(serde_json::json!({"id": id, "status": "canceled"})).into_response()
         }
         // The pipeline finished on its own before the cancel landed. The
@@ -1520,7 +1528,7 @@ pub(crate) async fn pipeline_in_repo(
     }
 }
 
-async fn resolve_repo_storage_owner(
+pub(crate) async fn resolve_repo_storage_owner(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
     route_owner: &str,
@@ -1779,7 +1787,7 @@ async fn resolve_named_ref(
     Ok(None)
 }
 
-async fn resolve_commit_sha(
+pub(crate) async fn resolve_commit_sha(
     repo_path: &std::path::Path,
     ref_name: &str,
 ) -> anyhow::Result<Option<String>> {
