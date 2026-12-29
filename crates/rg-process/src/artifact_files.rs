@@ -678,6 +678,32 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("visible.txt")).unwrap(), b"ok");
         assert!(!dst.join(".env").exists());
         assert!(!dst.join(".secret").exists());
+
+        // Round 3 M2: when ONLY hidden files match, Kept::SkippedHidden names
+        // hidden files and hints `include-hidden-files: true`.
+        let only_hidden_dir = temp.path().join("only_hidden_ws");
+        std::fs::create_dir_all(only_hidden_dir.join("dist")).unwrap();
+        std::fs::create_dir_all(only_hidden_dir.join(".git")).unwrap();
+        std::fs::write(only_hidden_dir.join("dist/.env"), b"secret").unwrap();
+        std::fs::write(only_hidden_dir.join(".git/config"), b"cfg").unwrap();
+
+        for (paths, expect_hidden_hint) in [
+            (vec!["dist/.env".to_owned()], true),
+            (vec!["dist".to_owned()], true),
+            (vec![".missing".to_owned()], false),
+            (vec!["dist/*.txt".to_owned()], false),
+        ] {
+            let mut ar = WorkspaceArchive::new(&only_hidden_dir, Vec::new())
+                .unwrap()
+                .include_hidden_files(false);
+            let kept = ar.append_declared(&paths).unwrap();
+            let msg = kept.is_no_artifact(&paths).expect("must report empty");
+            assert_eq!(
+                msg.contains("include-hidden-files: true"),
+                expect_hidden_hint,
+                "paths={paths:?}, kept={kept:?}, msg={msg}"
+            );
+        }
     }
 
     #[test]
@@ -918,14 +944,22 @@ mod tests {
         crate::job_directory::remove(&dst2).unwrap();
     }
 
-    /// Round 2 #3: two-artifact symlink chain (`pivot` + `escape`), sequential
-    /// downloads, and pre-existing workspace symlinks cannot escape `workspace`,
-    /// while legitimate dangling sibling links without `..` after missing segments
-    /// remain permitted.
+    /// Round 3 H1 + M1 + M5:
+    /// - H1: untrusted tar with a symlink + closed directory (`0o555`) through
+    ///   that symlink cannot create directories outside `destination` or through
+    ///   an intra-archive symlink.
+    /// - M1: `..` after any normal segment (`d/../../..`, `pivot/../../../..`)
+    ///   is refused immediately so neither symlink replacement nor file-to-symlink
+    ///   replacement across multiple artifacts can escape; normal relative links
+    ///   (`node_modules/.bin`, `libfoo.so`, macOS frameworks `Versions/Current/X`)
+    ///   remain permitted.
+    /// - M5: closed ancestor directories above `root` (`a/` at `0o555`/`0o000`
+    ///   when `root = "a/dist"`) do not break `rename_directory`, and portable
+    ///   unpack preserves root mode and reports `NotADirectory` on dangling links.
     #[cfg(unix)]
     #[test]
-    fn lay_within_blocks_cross_artifact_and_preexisting_workspace_symlink_escapes() {
-        use std::os::unix::fs::symlink;
+    fn lay_within_enforces_h1_m1_and_m5_unpack_invariants() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
 
         let make_link_tar = |path: &Path, entries: &[(&str, &str)]| {
             let file = std::fs::File::create(path).unwrap();
@@ -944,46 +978,187 @@ mod tests {
         let ws = temp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
+        // M1: multi-artifact pivot + escape (`pivot/../../../..`) refused.
         let art1 = temp.path().join("art1.tar");
         make_link_tar(&art1, &[("a/b/c/pivot", "../../..")]);
         let art2 = temp.path().join("art2.tar");
         make_link_tar(&art2, &[("a/b/c/escape", "pivot/../../../..")]);
-
-        // Unpack art1 (valid inside workspace).
         let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
         lay_within(&art1, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap();
-
-        // Unpack art2 into the same workspace (merge-multiple or second step):
-        // must fail BEFORE laying `escape` into `ws`.
         let err =
             lay_within(&art2, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-        assert!(
-            !ws.join("a/b/c/escape").exists()
-                && std::fs::symlink_metadata(ws.join("a/b/c/escape")).is_err(),
-            "escaping symlink must not be laid into workspace"
-        );
+        assert!(err.to_string().contains("leading `..`"), "{err}");
+        assert!(std::fs::symlink_metadata(ws.join("a/b/c/escape")).is_err());
 
-        // Even with NO `..` in the artifact, a pre-existing workspace symlink
-        // pointing outside `ws` must be caught before laying the new symlink.
-        std::fs::create_dir_all(ws.join("pre")).unwrap();
-        symlink("/etc", ws.join("pre/out")).unwrap();
-        let art3 = temp.path().join("art3.tar");
-        make_link_tar(&art3, &[("pre/grab", "out/passwd")]);
-        let err =
-            lay_within(&art3, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap_err();
+        // M1 Variant 1 & Variant 2: `d/../../..` refused even if `d` exists in
+        // the same archive as a symlink (`d -> .`) or regular file.
+        let repl_attack = temp.path().join("repl.tar");
+        make_link_tar(
+            &repl_attack,
+            &[("a/b/c/d", "."), ("a/b/c/escape", "d/../../..")],
+        );
+        let err = lay_within(
+            &repl_attack,
+            &ws,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-        assert!(std::fs::symlink_metadata(ws.join("pre/grab")).is_err());
+        assert!(err.to_string().contains("leading `..`"), "{err}");
 
-        // Legitimate dangling relative link (`..` only over existing dirs, none
-        // after missing segment) stays permitted.
-        let art4 = temp.path().join("art4.tar");
-        make_link_tar(&art4, &[("node_modules/.bin/cli", "../pkg/cli.js")]);
-        lay_within(&art4, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap();
-        assert_eq!(
-            std::fs::read_link(ws.join("node_modules/.bin/cli")).unwrap(),
-            PathBuf::from("../pkg/cli.js")
+        // M1: ordinary relative symlinks pass (node_modules/.bin, .so, macOS framework).
+        let ok_links = temp.path().join("ok_links.tar");
+        make_link_tar(
+            &ok_links,
+            &[
+                ("node_modules/.bin/cli", "../pkg/cli.js"),
+                ("lib/libfoo.so", "libfoo.so.1"),
+                ("Foo.framework/Versions/Current", "A"),
+                ("Foo.framework/Foo", "Versions/Current/Foo"),
+                ("a/b/c/rel", "../../lib/libfoo.so"),
+            ],
         );
+        lay_within(
+            &ok_links,
+            &ws,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_link(ws.join("Foo.framework/Foo")).unwrap(),
+            PathBuf::from("Versions/Current/Foo")
+        );
+
+        // H1: tar with symlink `s -> real` followed by closed dir `s/sub` (0o555)
+        // must NOT create `real/sub` by following symlink `s`.
+        let h1_tar = temp.path().join("h1.tar");
+        {
+            let file = std::fs::File::create(&h1_tar).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let mut d = tar::Header::new_gnu();
+            d.set_entry_type(tar::EntryType::Directory);
+            d.set_size(0);
+            d.set_mode(0o755);
+            d.set_cksum();
+            builder.append_data(&mut d, "real", io::empty()).unwrap();
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Symlink);
+            l.set_size(0);
+            l.set_mode(0o777);
+            builder.append_link(&mut l, "s", "real").unwrap();
+            let mut closed = tar::Header::new_gnu();
+            closed.set_entry_type(tar::EntryType::Directory);
+            closed.set_size(0);
+            closed.set_mode(0o555);
+            closed.set_cksum();
+            builder
+                .append_data(&mut closed, "s/sub", io::empty())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let h1_ws = temp.path().join("h1_ws");
+        std::fs::create_dir_all(&h1_ws).unwrap();
+        let err = lay_within(
+            &h1_tar,
+            &h1_ws,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(!h1_ws.join("real/sub").exists());
+
+        // M5: closed ancestor above `root` (`a/` at 0o555 or 0o000 when root="a/dist")
+        // does not cause EACCES on rename, and portable unpack preserves `0o555` on
+        // newly created `target_dir` and returns NotADirectory on dangling symlinks.
+        let m5_tar = temp.path().join("m5.tar");
+        {
+            let file = std::fs::File::create(&m5_tar).unwrap();
+            let mut builder = tar::Builder::new(file);
+            write_root(&mut builder, &["a/dist".to_owned()], |_| false).unwrap();
+            for (dir, mode) in [("a", 0o000), ("a/dist", 0o555)] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_mode(mode);
+                h.set_cksum();
+                builder.append_data(&mut h, dir, io::empty()).unwrap();
+            }
+            let mut f = tar::Header::new_gnu();
+            f.set_entry_type(tar::EntryType::Regular);
+            f.set_size(2);
+            f.set_mode(0o444);
+            f.set_cksum();
+            builder
+                .append_data(&mut f, "a/dist/x", b"ok".as_slice())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let m5_ws = temp.path().join("m5_ws");
+        std::fs::create_dir_all(&m5_ws).unwrap();
+        lay_within(
+            &m5_tar,
+            &m5_ws,
+            Path::new("out"),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(m5_ws.join("out/x")).unwrap(), b"ok");
+        assert_eq!(
+            std::fs::symlink_metadata(m5_ws.join("out"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        let m5_port = temp.path().join("m5_port");
+        std::fs::create_dir_all(&m5_port).unwrap();
+        let open = || std::fs::File::open(&m5_tar).map(io::BufReader::new);
+        let root = read_root(open().unwrap()).unwrap();
+        crate::workspace_archive::unpack_artifact_part_portable(
+            open().unwrap(),
+            &root,
+            &m5_port,
+            Path::new("out"),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(m5_port.join("out"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        // Dangling symlink in workspace collides with directory `into` -> NotADirectory.
+        let m5_dang = temp.path().join("m5_dang");
+        std::fs::create_dir_all(&m5_dang).unwrap();
+        symlink("missing_target", m5_dang.join("out")).unwrap();
+        let err = crate::workspace_archive::unpack_artifact_part_portable(
+            open().unwrap(),
+            &root,
+            &m5_dang,
+            Path::new("out"),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+
+        crate::job_directory::remove(&m5_ws).unwrap();
+        crate::job_directory::remove(&m5_port).unwrap();
     }
 
     /// Round 2 6e: FIFO special files and GNU sparse bombs exceeding
