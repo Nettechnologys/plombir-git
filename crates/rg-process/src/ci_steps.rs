@@ -35,7 +35,7 @@ use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus
 use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
-use crate::kept_files::{check_actions_artifact, check_artifact, check_cache};
+use crate::kept_files::{check_actions_artifact, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -2100,8 +2100,7 @@ impl BuiltInRun {
             // The server refuses the same before the job starts, unless it takes a
             // step to tell.
             let usable = match (&action.does, &with) {
-                (BuiltIn::Artifact { .. }, Some((name, paths))) => check_artifact(name, paths),
-                (BuiltIn::Upload { .. }, Some((name, paths))) => {
+                (BuiltIn::Artifact { .. } | BuiltIn::Upload { .. }, Some((name, paths))) => {
                     check_actions_artifact(name, paths)
                 }
                 (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),

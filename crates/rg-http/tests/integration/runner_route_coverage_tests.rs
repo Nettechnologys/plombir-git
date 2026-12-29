@@ -216,6 +216,16 @@ const ROUTE_EXPECTATIONS: [RouteExpectation; 15] = [
         route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts",
     },
     RouteExpectation {
+        probe: "list_job_artifacts",
+        method: "GET",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts",
+    },
+    RouteExpectation {
+        probe: "download_job_artifact",
+        method: "GET",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
+    },
+    RouteExpectation {
         probe: "deregister_runner",
         method: "POST",
         route: "/api/v1/runners/{id}/deregister",
@@ -235,6 +245,7 @@ fn probe_path(route: &str, runner_id: i64, job_id: i64) -> String {
         // The step probe reports step 1.
         .replace("{number}", "1")
         .replace("{key}", PROBE_ACTION_KEY)
+        .replace("{artifact_id}", "1")
 }
 
 /// The archive key the action probe asks for.
@@ -568,6 +579,24 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 token,
                 "probe.tar",
                 artifact.to_string_lossy().as_ref(),
+            )
+            .await
+        })
+        .await,
+    );
+    record_probe(
+        "list_job_artifacts",
+        probe(&recorder, "list_job_artifacts", async {
+            rg_runner::api::list_job_artifacts(&client, &base, runner_id, job_id, token).await
+        })
+        .await,
+    );
+    record_probe(
+        "download_job_artifact",
+        probe(&recorder, "download_job_artifact", async {
+            let spool = temp.path().join("probe-download.tar");
+            rg_runner::api::download_job_artifact(
+                &client, &base, runner_id, job_id, token, 1, &spool, 1024, None,
             )
             .await
         })
