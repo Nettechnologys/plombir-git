@@ -129,17 +129,29 @@ async fn assigned_runner_downloads_exact_commit_workspace_and_other_runner_is_de
         .collect::<Vec<_>>();
     assert!(names.iter().any(|name| name == "README.md"), "{names:?}");
 
-    let uploaded = client
-        .put(format!(
-            "{base}/api/v1/runners/{}/jobs/{}/cache",
+    // Before attempt headers existed, the runner still confirmed /start.
+    let upload = || {
+        client
+            .put(format!(
+                "{base}/api/v1/runners/{}/jobs/{}/cache",
+                runner.id, job.id
+            ))
+            .bearer_auth(&runner_token)
+            .header("x-cache-key", "build-main")
+            .body("cache-bytes")
+    };
+    assert_eq!(upload().send().await.unwrap().status(), 409);
+    let started = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{}/start",
             runner.id, job.id
         ))
         .bearer_auth(&runner_token)
-        .header("x-cache-key", "build-main")
-        .body("cache-bytes")
         .send()
         .await
         .unwrap();
+    assert_eq!(started.status(), 200);
+    let uploaded = upload().send().await.unwrap();
     assert_eq!(uploaded.status(), 204);
     let downloaded = client
         .get(format!(

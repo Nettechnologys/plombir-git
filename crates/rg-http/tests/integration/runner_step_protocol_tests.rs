@@ -11307,3 +11307,60 @@ jobs:
         assert!(ran.log("build").contains("filtered"));
     }
 }
+
+#[tokio::test]
+async fn cache_protocol_11_accepts_a_native_jobs_own_runner_os() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "native-os").await;
+    let id = job(&db, seeded.stage_id, "native", &[]).await;
+    change(&db, id, |row| {
+        row.variables = sea_orm::Set(Some(r#"{"HERE":"${RUNNER_OS}","RUNNER_OS":"mine"}"#.into()));
+    })
+    .await;
+    let claimed = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    assert_eq!(
+        claimed.json::<serde_json::Value>().await.unwrap()["job_id"],
+        id
+    );
+}
+
+async fn check_cache_git_warning(path: &str, count: usize) {
+    let workflow = r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p .git node_modules && echo kept > node_modules/value
+      - uses: actions/cache@v4
+        with: {path: PATH_HERE, key: later}
+      - uses: actions/cache/save@v4
+        with: {path: PATH_HERE, key: now}
+"#
+    .replace("PATH_HERE", path);
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        let log = ran.log("build");
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        assert!(
+            ran.cached("now").await && ran.cached("later").await,
+            "{runner}: {log}"
+        );
+        assert_eq!(
+            log.matches("WARNING: CI cache excludes the workspace .git")
+                .count(),
+            count,
+            "{runner}: {log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_git_warning_is_absent_for_node_modules() {
+    check_cache_git_warning("node_modules", 0).await;
+}
+
+#[tokio::test]
+async fn cache_git_warning_is_once_for_the_workspace() {
+    check_cache_git_warning(".", 1).await;
+}
