@@ -149,7 +149,8 @@ pub struct NotHandedOut(pub String);
 /// `Ok(Some(Err(..)))` is a job that must not run: agents are switched off on
 /// this server (`agents_enabled`, `[agents] enabled`), its attempt is not the
 /// run's current one, the run is over, the profile no longer allows the repository,
-/// or its bot or the bot's owner is disabled. The caller settles it failed.
+/// the bot or its owner is disabled, or either writer has lost access.
+/// The caller settles it failed.
 pub async fn job_credentials(
     db: &DatabaseConnection,
     agents_enabled: bool,
@@ -188,8 +189,8 @@ pub async fn job_credentials(
         .context("the agent run's bot is gone")?;
     // Asked here too: whatever ends the run may not have come by yet, and the
     // key handed out is the owner's.
-    if let Some(reason) = super::run::bot_standing(db, &bot).await?.refusal() {
-        return refuse(reason);
+    if let Some(reason) = super::run::lost_access(db, &run, Some(&bot)).await? {
+        return refuse(&reason);
     }
     let Some(saved) = super::profile::get(db, &bot).await? else {
         return refuse("the bot has no agent profile any more");
@@ -338,6 +339,10 @@ pub async fn store_token_in(db: &impl ConnectionTrait, token: &PreparedToken) ->
     // claims the job. Refuse the claim before replacing any token.
     if !rg_db::ops::agent_profile_ops::allows_repository(db, run.bot_id, run.repository_id).await? {
         anyhow::bail!("the agent profile no longer allows this repository");
+    }
+    let bot = rg_db::ops::user_ops::find_by_id(db, run.bot_id).await?;
+    if let Some(reason) = super::run::lost_access(db, &run, bot.as_ref()).await? {
+        anyhow::bail!("{reason}");
     }
     crate::auth::access_token::revoke_for_agent_run_attempt(db, token.attempt_id).await?;
     crate::auth::access_token::store_prepared(db, &token.raw, token.row.clone()).await?;

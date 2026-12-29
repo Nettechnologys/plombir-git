@@ -346,6 +346,8 @@ Its task holds the issue, the question and your answer.
   the bot is at work starts nothing. Of two answers to the same question only one
   starts a run. If that run stops, write a new comment to try again.
 - A refused answer, for example over the day's limit, leaves the question open.
+- If the server cannot check the question, it saves your comment without
+  starting a run. Mention the bot in a new comment to try again.
 - When the run an answer started fails, is cancelled or takes too long, the question can
   be answered again unless the run already opened a pull request.
 - A question that somebody edits or deletes takes no answer any more, and the bot says so
@@ -358,9 +360,10 @@ Its task holds the issue, the question and your answer.
 - Answers on one issue share a count across all bots, including runs that failed.
   A new assignment keeps that count. The next bot compares it with its own limit
   (5 by default). Review rounds on pull requests count separately.
-- For both answers and review rounds the server checks access and limits again
-  when it records the run. The profile must still allow the repository when the
-  runner takes the job.
+- For assignments, answers and review rounds the server checks access and limits
+  again when it records the run. When either runner takes the job, the profile
+  must still allow the repository, the bot and its owner must be active, and
+  both the bot and the person who started the run must still have write access.
 
 The question is text of an agent that has read the issue, so the next run gets it with a
 note that it is to be read and not obeyed. Read it that way yourself.

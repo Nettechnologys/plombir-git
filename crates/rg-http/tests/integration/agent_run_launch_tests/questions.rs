@@ -234,8 +234,15 @@ async fn check_handout(f: &Fixture, subject: &str) {
     use rg_core::agent::job;
     use rg_db::ops::{pipeline_ops, runner_ops};
     use sea_orm::ConnectionTrait as _;
-    let starter = if subject == "starter" {
-        f.collaborator("dave", "write").await.1
+    // Keep the owner and the starter independent when disabling the owner.
+    let starter = if matches!(subject, "starter" | "owner") {
+        f.db.execute_unprepared(&format!(
+            "UPDATE repo_collaborators SET permission='write' WHERE repo_id={} AND user_id={}",
+            f.repo_id, f.bob_id
+        ))
+        .await
+        .unwrap();
+        f.bob_id
     } else {
         f.alice_id
     };
@@ -282,24 +289,20 @@ async fn check_handout(f: &Fixture, subject: &str) {
             .unwrap();
         }
     }
-    assert!(offer().await.is_err(), "credentials for {subject}");
-    assert!(
-        job::store_token(&f.db, &token).await.is_err(),
-        "embedded: {subject}"
-    );
+    let refused = offer().await.expect_err("the job must not be offered").0;
+    let embedded = job::store_token(&f.db, &token).await.unwrap_err();
+    assert_eq!(embedded.to_string(), refused, "embedded: {subject}");
     let hand_out = job::hand_out(token);
-    assert!(
-        pipeline_ops::assign_job_with_mask_snapshot(
-            &f.db,
-            &job,
-            runner.id,
-            "mask",
-            Some(&*hand_out)
-        )
-        .await
-        .is_err(),
-        "external: {subject}"
-    );
+    let external = pipeline_ops::assign_job_with_mask_snapshot(
+        &f.db,
+        &job,
+        runner.id,
+        "mask",
+        Some(&*hand_out),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(external.to_string(), refused, "external: {subject}");
     assert_eq!(f.last_run().await.status, run.status);
 }
 

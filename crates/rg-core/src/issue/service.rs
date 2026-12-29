@@ -138,7 +138,7 @@ pub async fn create_issue(
         None => None,
     };
 
-    let agent_plan = match (agent_runs, assignee_id) {
+    let mut agent_plan = match (agent_runs, assignee_id) {
         (Some(launcher), Some(assignee)) => Some(
             crate::agent::run::plan_new_issue_assignment(
                 &pools,
@@ -151,9 +151,12 @@ pub async fn create_issue(
         ),
         _ => None,
     };
-    let planned_run = agent_plan
-        .as_ref()
-        .and_then(crate::agent::run::NewIssuePlan::planned);
+    let planned_run = match (&mut agent_plan, agent_runs) {
+        (Some(crate::agent::run::NewIssuePlan::Start(plan)), Some(launcher)) => {
+            Some((plan.as_mut(), launcher))
+        }
+        _ => None,
+    };
 
     let now = Utc::now();
     let model = issue::ActiveModel {
@@ -455,7 +458,10 @@ async fn insert_with_repo_number_gated<F, Fut>(
     repo_id: i64,
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
-    planned_run: Option<&crate::agent::run::PlannedNewIssue>,
+    mut planned_run: Option<(
+        &mut crate::agent::run::PlannedNewIssue,
+        &crate::agent::run::AgentRunLauncher<'_>,
+    )>,
     assigned_at: chrono::DateTime<Utc>,
     after_allocate: F,
 ) -> Result<(Issue, Option<crate::agent::run::Reservation>)>
@@ -478,9 +484,9 @@ where
         };
 
         let numbered: Result<Issue> = async {
-            // Same lock order as `update_issue`: repository before milestone,
-            // issue, and agent run.
-            if planned_run.is_some() {
+            // Same order as an edit: profile, repository, milestone, issue.
+            if let Some((plan, _)) = &planned_run {
+                plan.planned.hold_profile(&txn).await?;
                 rg_db::ops::administration_ops::lock_repository(&txn, repo_id).await?;
             }
             hold_milestone(&txn, model.milestone_id.try_as_ref().copied().flatten()).await?;
@@ -539,13 +545,19 @@ where
             }
         }
 
-        let reservation = match (planned_run, issue.assignee_id) {
-            (Some(planned), Some(bot_id)) => {
+        let reservation = match (&mut planned_run, issue.assignee_id) {
+            (Some((planned, launcher)), Some(bot_id)) => {
                 let trigger_key =
                     crate::agent::run::assignment_trigger_key(issue.id, bot_id, assigned_at);
-                match crate::agent::run::reserve_for_new_issue(&txn, planned, &issue, &trigger_key)
-                    .await
-                {
+                let reserved = async {
+                    use crate::agent::run::{refresh_plan, reserve_for_new_issue, Reservation};
+                    if let Err(reason) = refresh_plan(&txn, launcher, &mut planned.planned).await? {
+                        return Ok(Reservation::Refused(reason));
+                    }
+                    reserve_for_new_issue(&txn, planned, &issue, &trigger_key).await
+                }
+                .await;
+                match reserved {
                     Ok(reservation) => Some(reservation),
                     Err(error) => {
                         let retry = classify_anyhow(&error);
@@ -801,12 +813,10 @@ pub async fn update_issue(
     // chosen as a deadlock victim (1213) — the same gap pattern the backup
     // codes had (card_d71c4875993c). A correct edit must not answer 5xx for
     // it, so the whole transaction is retried (card_a673a3823085).
-    let planned_run = agent_plan
-        .as_ref()
-        .and_then(crate::agent::run::AssignmentPlan::planned);
     let state = state.as_deref();
-    let (updated, state_changed, reservation, ended_runs) =
+    let (updated, state_changed, agent_plan, reservation, ended_runs) =
         rg_db::contention::retry_transaction("update an issue", || {
+            let mut agent_plan = agent_plan.clone();
             let active = active.clone();
             let label_ids = label_ids.clone();
             let trigger_key = trigger_key.clone();
@@ -819,6 +829,13 @@ pub async fn update_issue(
                     // answer to an agent's question starts a run while the issue is open
                     // and the agent's, and a run may be ending with one: both hold the
                     // repository and then the issue, and so does what ends either.
+                    let planned_run = match (&mut agent_plan, agent_runs) {
+                        (Some(crate::agent::run::AssignmentPlan::Start(plan)), Some(launcher)) => {
+                            plan.hold_profile(&txn).await?;
+                            Some((plan, launcher))
+                        }
+                        _ => None,
+                    };
                     let hold_issue =
                         planned_run.is_some() || unassigned.is_some() || state.is_some();
                     if hold_issue {
@@ -856,12 +873,16 @@ pub async fn update_issue(
                         None => Vec::new(),
                     };
                     let reservation = match (planned_run, trigger_key.as_deref()) {
-                        (Some(planned), Some(key)) => {
-                            Some(crate::agent::run::reserve(&txn, planned, issue_id, key).await?)
+                        (Some((planned, launcher)), Some(key)) => {
+                            use crate::agent::run::{refresh_plan, reserve, Reservation};
+                            Some(match refresh_plan(&txn, launcher, planned).await? {
+                                Ok(_) => reserve(&txn, planned, issue_id, key).await?,
+                                Err(reason) => Reservation::Refused(reason),
+                            })
                         }
                         _ => None,
                     };
-                    Ok((updated, state_changed, reservation, ended))
+                    Ok((updated, state_changed, agent_plan, reservation, ended))
                 }
                 .await;
                 match written {

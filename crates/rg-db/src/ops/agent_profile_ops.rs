@@ -15,11 +15,11 @@ pub async fn find_by_bot(db: &impl ConnectionTrait, bot_id: i64) -> Result<Optio
         .context("db: find agent profile by bot")
 }
 
-/// Prevent a concurrent profile save or removal until a mention is reserved.
+/// Prevent a concurrent profile save or removal until a run is reserved.
 /// Profile saves update this row before referencing repositories. Use that
 /// order here too. SQLite takes its writer slot at the repository update.
 pub async fn hold_for_launch(txn: &DatabaseTransaction, bot_id: i64) -> Result<()> {
-    if txn.get_database_backend() != DbBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(txn) != DbBackend::Sqlite {
         ProfileEntity::find()
             .select_only()
             .column(agent_profile::Column::Id)

@@ -496,9 +496,9 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     ),
     (
         "rg-core/src/agent/run.rs",
-        "withdrawn",
+        "lost_access",
         "whether an active run may go on: the subjects are the person who started it and the bot, \
-         not whoever took their access away, and recovery asks it every minute with no request",
+         checked for recovery and again when either runner claims the job",
     ),
     (
         "rg-core/src/agent/run.rs",

@@ -233,6 +233,13 @@ pub struct PlannedRun {
     pub(super) target: RunTarget,
 }
 
+impl PlannedRun {
+    /// Take this before the repository, just as a profile save does.
+    pub(crate) async fn hold_profile(&self, txn: &sea_orm::DatabaseTransaction) -> Result<()> {
+        rg_db::ops::agent_profile_ops::hold_for_launch(txn, self.speaker.bot.id).await
+    }
+}
+
 /// What a run works on.
 #[derive(Clone, Debug)]
 pub(super) enum RunTarget {
@@ -548,7 +555,7 @@ pub async fn reserve(
 /// its number is not known until the creation transaction allocates one.
 #[derive(Clone, Debug)]
 pub struct PlannedNewIssue {
-    planned: PlannedRun,
+    pub(crate) planned: PlannedRun,
     repository: rg_db::entities::repository::Model,
     assigner: user::Model,
 }
@@ -1146,7 +1153,7 @@ pub(super) fn no_profile() -> Refusal {
 
 /// Recheck after the repository is held, without reading Git under the lock.
 /// Both the quota debit and the job sent to CI must use this profile.
-pub(super) async fn refresh_plan(
+pub(crate) async fn refresh_plan(
     txn: &sea_orm::DatabaseTransaction,
     launcher: &AgentRunLauncher<'_>,
     planned: &mut PlannedRun,
@@ -1628,20 +1635,32 @@ async fn withdrawn(
     if let Some(reason) = withdrawn_by_profile(saved, run.repository_id) {
         return Ok(Some(reason.to_string()));
     }
+    lost_access(db, run, bot).await
+}
+
+/// Check both writers at hand-out as well as in recovery. A claim holds
+/// the run already, so read grants in its transaction without taking the
+/// profile or repository locks in reverse order.
+pub(super) async fn lost_access(
+    db: &impl ConnectionTrait,
+    run: &agent_run::Model,
+    bot: Option<&user::Model>,
+) -> Result<Option<String>> {
     if let Some(bot) = bot {
         if let Some(reason) = bot_standing(db, bot).await?.refusal() {
             return Ok(Some(reason.to_string()));
         }
     }
     let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, run.repository_id).await? else {
-        return Ok(None);
+        return Ok(Some("the repository is gone".to_string()));
     };
     let may_write = |user: Option<user::Model>| {
         let repository = &repository;
         async move {
             match user.filter(user::Model::is_usable) {
                 Some(user) => {
-                    crate::repo::service::can_write_repo(db, repository, Some(user.id)).await
+                    crate::repo::service::can_write_repo_uncached(db, repository, Some(user.id))
+                        .await
                 }
                 None => Ok(false),
             }
