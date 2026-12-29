@@ -39,20 +39,6 @@ where
     Ok(())
 }
 
-/// Get all label IDs for a pull request.
-pub async fn get_label_ids<C>(db: &C, pr_id: i64) -> Result<Vec<i64>>
-where
-    C: ConnectionTrait,
-{
-    let labels = PrLabelEntity::find()
-        .filter(pr_label::Column::PrId.eq(pr_id))
-        .order_by_asc(pr_label::Column::Id)
-        .all(db)
-        .await
-        .context("db: get PR label ids")?;
-    Ok(labels.into_iter().map(|l| l.label_id).collect())
-}
-
 /// Read the current committed label IDs for a pull request under an exclusive
 /// lock (`SELECT … FOR UPDATE` on PostgreSQL/MySQL/MariaDB).
 ///

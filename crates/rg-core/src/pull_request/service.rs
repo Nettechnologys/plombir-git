@@ -11325,7 +11325,6 @@ mod pr_labels_round1_tests {
         repo: repo_entity::Model,
         collab: repo_collaborator::Model,
         bug_id: i64,
-        docs_id: i64,
     }
 
     fn seed_bare_branches(bare: &std::path::Path) {
@@ -11429,7 +11428,7 @@ mod pr_labels_round1_tests {
             .await
             .unwrap()
             .id;
-            let docs_id = rg_db::ops::label_ops::create(
+            let _docs = rg_db::ops::label_ops::create(
                 &db,
                 label::ActiveModel {
                     id: sea_orm::NotSet,
@@ -11442,8 +11441,7 @@ mod pr_labels_round1_tests {
                 },
             )
             .await
-            .unwrap()
-            .id;
+            .unwrap();
 
             Self {
                 _dir: dir,
@@ -11454,7 +11452,6 @@ mod pr_labels_round1_tests {
                 repo,
                 collab,
                 bug_id,
-                docs_id,
             }
         }
 
@@ -11561,8 +11558,12 @@ mod pr_labels_round1_tests {
             "expected Forbidden (403), got {err:#}"
         );
         assert_eq!(
-            pr_label_ops::get_label_ids(&f.db, pr.id).await.unwrap(),
-            vec![f.bug_id],
+            pr_label_ops::get_label_names_by_pr_ids(&f.db, &[pr.id])
+                .await
+                .unwrap()
+                .remove(&pr.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()],
             "owner's newly attached label must remain intact"
         );
 
@@ -11662,8 +11663,12 @@ mod pr_labels_round1_tests {
             "expected NotFound (404), got {err:#}"
         );
         assert_eq!(
-            pr_label_ops::get_label_ids(&f.db, pr.id).await.unwrap(),
-            vec![f.docs_id],
+            pr_label_ops::get_label_names_by_pr_ids(&f.db, &[pr.id])
+                .await
+                .unwrap()
+                .remove(&pr.id)
+                .unwrap_or_default(),
+            vec!["docs".to_string()],
             "prior label set must be preserved"
         );
         let reloaded = pull_request_ops::find_by_id(&f.db, pr.id)

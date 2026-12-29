@@ -2333,7 +2333,6 @@ async fn gitlab_unknown_mr_and_issue_labels_refresh_catalog_once_and_continue_im
                 .collect::<Vec<_>>(),
             ["issue #1"]
         );
-        assert_eq!(stats.inventory.refused_issues, vec![1]);
         assert_eq!(
             stats
                 .prs_failed
@@ -2342,7 +2341,11 @@ async fn gitlab_unknown_mr_and_issue_labels_refresh_catalog_once_and_continue_im
                 .collect::<Vec<_>>(),
             ["merge request !1"]
         );
-        assert_eq!(stats.inventory.refused_pull_requests, vec![1]);
+        let stage = stats.completion_stage();
+        assert!(
+            stage.contains("1 issue(s)") && stage.contains("1 PR(s)"),
+            "completion stage must report both refused objects: {stage}"
+        );
 
         let prs = pull_request::Entity::find().all(&target.db).await.unwrap();
         assert_eq!(prs.len(), 1);

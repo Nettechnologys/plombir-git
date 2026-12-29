@@ -8073,9 +8073,11 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         label.description.as_deref(),
         Some("cross-backend label update")
     );
-    assert!(rg_db::ops::label_ops::delete_by_id(&db, label.id)
-        .await
-        .expect("delete smoke-test label"));
+    assert!(
+        rg_db::ops::label_ops::delete_by_id_in_repo(&db, repo.id, label.id)
+            .await
+            .expect("delete smoke-test label")
+    );
     assert_eq!(
         rg_db::ops::label_ops::update(
             &db,
@@ -10497,10 +10499,12 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
             "PATCH expected NotFound (404), got {patch_err:#}"
         );
         assert_eq!(
-            rg_db::ops::pr_label_ops::get_label_ids(&db, pr_row.id)
+            rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&db, &[pr_row.id])
                 .await
-                .unwrap(),
-            vec![docs_id],
+                .unwrap()
+                .remove(&pr_row.id)
+                .unwrap_or_default(),
+            vec!["docs".to_string()],
             "PATCH must preserve prior label set"
         );
 

@@ -93,21 +93,11 @@ pub async fn update(
     find_by_id(db, id).await
 }
 
-/// Delete a label by ID. `Ok(false)` means no such row.
-///
-/// The caller's scope lookup and this `DELETE` are two statements: reporting
-/// `rows_affected` is what stops a route from confirming a deletion that a
-/// concurrent request had already performed.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let result = LabelEntity::delete_by_id(id)
-        .exec(db)
-        .await
-        .context("db: delete label")?;
-    Ok(result.rows_affected > 0)
-}
-
 /// Delete a label scoped to `repo_id` inside `db` (connection or transaction).
 /// `Ok(false)` means no matching row existed.
+///
+/// Reporting `rows_affected` is what stops a route from confirming a deletion
+/// that a concurrent request had already performed.
 pub async fn delete_by_id_in_repo<C>(db: &C, repo_id: i64, id: i64) -> Result<bool>
 where
     C: ConnectionTrait,

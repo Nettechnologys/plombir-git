@@ -493,7 +493,7 @@ mod update_delete_tests {
             Some("#00ff00".to_string()),
             None,
             || async {
-                assert!(label_ops::delete_by_id(&db, label_id)
+                assert!(label_ops::delete_by_id_in_repo(&db, repo_id, label_id)
                     .await
                     .expect("the competing label delete succeeds"));
                 Ok(())
@@ -622,8 +622,12 @@ mod update_delete_tests {
             "issue_labels must roll back when parent delete fails"
         );
         assert_eq!(
-            pr_label_ops::get_label_ids(&db, pr.id).await.unwrap(),
-            vec![label_id],
+            pr_label_ops::get_label_names_by_pr_ids(&db, &[pr.id])
+                .await
+                .unwrap()
+                .remove(&pr.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()],
             "pr_labels must roll back when parent delete fails"
         );
     }
