@@ -722,29 +722,43 @@ pub async fn create_issue(
     // its default branch wrote them there — so they need no write access from
     // the reporter. That is why they are read here, by the template's name, and
     // not taken from the request.
-    let labels = match (req.labels, req.template) {
+    let created = match (req.labels, req.template) {
         (None, Some(template)) => {
-            match template_labels(&state, &owner, &repo, &repo_model, template).await {
-                Ok(labels) => Some(labels),
-                Err(e) => return e.into_response(),
-            }
+            let template_labels =
+                match template_labels(&state, &owner, &repo, &repo_model, template).await {
+                    Ok(labels) => labels,
+                    Err(e) => return e.into_response(),
+                };
+            rg_core::issue::create_issue_with_template_labels(
+                &state.db_pools(),
+                repo_model.id,
+                user_id,
+                req.title,
+                req.body,
+                template_labels,
+                req.milestone_id,
+                assignee_id,
+                Some(&state.agent_run_launcher()),
+            )
+            .await
         }
-        (labels, _) => labels,
+        (labels, _) => {
+            rg_core::issue::create_issue(
+                &state.db_pools(),
+                repo_model.id,
+                user_id,
+                req.title,
+                req.body,
+                labels,
+                req.milestone_id,
+                assignee_id,
+                Some(&state.agent_run_launcher()),
+            )
+            .await
+        }
     };
 
-    match rg_core::issue::create_issue(
-        &state.db_pools(),
-        repo_model.id,
-        user_id,
-        req.title,
-        req.body,
-        labels,
-        req.milestone_id,
-        assignee_id,
-        Some(&state.agent_run_launcher()),
-    )
-    .await
-    {
+    match created {
         Ok(issue) => {
             // Counted by `issue::service::insert_with_repo_number`, not here:
             // the import subsystem files issues through the same allocator and

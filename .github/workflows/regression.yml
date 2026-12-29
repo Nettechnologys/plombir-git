@@ -678,6 +678,7 @@ jobs:
           cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture
           server_collaborator_milestone_delete_sees_current_state_after_write_check
           server_collaborator_pr_labels_diff_sees_current_state_after_write_check
+          server_issue_write_rights_and_lock_isolation
 
       - name: Prove hook, secret and provider storage limits, and pipelines, on PostgreSQL
         run: >-
@@ -938,6 +939,7 @@ jobs:
           cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture
           server_collaborator_milestone_delete_sees_current_state_after_write_check
           server_collaborator_pr_labels_diff_sees_current_state_after_write_check
+          server_issue_write_rights_and_lock_isolation
 
       - name: Prove hook, secret and provider storage limits, and pipelines, on MySQL
         run: >-

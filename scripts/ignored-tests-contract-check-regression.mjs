@@ -69,7 +69,7 @@ runFixture(
   'the clean tree accounts for every ignored test',
   null,
   0,
-  'ignored tests: 192 #[ignore] test(s) — 179 run by regression.yml, 13 not run by CI with a reason',
+  'ignored tests: 193 #[ignore] test(s) — 180 run by regression.yml, 13 not run by CI with a reason',
 );
 
 // card_0c68a0dc41e8 acceptance: the stock-client step is the only thing that
@@ -199,7 +199,7 @@ runFixture(
     'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture --exact migrations::m20261007_000003_issue_comments_reference_their_issue::tests::the_reference_installs_over_orphans_on_a_server_database',
   ),
   0,
-  'ignored tests: 192 #[ignore] test(s) — 179 run by regression.yml',
+  'ignored tests: 193 #[ignore] test(s) — 180 run by regression.yml',
 );
 
 runFixture(

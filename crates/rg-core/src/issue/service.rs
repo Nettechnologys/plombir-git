@@ -9,9 +9,60 @@ use sea_orm::{
 
 use crate::db::DbPools;
 use crate::db_retry::{classify, classify_anyhow};
+use crate::repo::service::{lock_repo_and_require_write, RepoOrgChanged};
 use rg_db::entities::issue::{self, Model as Issue};
 use rg_db::entities::issue_comment::{self, Model as Comment};
 use rg_db::ops::{issue_comment_ops, issue_label_ops, issue_ops};
+
+#[cfg(test)]
+type IssueTestHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_ISSUE_CREATE_TX_HOOK: IssueTestHook;
+    static BEFORE_ISSUE_UPDATE_TX_HOOK: IssueTestHook;
+    static AFTER_ISSUE_UPDATE_COMMIT_HOOK: IssueTestHook;
+}
+
+#[cfg(test)]
+async fn run_before_issue_create_tx_hook() {
+    let hook = BEFORE_ISSUE_CREATE_TX_HOOK
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+#[cfg(test)]
+async fn run_before_issue_update_tx_hook() {
+    let hook = BEFORE_ISSUE_UPDATE_TX_HOOK
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+#[cfg(test)]
+async fn run_after_issue_update_commit_hook() {
+    let hook = AFTER_ISSUE_UPDATE_COMMIT_HOOK
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+enum CreateLabels<'a> {
+    None,
+    User(&'a [String]),
+    Template(&'a [String]),
+    #[cfg(test)]
+    PreResolved(Vec<i64>),
+}
 
 // ── Milestone state ─────────────────────────────────────────────────────
 
@@ -115,6 +166,65 @@ pub async fn create_issue(
     assignee_id: Option<i64>,
     agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
 ) -> Result<Issue> {
+    create_issue_inner(
+        db,
+        repo_id,
+        author_id,
+        title,
+        body,
+        labels,
+        true,
+        milestone_id,
+        assignee_id,
+        agent_runs,
+    )
+    .await
+}
+
+/// [`create_issue`] when `labels` were read by the server from a repository
+/// issue template rather than chosen by the reporter: template labels belong
+/// to the repository's default branch and therefore do not require write
+/// access from the reporter (`milestone_id` and `assignee_id` still do).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_issue_with_template_labels(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    author_id: i64,
+    title: String,
+    body: Option<String>,
+    template_labels: Vec<String>,
+    milestone_id: Option<i64>,
+    assignee_id: Option<i64>,
+    agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
+) -> Result<Issue> {
+    create_issue_inner(
+        db,
+        repo_id,
+        author_id,
+        title,
+        body,
+        Some(template_labels),
+        false,
+        milestone_id,
+        assignee_id,
+        agent_runs,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_issue_inner(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    author_id: i64,
+    title: String,
+    body: Option<String>,
+    labels: Option<Vec<String>>,
+    require_write_for_labels: bool,
+    milestone_id: Option<i64>,
+    assignee_id: Option<i64>,
+    agent_runs: Option<&crate::agent::run::AgentRunLauncher<'_>>,
+) -> Result<Issue> {
     let pools = db.owned();
     let db = pools.read();
     // `InvalidRequest`, not a bare `bail!`: this is the one outcome here the
@@ -133,10 +243,11 @@ pub async fn create_issue(
     // Resolved before anything is written: an unknown name is the caller's
     // mistake and must not leave a half-labelled issue behind. The junction is
     // the only stored owner; response views read the names back through it.
-    let label_ids = match labels.as_deref() {
-        Some(names) => Some(crate::label::service::resolve_label_ids(db, repo_id, names).await?),
-        None => None,
-    };
+    if require_write_for_labels {
+        if let Some(names) = labels.as_deref() {
+            crate::label::service::resolve_label_ids(db, repo_id, names).await?;
+        }
+    }
 
     let mut agent_plan = match (agent_runs, assignee_id) {
         (Some(launcher), Some(assignee)) => Some(
@@ -181,12 +292,30 @@ pub async fn create_issue(
         closed_by_pull_id: sea_orm::NotSet,
     };
 
+    let create_labels = match (labels.as_deref(), require_write_for_labels) {
+        (None, _) => CreateLabels::None,
+        (Some(names), true) => CreateLabels::User(names),
+        (Some(names), false) => CreateLabels::Template(names),
+    };
+    let needs_write_check = (require_write_for_labels && labels.is_some())
+        || milestone_id.is_some()
+        || assignee_id.is_some();
+
+    #[cfg(test)]
+    run_before_issue_create_tx_hook().await;
+
     // FTS sync is handled by database triggers created in the migration chain.
-    let (issue, reservation) =
-        insert_with_repo_number_gated(db, repo_id, model, label_ids, planned_run, now, |_| {
-            std::future::ready(())
-        })
-        .await?;
+    let (issue, reservation) = insert_with_repo_number_gated(
+        db,
+        repo_id,
+        needs_write_check.then_some(author_id),
+        model,
+        create_labels,
+        planned_run,
+        now,
+        |_| std::future::ready(()),
+    )
+    .await?;
     count_opened(&issue);
 
     // Trigger issue.opened webhook
@@ -386,8 +515,12 @@ pub(crate) async fn insert_with_repo_number(
     model: issue::ActiveModel,
     label_ids: Option<Vec<i64>>,
 ) -> Result<Issue> {
+    let labels = match label_ids {
+        Some(ids) => CreateLabels::PreResolved(ids),
+        None => CreateLabels::None,
+    };
     let (issue, _) =
-        insert_with_repo_number_gated(db, repo_id, model, label_ids, None, Utc::now(), |_| {
+        insert_with_repo_number_gated(db, repo_id, None, model, labels, None, Utc::now(), |_| {
             std::future::ready(())
         })
         .await?;
@@ -453,11 +586,13 @@ pub(crate) fn count_opened(issue: &Issue) {
 /// the number has been read but before it is written: production supplies a
 /// ready future, while the regression test can hold two creates on the same
 /// read without depending on scheduler timing.
+#[allow(clippy::too_many_arguments)]
 async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
+    require_write_for: Option<i64>,
     model: issue::ActiveModel,
-    label_ids: Option<Vec<i64>>,
+    labels: CreateLabels<'_>,
     mut planned_run: Option<(
         &mut crate::agent::run::PlannedNewIssue,
         &crate::agent::run::AgentRunLauncher<'_>,
@@ -470,9 +605,15 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let mut budget = rg_db::contention::ContentionBudget::for_request_write();
+    let write_reason = "write access required";
 
     loop {
         let attempt = budget.begin_attempt();
+        let org_id = if require_write_for.is_some() {
+            rg_db::ops::administration_ops::organization_of(db, repo_id).await?
+        } else {
+            None
+        };
 
         let txn = match db.begin().await {
             Ok(txn) => txn,
@@ -484,9 +625,15 @@ where
         };
 
         let numbered: Result<Issue> = async {
-            // Same order as an edit: profile, repository, milestone, issue.
+            // Lock order: agent profile (when starting a bot run) →
+            // organization → repository → grant → milestone → issue → labels →
+            // issue_labels → agent_run.
             if let Some((plan, _)) = &planned_run {
                 plan.planned.hold_profile(&txn).await?;
+            }
+            if let Some(actor_id) = require_write_for {
+                lock_repo_and_require_write(&txn, repo_id, org_id, actor_id, write_reason).await?;
+            } else if planned_run.is_some() {
                 rg_db::ops::administration_ops::lock_repository(&txn, repo_id).await?;
             }
             hold_milestone(&txn, model.milestone_id.try_as_ref().copied().flatten()).await?;
@@ -503,12 +650,16 @@ where
             Err(error) => {
                 // The refused insert leaves this transaction unusable on
                 // PostgreSQL, so the retry has to start a fresh one.
+                let org_changed = error.downcast_ref::<RepoOrgChanged>().is_some();
                 let retry = classify_anyhow(&error);
                 if let Err(rollback_error) = txn.rollback().await {
                     return Err(error).context(format!(
                         "issue create failed and its transaction could not be rolled back: \
                          {rollback_error}"
                     ));
+                }
+                if org_changed && budget.may_retry() {
+                    continue;
                 }
                 if retry.is_worthwhile() && budget.may_retry() {
                     retry.wait(attempt).await;
@@ -521,28 +672,43 @@ where
             }
         };
 
-        // The issue and its canonical junction rows commit together.
-        if let Some(ids) = label_ids.clone() {
-            if let Err(error) = issue_label_ops::set_labels(&txn, issue.id, ids).await {
-                // A deadlock on the label junction's index is contention like
-                // any other here, and the retry allocates the number afresh in
-                // a new transaction (card_a673a3823085).
-                let retry = classify_anyhow(&error);
-                if let Err(rollback_error) = txn.rollback().await {
-                    return Err(error).context(format!(
-                        "issue labels failed and their transaction could not be rolled back: \
-                         {rollback_error}"
-                    ));
+        // The issue and its canonical junction rows commit together, locking
+        // label rows in ascending `id` order before touching `issue_labels`.
+        let label_write = async {
+            let ids = match &labels {
+                CreateLabels::None => return Ok(()),
+                CreateLabels::User(names) => {
+                    crate::label::service::resolve_and_lock_label_ids(&txn, repo_id, names).await?
                 }
-                if retry.is_worthwhile() && budget.may_retry() {
-                    retry.wait(attempt).await;
-                    continue;
+                CreateLabels::Template(names) => {
+                    crate::label::service::resolve_and_lock_known_label_ids(&txn, repo_id, names)
+                        .await?
                 }
-                if retry.is_worthwhile() {
-                    return Err(error).context(budget.exhausted("label a new issue"));
-                }
-                return Err(error);
+                #[cfg(test)]
+                CreateLabels::PreResolved(ids) => ids.clone(),
+            };
+            issue_label_ops::set_labels(&txn, issue.id, ids).await
+        }
+        .await;
+        if let Err(error) = label_write {
+            // A deadlock on the label junction's index is contention like
+            // any other here, and the retry allocates the number afresh in
+            // a new transaction (card_a673a3823085).
+            let retry = classify_anyhow(&error);
+            if let Err(rollback_error) = txn.rollback().await {
+                return Err(error).context(format!(
+                    "issue labels failed and their transaction could not be rolled back: \
+                     {rollback_error}"
+                ));
             }
+            if retry.is_worthwhile() && budget.may_retry() {
+                retry.wait(attempt).await;
+                continue;
+            }
+            if retry.is_worthwhile() {
+                return Err(error).context(budget.exhausted("label a new issue"));
+            }
+            return Err(error);
         }
 
         let reservation = match (&mut planned_run, issue.assignee_id) {
@@ -757,20 +923,8 @@ pub async fn update_issue(
     };
     let issue_id = existing.id;
     let issue_repo_id = existing.repo_id;
-    let edited = title.as_ref().is_some_and(|value| value != &existing.title)
-        || body
-            .as_ref()
-            .is_some_and(|value| Some(value.as_str()) != existing.body.as_deref());
+    let issue_author_id = existing.author_id;
 
-    // Convert to ActiveModel — all non-PK fields become Unchanged; we Set() only changed fields.
-    let mut active: issue::ActiveModel = existing.into();
-
-    if let Some(t) = title {
-        active.title = Set(t);
-    }
-    if let Some(b) = body {
-        active.body = Set(Some(b));
-    }
     if let Some(ref s) = state {
         if s != "open" && s != "closed" {
             return Err(crate::error::invalid_request(format!(
@@ -778,32 +932,26 @@ pub async fn update_issue(
             )));
         }
     }
-    // Resolved before the update statement, and applied inside the same
-    // transaction as it — see `create_issue`. An unknown name refuses the whole
-    // edit instead of quietly narrowing it.
-    let mut label_ids: Option<Vec<i64>> = None;
-    if let Some(l) = labels {
-        label_ids = Some(crate::label::service::resolve_label_ids(db, issue_repo_id, &l).await?);
-    }
-    let added_label_ids = if let Some(ref next_ids) = label_ids {
-        let previous = issue_label_ops::get_label_ids(db, issue_id).await?;
-        next_ids
-            .iter()
-            .copied()
-            .filter(|id| !previous.contains(id))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    if let Some(a) = assignee_id {
-        active.assignee_id = Set(a);
-    }
-    if let Some(m) = milestone_id {
-        active.milestone_id = Set(m);
+    // Validate requested label names ahead of the write transaction so an
+    // unknown name fails early; the names are re-resolved and locked in
+    // ascending `id` order inside the transaction.
+    if let Some(ref l) = labels {
+        crate::label::service::resolve_label_ids(db, issue_repo_id, l).await?;
     }
 
+    let touches_management_fields =
+        labels.is_some() || assignee_id.is_some() || milestone_id.is_some();
+    // An issue's own author may edit title/body and open/close their issue
+    // without repository write access; touching management fields or editing
+    // someone else's issue requires write access verified inside the write
+    // transaction.
+    let require_write_for =
+        actor_id.filter(|&uid| touches_management_fields || uid != issue_author_id);
+
+    #[cfg(test)]
+    run_before_issue_update_tx_hook().await;
+
     let assigned_at = Utc::now();
-    active.updated_at = Set(assigned_at);
     let trigger_key = new_assignee
         .map(|bot| crate::agent::run::assignment_trigger_key(issue_id, bot, assigned_at));
 
@@ -814,95 +962,192 @@ pub async fn update_issue(
     // codes had (card_d71c4875993c). A correct edit must not answer 5xx for
     // it, so the whole transaction is retried (card_a673a3823085).
     let state = state.as_deref();
-    let (updated, state_changed, agent_plan, reservation, ended_runs) =
-        rg_db::contention::retry_transaction("update an issue", || {
-            let mut agent_plan = agent_plan.clone();
-            let active = active.clone();
-            let label_ids = label_ids.clone();
-            let trigger_key = trigger_key.clone();
-            let stopped_runs = &stopped_runs;
-            async move {
-                let txn = db.begin().await.context("db: begin transaction")?;
-                let written: Result<_> = async {
-                    // A run of an agent names the repository. Taken after the issue, it
-                    // would meet the deletion of that issue coming the other way. An
-                    // answer to an agent's question starts a run while the issue is open
-                    // and the agent's, and a run may be ending with one: both hold the
-                    // repository and then the issue, and so does what ends either.
-                    let planned_run = match (&mut agent_plan, agent_runs) {
-                        (Some(crate::agent::run::AssignmentPlan::Start(plan)), Some(launcher)) => {
-                            plan.hold_profile(&txn).await?;
-                            Some((plan, launcher))
-                        }
-                        _ => None,
+    let title_ref = title.as_deref();
+    let body_ref = body.as_deref();
+    let labels_ref = labels.as_deref();
+    let (
+        updated,
+        edited,
+        previous_assignee_in_tx,
+        added_label_ids,
+        state_changed,
+        agent_plan,
+        reservation,
+        ended_runs,
+    ) = {
+        let mut org_retries = 0u8;
+        loop {
+            let result = rg_db::contention::retry_transaction("update an issue", || {
+                let mut agent_plan = agent_plan.clone();
+                let trigger_key = trigger_key.clone();
+                let stopped_runs = &stopped_runs;
+                async move {
+                    let org_id = if require_write_for.is_some() {
+                        rg_db::ops::administration_ops::organization_of(db, issue_repo_id).await?
+                    } else {
+                        None
                     };
-                    let hold_issue =
-                        planned_run.is_some() || unassigned.is_some() || state.is_some();
-                    if hold_issue {
-                        rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
-                            .await?;
-                    }
-                    // Deletion holds the milestone before clearing it from its issues.
-                    hold_milestone(&txn, milestone_id.flatten()).await?;
-                    if hold_issue {
-                        issue_ops::lock_issue(&txn, issue_id).await?;
-                    }
-                    // Not by what was read above: the merge of a pull request may
-                    // have closed it since, and one close is told of once.
-                    let state_changed = match state {
-                        Some(state) => issue_ops::set_state(&txn, issue_id, state).await?,
-                        None => false,
-                    };
-                    let updated = active.update(&txn).await.context("db: update issue")?;
-                    if let Some(ids) = label_ids {
-                        issue_label_ops::set_labels(&txn, issue_id, ids).await?;
-                    }
-                    // A run of the bot the issue is taken from ends with the
-                    // assignment that started it, in the same transaction.
-                    let ended = match unassigned {
-                        Some(previous) => {
-                            crate::agent::run::end_for_unassignment(
+                    let txn = db.begin().await.context("db: begin transaction")?;
+                    let written: Result<_> = async {
+                        // Lock order: agent profile (when starting a bot run) →
+                        // organization → repository → grant → milestone →
+                        // issue → labels (asc id) → issue_labels → agent_run.
+                        let planned_run = match (&mut agent_plan, agent_runs) {
+                            (
+                                Some(crate::agent::run::AssignmentPlan::Start(plan)),
+                                Some(launcher),
+                            ) => {
+                                plan.hold_profile(&txn).await?;
+                                Some((plan, launcher))
+                            }
+                            _ => None,
+                        };
+                        let hold_repo =
+                            planned_run.is_some() || unassigned.is_some() || state.is_some();
+                        if let Some(uid) = require_write_for {
+                            lock_repo_and_require_write(
                                 &txn,
-                                issue_id,
-                                previous,
-                                stopped_runs,
-                                actor_id,
+                                issue_repo_id,
+                                org_id,
+                                uid,
+                                "write access required",
                             )
-                            .await?
+                            .await?;
+                        } else if hold_repo {
+                            rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
+                                .await?;
                         }
-                        None => Vec::new(),
-                    };
-                    let reservation = match (planned_run, trigger_key.as_deref()) {
-                        (Some((planned, launcher)), Some(key)) => {
-                            use crate::agent::run::{refresh_plan, reserve, Reservation};
-                            Some(match refresh_plan(&txn, launcher, planned).await? {
-                                Ok(_) => reserve(&txn, planned, issue_id, key).await?,
-                                Err(reason) => Reservation::Refused(reason),
-                            })
+                        // Deletion holds the milestone before clearing it from its issues.
+                        hold_milestone(&txn, milestone_id.flatten()).await?;
+                        let Some(current) = issue_ops::lock_issue(&txn, issue_id).await? else {
+                            return Err(crate::error::not_found("issue"));
+                        };
+                        let edited = title_ref.is_some_and(|value| value != current.title)
+                            || body_ref.is_some_and(|value| Some(value) != current.body.as_deref());
+                        let previous_assignee_in_tx = current.assignee_id;
+
+                        // Not by what was read above: the merge of a pull request may
+                        // have closed it since, and one close is told of once.
+                        let state_changed = match state {
+                            Some(state) => issue_ops::set_state(&txn, issue_id, state).await?,
+                            None => false,
+                        };
+                        let mut active: issue::ActiveModel = current.into();
+                        if let Some(t) = title_ref {
+                            active.title = Set(t.to_string());
                         }
-                        _ => None,
-                    };
-                    Ok((updated, state_changed, agent_plan, reservation, ended))
-                }
-                .await;
-                match written {
-                    Ok(updated) => {
-                        txn.commit().await.context("db: commit transaction")?;
-                        Ok(updated)
+                        if let Some(b) = body_ref {
+                            active.body = Set(Some(b.to_string()));
+                        }
+                        if let Some(a) = assignee_id {
+                            active.assignee_id = Set(a);
+                        }
+                        if let Some(m) = milestone_id {
+                            active.milestone_id = Set(m);
+                        }
+                        active.updated_at = Set(assigned_at);
+                        active.update(&txn).await.context("db: update issue")?;
+
+                        // Capture the exact committed snapshot inside `txn`
+                        // (including `set_state` columns on MySQL/MariaDB) so
+                        // post-commit webhooks and notifications never re-read
+                        // after COMMIT.
+                        let snapshot = issue::Entity::find_by_id(issue_id)
+                            .one(&txn)
+                            .await
+                            .context("db: read updated issue snapshot")?
+                            .ok_or_else(|| crate::error::not_found("issue"))?;
+
+                        let added_label_ids = if let Some(names) = labels_ref {
+                            let next_ids = crate::label::service::resolve_and_lock_label_ids(
+                                &txn,
+                                issue_repo_id,
+                                names,
+                            )
+                            .await?;
+                            let previous =
+                                issue_label_ops::get_label_ids_for_update(&txn, issue_id).await?;
+                            let added = next_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| !previous.contains(id))
+                                .collect::<Vec<_>>();
+                            issue_label_ops::set_labels(&txn, issue_id, next_ids).await?;
+                            added
+                        } else {
+                            Vec::new()
+                        };
+
+                        // A run of the bot the issue is taken from ends with the
+                        // assignment that started it, in the same transaction.
+                        let ended = match unassigned {
+                            Some(previous) => {
+                                crate::agent::run::end_for_unassignment(
+                                    &txn,
+                                    issue_id,
+                                    previous,
+                                    stopped_runs,
+                                    actor_id,
+                                )
+                                .await?
+                            }
+                            None => Vec::new(),
+                        };
+                        let reservation = match (planned_run, trigger_key.as_deref()) {
+                            (Some((planned, launcher)), Some(key)) => {
+                                use crate::agent::run::{refresh_plan, reserve, Reservation};
+                                Some(match refresh_plan(&txn, launcher, planned).await? {
+                                    Ok(_) => reserve(&txn, planned, issue_id, key).await?,
+                                    Err(reason) => Reservation::Refused(reason),
+                                })
+                            }
+                            _ => None,
+                        };
+                        Ok((
+                            snapshot,
+                            edited,
+                            previous_assignee_in_tx,
+                            added_label_ids,
+                            state_changed,
+                            agent_plan,
+                            reservation,
+                            ended,
+                        ))
                     }
-                    Err(error) => {
-                        if let Err(rollback_error) = txn.rollback().await {
-                            return Err(error).context(format!(
-                                "issue update failed and its transaction could not be rolled \
-                             back: {rollback_error}"
-                            ));
+                    .await;
+                    match written {
+                        Ok(updated) => {
+                            txn.commit().await.context("db: commit transaction")?;
+                            Ok(updated)
                         }
-                        Err(error)
+                        Err(error) => {
+                            if let Err(rollback_error) = txn.rollback().await {
+                                return Err(error).context(format!(
+                                    "issue update failed and its transaction could not be rolled \
+                                     back: {rollback_error}"
+                                ));
+                            }
+                            Err(error)
+                        }
                     }
                 }
+            })
+            .await;
+            match result {
+                Ok(outcome) => break outcome,
+                Err(error)
+                    if error.downcast_ref::<RepoOrgChanged>().is_some() && org_retries < 2 =>
+                {
+                    org_retries += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-        })
-        .await?;
+        }
+    };
+
+    #[cfg(test)]
+    run_after_issue_update_commit_hook().await;
 
     // FTS sync is handled by database triggers created in the migration chain.
 
@@ -944,7 +1189,7 @@ pub async fn update_issue(
     }
     if let Some(assignee) = updated
         .assignee_id
-        .filter(|id| Some(*id) != previous_assignee)
+        .filter(|id| Some(*id) != previous_assignee_in_tx)
     {
         let payload = serde_json::json!({
             "event": "issue.assigned", "issue": issue_payload, "assignee_id": assignee,
@@ -1467,8 +1712,9 @@ mod number_allocation_tests {
         let first = insert_with_repo_number_gated(
             &db,
             repo_id,
-            issue_model(repo_id, user_id, "first"),
             None,
+            issue_model(repo_id, user_id, "first"),
+            CreateLabels::None,
             None,
             Utc::now(),
             gate(same_read.clone()),
@@ -1476,8 +1722,9 @@ mod number_allocation_tests {
         let second = insert_with_repo_number_gated(
             &db,
             repo_id,
-            issue_model(repo_id, user_id, "second"),
             None,
+            issue_model(repo_id, user_id, "second"),
+            CreateLabels::None,
             None,
             Utc::now(),
             gate(same_read.clone()),
@@ -1781,5 +2028,1313 @@ mod notification_lookup_tests {
                 "missing `{expected}` in {rendered}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod issue_write_rights_tests {
+    use super::*;
+    use rg_db::entities::{agent_run, label, milestone, repo_collaborator, webhook};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct IssueFixture {
+        _dir: tempfile::TempDir,
+        repo_root: PathBuf,
+        db: DatabaseConnection,
+        owner: rg_db::entities::user::Model,
+        writer: rg_db::entities::user::Model,
+        repo: rg_db::entities::repository::Model,
+        collab: repo_collaborator::Model,
+        bug_id: i64,
+        docs_id: i64,
+        milestone_id: i64,
+    }
+
+    fn seed_main_branch(bare: &Path) {
+        let work = bare.parent().unwrap().join("work");
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for (cwd, args) in [
+            (
+                bare.parent().unwrap(),
+                vec![
+                    "clone",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    work.to_str().unwrap(),
+                ],
+            ),
+            (&work, vec!["config", "user.name", "Tester"]),
+            (
+                &work,
+                vec!["config", "user.email", "tester@example.invalid"],
+            ),
+            (&work, vec!["checkout", "-q", "-b", "main"]),
+            (&work, vec!["commit", "-q", "--allow-empty", "-m", "init"]),
+            (&work, vec!["push", "-q", "origin", "main"]),
+        ] {
+            let out = git.run(&args, Some(cwd)).expect("git command");
+            assert!(out.success(), "git {args:?}: {}", out.stderr_str());
+        }
+    }
+
+    impl IssueFixture {
+        async fn create() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = rg_db::connect_with_pool(
+                &format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display()),
+                rg_db::TEST_CONNECT_TIMEOUT_SECS,
+                60,
+                4,
+            )
+            .await
+            .expect("connect sqlite");
+            rg_db::run_migrations(&db).await.expect("run migrations");
+            Self::seed(dir, db, "iss").await
+        }
+
+        async fn connect_server() -> Self {
+            let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+                .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+            let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+                .await
+                .expect("connect to disposable server database");
+            rg_db::run_migrations(&db).await.expect("run migrations");
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let dir = tempfile::tempdir().expect("tempdir");
+            Self::seed(dir, db, &format!("srviss_{}", &suffix[..8])).await
+        }
+
+        async fn seed(dir: tempfile::TempDir, db: DatabaseConnection, prefix: &str) -> Self {
+            let repo_root = dir.path().join("repos");
+            std::fs::create_dir_all(&repo_root).unwrap();
+
+            let owner = rg_db::ops::user_ops::create_user(
+                &db,
+                &format!("{prefix}_owner"),
+                &format!("{prefix}_owner@example.invalid"),
+                "x",
+                "Owner",
+            )
+            .await
+            .unwrap();
+            let writer = rg_db::ops::user_ops::create_user(
+                &db,
+                &format!("{prefix}_writer"),
+                &format!("{prefix}_writer@example.invalid"),
+                "x",
+                "Writer",
+            )
+            .await
+            .unwrap();
+            let repo = crate::repo::service::create_repo(
+                &db,
+                owner.id,
+                &format!("{prefix}_app"),
+                None,
+                false,
+                &repo_root,
+                None,
+            )
+            .await
+            .unwrap();
+            seed_main_branch(&repo_root.join(format!("{}/{}.git", owner.username, repo.name)));
+
+            let now = Utc::now();
+            let collab = rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                repo_collaborator::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    user_id: Set(writer.id),
+                    permission: Set("write".to_string()),
+                    created_at: Set(now),
+                },
+            )
+            .await
+            .unwrap();
+            let bug_id = rg_db::ops::label_ops::create(
+                &db,
+                label::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    name: Set("bug".to_string()),
+                    color: Set("#d73a4a".to_string()),
+                    description: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+            let docs_id = rg_db::ops::label_ops::create(
+                &db,
+                label::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    name: Set("docs".to_string()),
+                    color: Set("#0075ca".to_string()),
+                    description: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+            let milestone_id = rg_db::ops::milestone_ops::create(
+                &db,
+                milestone::ActiveModel {
+                    repo_id: Set(repo.id),
+                    title: Set("v1.0".to_string()),
+                    state: Set("open".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+            Self {
+                _dir: dir,
+                repo_root,
+                db,
+                owner,
+                writer,
+                repo,
+                collab,
+                bug_id,
+                docs_id,
+                milestone_id,
+            }
+        }
+    }
+
+    struct StubAgentCi;
+
+    impl crate::ci::CiTrigger for StubAgentCi {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            false
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            false
+        }
+
+        fn workflow_dispatch_schema(
+            &self,
+            _query: crate::ci::WorkflowDispatchSchemaQuery<'_>,
+        ) -> Result<crate::ci::WorkflowDispatchSchema> {
+            Ok(crate::ci::WorkflowDispatchSchema::default())
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn enqueue_agent_run<'a>(
+            &'a self,
+            _params: crate::ci::AgentRunPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            Box::pin(async { Ok(1) })
+        }
+    }
+
+    /// card_35abacde86c4: revoking write access between the early HTTP check
+    /// and the write transaction must reject `labels`, `milestone_id`, and
+    /// `assignee_id` on both `create_issue` and `update_issue` with `Forbidden`
+    /// (403) while keeping existing labels intact. Meanwhile the issue's own
+    /// author without write access can still edit title/body and close/reopen
+    /// their issue, and a read-only user can still create plain issues and
+    /// template-labelled issues.
+    #[tokio::test]
+    async fn revoked_write_access_blocks_issue_management_fields_in_tx() {
+        let f = IssueFixture::create().await;
+        let writer_issue = create_issue(
+            &f.db,
+            f.repo.id,
+            f.writer.id,
+            "Writer's own issue".to_string(),
+            Some("initial body".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("writer opens issue");
+        let owner_issue = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Owner's issue".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("owner opens issue");
+
+        assert!(
+            crate::repo::service::can_write_repo(&f.db, &f.repo, Some(f.writer.id))
+                .await
+                .unwrap(),
+            "writer passes early check"
+        );
+
+        // Between early check and entering `update_issue`'s transaction, owner
+        // downgrades writer to `read` and attaches `bug`.
+        let db = f.db.clone();
+        let owner_id = f.owner.id;
+        let owner_name = f.owner.username.clone();
+        let repo = f.repo.clone();
+        let collab_id = f.collab.id;
+        let number = writer_issue.number;
+        let revoke_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let owner_name = owner_name.clone();
+            let repo = repo.clone();
+            Box::pin(async move {
+                crate::left_access::lower_permission(
+                    &db,
+                    owner_id,
+                    &owner_name,
+                    &repo,
+                    collab_id,
+                    "read",
+                )
+                .await
+                .expect("downgrade writer to read");
+                update_issue(
+                    &db,
+                    repo.id,
+                    number,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    None,
+                    None,
+                    Some(owner_id),
+                    None,
+                )
+                .await
+                .expect("owner attaches bug");
+            })
+        });
+
+        let err = BEFORE_ISSUE_UPDATE_TX_HOOK
+            .scope(
+                revoke_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    writer_issue.number,
+                    None,
+                    None,
+                    None,
+                    Some(vec![]),
+                    None,
+                    None,
+                    Some(f.writer.id),
+                    None,
+                ),
+            )
+            .await
+            .expect_err("revoked writer must not clear labels");
+        assert!(
+            err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden (403), got {err:#}"
+        );
+        assert_eq!(
+            issue_label_ops::get_label_names_by_issue_ids(&f.db, &[writer_issue.id])
+                .await
+                .unwrap()
+                .remove(&writer_issue.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()],
+            "owner's label must survive revoked writer's clear attempt"
+        );
+
+        // Milestone and assignee updates from the now-read-only writer are also refused.
+        for (assignee, milestone) in [
+            (Some(Some(f.owner.id)), None),
+            (None, Some(Some(f.milestone_id))),
+        ] {
+            let err = update_issue(
+                &f.db,
+                f.repo.id,
+                writer_issue.number,
+                None,
+                None,
+                None,
+                None,
+                assignee,
+                milestone,
+                Some(f.writer.id),
+                None,
+            )
+            .await
+            .expect_err("revoked writer must not set assignee or milestone");
+            assert!(
+                err.downcast_ref::<crate::error::Forbidden>().is_some(),
+                "expected Forbidden (403), got {err:#}"
+            );
+        }
+
+        // Editing someone else's issue (even title only) is also refused in-tx.
+        let err = update_issue(
+            &f.db,
+            f.repo.id,
+            owner_issue.number,
+            Some("Hijack".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(f.writer.id),
+            None,
+        )
+        .await
+        .expect_err("read-only non-author must not edit owner's issue");
+        assert!(
+            err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden (403), got {err:#}"
+        );
+
+        // Author without write access CAN still edit their own title/body and
+        // close/reopen their own issue.
+        let edited = update_issue(
+            &f.db,
+            f.repo.id,
+            writer_issue.number,
+            Some("Author edited title".to_string()),
+            Some("Author edited body".to_string()),
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            Some(f.writer.id),
+            None,
+        )
+        .await
+        .expect("author without write access must still edit and close own issue");
+        assert_eq!(edited.title, "Author edited title");
+        assert_eq!(edited.body.as_deref(), Some("Author edited body"));
+        assert_eq!(edited.state, "closed");
+
+        // `create_issue` with any management field from revoked writer fails with 403
+        // and inserts no row.
+        let count_before = issue::Entity::find()
+            .filter(issue::Column::RepoId.eq(f.repo.id))
+            .all(&f.db)
+            .await
+            .unwrap()
+            .len();
+        for (labels, ms, assignee) in [
+            (Some(vec!["bug".to_string()]), None, None),
+            (None, Some(f.milestone_id), None),
+            (None, None, Some(f.owner.id)),
+        ] {
+            let err = create_issue(
+                &f.db,
+                f.repo.id,
+                f.writer.id,
+                "Blocked create".to_string(),
+                None,
+                labels,
+                ms,
+                assignee,
+                None,
+            )
+            .await
+            .expect_err("revoked writer must not create issue with management fields");
+            assert!(
+                err.downcast_ref::<crate::error::Forbidden>().is_some(),
+                "expected Forbidden (403), got {err:#}"
+            );
+        }
+        let count_after = issue::Entity::find()
+            .filter(issue::Column::RepoId.eq(f.repo.id))
+            .all(&f.db)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(
+            count_after, count_before,
+            "refused creates must leave no row"
+        );
+
+        // Plain create and template-labelled create still succeed for a read-only reporter.
+        let plain = create_issue(
+            &f.db,
+            f.repo.id,
+            f.writer.id,
+            "Plain reporter issue".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("read-only reporter can create plain issue");
+        assert_eq!(plain.title, "Plain reporter issue");
+
+        let from_template = create_issue_with_template_labels(
+            &f.db,
+            f.repo.id,
+            f.writer.id,
+            "Template reporter issue".to_string(),
+            None,
+            vec!["bug".to_string()],
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("read-only reporter can create issue with template labels");
+        assert_eq!(
+            issue_label_ops::get_label_names_by_issue_ids(&f.db, &[from_template.id])
+                .await
+                .unwrap()
+                .remove(&from_template.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()]
+        );
+    }
+
+    /// card_35abacde86c4: when assigning an issue to an agent bot (`planned_run`),
+    /// revoking the assigner's write access between `plan_*` and entering the
+    /// write transaction must fail with `Forbidden` (403) and leave zero
+    /// `agent_runs` rows behind, while an authorized writer still reserves the
+    /// run with the exact lock order `profile → org → repo → grant → milestone
+    /// → issue → labels → agent_run`.
+    #[tokio::test]
+    async fn planned_run_assignment_refuses_revoked_writer_without_reserving_run() {
+        const KEY: &str = "issue-write-rights-test-key";
+        let f = IssueFixture::create().await;
+        let bot = crate::user::bots::create_bot(
+            &f.db,
+            crate::user::service::LdapDirectories {
+                encryption_key: KEY,
+                transport_policy: &Default::default(),
+            },
+            f.owner.id,
+            "iss-agent-bot",
+            None,
+        )
+        .await
+        .expect("create bot");
+        crate::agent::profile::save(
+            &f.db,
+            &crate::auth::encryption::derive_key(KEY),
+            &bot,
+            crate::agent::profile::ProfileUpdate {
+                enabled: true,
+                preset: "custom".to_string(),
+                image: Some("ghcr.io/acme/agent:1".to_string()),
+                command: Some("run-agent".to_string()),
+                runner_tags: None,
+                model_key: crate::agent::profile::ModelKey::Set("sk-test-0123456789".to_string()),
+                timeout_secs: None,
+                max_runs_per_day: None,
+                max_iterations: None,
+                egress_allow: Vec::new(),
+                repository_ids: vec![f.repo.id],
+            },
+        )
+        .await
+        .expect("save bot profile");
+        rg_db::ops::repo_collaborator_ops::create(
+            &f.db,
+            repo_collaborator::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(f.repo.id),
+                user_id: Set(bot.id),
+                permission: Set("write".to_string()),
+                created_at: Set(Utc::now()),
+            },
+        )
+        .await
+        .expect("grant bot write access");
+
+        let stub_ci = StubAgentCi;
+        let launcher = crate::agent::run::AgentRunLauncher {
+            enabled: true,
+            limits: crate::agent::run::AgentLimits::default(),
+            repo_root: &f.repo_root,
+            ci: crate::pull_request::ci::PipelineCi {
+                trigger: &stub_ci,
+                write_pool: Some(&f.db),
+                notifier: None,
+                docker_enabled: true,
+                external_runners: false,
+                allow_host_runner: false,
+                jwt_secret: Some("jwt-secret"),
+                encryption_key: Some(KEY),
+                external_url: Some("https://forge.example"),
+                storage_limits: Default::default(),
+            },
+        };
+
+        let existing = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Bot target".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create target issue");
+
+        // 1) `create_issue` with `planned_run`: plan succeeds, then writer is
+        // downgraded before entering the write tx → 403 and 0 agent_runs.
+        let db = f.db.clone();
+        let owner_id = f.owner.id;
+        let owner_name = f.owner.username.clone();
+        let repo = f.repo.clone();
+        let collab_id = f.collab.id;
+        let revoke_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let owner_name = owner_name.clone();
+            let repo = repo.clone();
+            Box::pin(async move {
+                crate::left_access::lower_permission(
+                    &db,
+                    owner_id,
+                    &owner_name,
+                    &repo,
+                    collab_id,
+                    "read",
+                )
+                .await
+                .expect("downgrade writer");
+            })
+        });
+        let err = BEFORE_ISSUE_CREATE_TX_HOOK
+            .scope(
+                revoke_hook,
+                create_issue(
+                    &f.db,
+                    f.repo.id,
+                    f.writer.id,
+                    "Bot create revoked".to_string(),
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    Some(f.milestone_id),
+                    Some(bot.id),
+                    Some(&launcher),
+                ),
+            )
+            .await
+            .expect_err("revoked writer must fail with Forbidden even with planned_run");
+        assert!(
+            err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden (403), got {err:#}"
+        );
+        assert_eq!(
+            agent_run::Entity::find().all(&f.db).await.unwrap().len(),
+            0,
+            "refused planned_run create must not reserve an agent run"
+        );
+
+        // 2) Restore writer, then revoke between `plan_assignment` and
+        // `update_issue`'s write tx → 403, issue stays unassigned, 0 agent_runs.
+        rg_db::ops::repo_collaborator_ops::update_permission_in(
+            &f.db,
+            f.collab.id,
+            "write".to_string(),
+        )
+        .await
+        .expect("restore writer write access");
+        crate::repo::service::invalidate_perm_cache_repo(&f.db, f.repo.id);
+
+        let db = f.db.clone();
+        let owner_name = f.owner.username.clone();
+        let repo = f.repo.clone();
+        let revoke_update_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let owner_name = owner_name.clone();
+            let repo = repo.clone();
+            Box::pin(async move {
+                crate::left_access::lower_permission(
+                    &db,
+                    owner_id,
+                    &owner_name,
+                    &repo,
+                    collab_id,
+                    "read",
+                )
+                .await
+                .expect("downgrade writer");
+            })
+        });
+        let err = BEFORE_ISSUE_UPDATE_TX_HOOK
+            .scope(
+                revoke_update_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    existing.number,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    Some(Some(bot.id)),
+                    Some(Some(f.milestone_id)),
+                    Some(f.writer.id),
+                    Some(&launcher),
+                ),
+            )
+            .await
+            .expect_err("revoked writer must fail update_issue with planned_run");
+        assert!(
+            err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden (403), got {err:#}"
+        );
+        assert_eq!(
+            agent_run::Entity::find().all(&f.db).await.unwrap().len(),
+            0,
+            "refused planned_run update must not reserve an agent run"
+        );
+        let unchanged = get_issue(&f.db, f.repo.id, existing.number).await.unwrap();
+        assert_eq!(unchanged.assignee_id, None);
+        assert_eq!(unchanged.milestone_id, None);
+
+        // 3) Positive check: owner (with write access) assigns bot with
+        // milestone + label → commits issue and reserves 1 agent_run.
+        let assigned = update_issue(
+            &f.db,
+            f.repo.id,
+            existing.number,
+            None,
+            None,
+            None,
+            Some(vec!["bug".to_string()]),
+            Some(Some(bot.id)),
+            Some(Some(f.milestone_id)),
+            Some(f.owner.id),
+            Some(&launcher),
+        )
+        .await
+        .expect("authorized planned_run assignment succeeds");
+        assert_eq!(assigned.assignee_id, Some(bot.id));
+        assert_eq!(assigned.milestone_id, Some(f.milestone_id));
+        assert_eq!(
+            agent_run::Entity::find().all(&f.db).await.unwrap().len(),
+            1,
+            "authorized planned_run assignment must reserve an agent run"
+        );
+    }
+
+    /// card_348681d33a7d: `update_issue` post-commit webhooks (`issue.edited`,
+    /// `issue.labeled`, `issue.assigned`, `issue.closed`) must use the exact
+    /// committed snapshot from the write transaction even if another writer
+    /// edits or deletes the issue immediately after `COMMIT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn update_issue_events_use_committed_snapshot_despite_concurrent_delete_or_edit() {
+        let f = IssueFixture::create().await;
+        let now = Utc::now();
+        let hook = webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/issue-snapshot".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("issue.edited,issue.labeled,issue.assigned,issue.closed".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert issue webhook");
+
+        let wait_deliveries = |expected: usize| {
+            let db = f.db.clone();
+            let hook_id = hook.id;
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let rows = crate::webhook::service::list_deliveries(&db, hook_id)
+                        .await
+                        .expect("list deliveries");
+                    if rows.len() >= expected {
+                        return rows;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "expected {expected} webhook deliveries, got {}",
+                        rows.len()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        };
+
+        // 1) Concurrent title overwrite immediately after COMMIT.
+        let issue1 = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Original Issue 1".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create issue 1");
+        let db_hook = f.db.clone();
+        let issue1_id = issue1.id;
+        let overwrite_hook: IssueTestHook = Arc::new(move || {
+            let db = db_hook.clone();
+            Box::pin(async move {
+                db.execute_unprepared(&format!(
+                    "UPDATE issues SET title = 'Foreign Issue Title' WHERE id = {issue1_id}"
+                ))
+                .await
+                .expect("concurrent issue title overwrite");
+            })
+        });
+        let updated1 = AFTER_ISSUE_UPDATE_COMMIT_HOOK
+            .scope(
+                overwrite_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    issue1.number,
+                    Some("Committed Issue Title".to_string()),
+                    None,
+                    Some("closed".to_string()),
+                    Some(vec!["bug".to_string()]),
+                    Some(Some(f.writer.id)),
+                    None,
+                    Some(f.owner.id),
+                    None,
+                ),
+            )
+            .await
+            .expect("update_issue succeeds");
+        assert_eq!(updated1.title, "Committed Issue Title");
+        assert_eq!(updated1.state, "closed");
+
+        let deliveries = wait_deliveries(4).await;
+        for event in [
+            "issue.edited",
+            "issue.labeled",
+            "issue.assigned",
+            "issue.closed",
+        ] {
+            let row = deliveries
+                .iter()
+                .find(|d| d.event == event)
+                .unwrap_or_else(|| panic!("missing {event} delivery"));
+            let body = row.request_payload.as_deref().unwrap_or("");
+            assert!(
+                body.contains("Committed Issue Title") && !body.contains("Foreign Issue Title"),
+                "{event} must carry committed snapshot title, got: {body}"
+            );
+        }
+
+        // 2) Concurrent issue deletion immediately after COMMIT.
+        let issue2 = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Original Issue 2".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create issue 2");
+        let db_hook = f.db.clone();
+        let repo_id = f.repo.id;
+        let issue2_id = issue2.id;
+        let delete_hook: IssueTestHook = Arc::new(move || {
+            let db = db_hook.clone();
+            Box::pin(async move {
+                issue_ops::delete_with_attachments(&db, None, repo_id, issue2_id)
+                    .await
+                    .expect("concurrent issue delete after COMMIT");
+            })
+        });
+        let updated2 = AFTER_ISSUE_UPDATE_COMMIT_HOOK
+            .scope(
+                delete_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    issue2.number,
+                    Some("Deleted Issue Snapshot".to_string()),
+                    None,
+                    Some("closed".to_string()),
+                    Some(vec!["docs".to_string()]),
+                    None,
+                    None,
+                    Some(f.owner.id),
+                    None,
+                ),
+            )
+            .await
+            .expect("update_issue must not fail when issue is deleted after COMMIT");
+        assert_eq!(updated2.title, "Deleted Issue Snapshot");
+        assert_eq!(updated2.state, "closed");
+
+        let deliveries2 = wait_deliveries(7).await;
+        for event in ["issue.edited", "issue.labeled", "issue.closed"] {
+            assert!(
+                deliveries2.iter().any(|d| d.event == event
+                    && d.request_payload
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Deleted Issue Snapshot")),
+                "{event} must still be delivered after post-COMMIT delete"
+            );
+        }
+    }
+
+    fn write_check_barrier() -> (
+        crate::repo::service::AfterWriteCheckHook,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let write_check_done = Arc::new(tokio::sync::Notify::new());
+        let allow_proceed = Arc::new(tokio::sync::Notify::new());
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: crate::repo::service::AfterWriteCheckHook = Arc::new({
+            let done = Arc::clone(&write_check_done);
+            let proceed = Arc::clone(&allow_proceed);
+            let once = Arc::clone(&once);
+            move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                let done = Arc::clone(&done);
+                let proceed = Arc::clone(&proceed);
+                let once = Arc::clone(&once);
+                Box::pin(async move {
+                    if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        done.notify_one();
+                        proceed.notified().await;
+                    }
+                })
+            }
+        });
+        (hook, write_check_done, allow_proceed)
+    }
+
+    /// Server-database proof for `card_35abacde86c4` on PostgreSQL, MySQL 8.4,
+    /// and MariaDB (no `sleep` barriers):
+    /// 1. Concurrent collaborator write revocation serializes with
+    ///    `update_issue` / `create_issue` management fields and returns 403.
+    /// 2. Under InnoDB REPEATABLE READ, a direct `write` collaborator's plain
+    ///    permission `SELECT` does not cause stale reads in `hold_milestone`
+    ///    or `issue_label_ops::get_label_ids_for_update`.
+    /// 3. Holding `lock_repository` does NOT block plain `create_issue`
+    ///    (without management fields), `add_comment`, or an author's plain
+    ///    title/body edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn server_issue_write_rights_and_lock_isolation() {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        let f = IssueFixture::connect_server().await;
+
+        let base_issue = create_issue(
+            &f.db,
+            f.repo.id,
+            f.writer.id,
+            "Server issue".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create base issue as writer");
+
+        // ── 1) Plain create, comment, and author title/body edit do NOT lock repo ──
+        let hold_repo = f.db.begin().await.expect("begin repo lock holder");
+        rg_db::ops::administration_ops::lock_repository(&hold_repo, f.repo.id)
+            .await
+            .expect("hold repository row lock");
+
+        let plain_created = tokio::time::timeout(
+            TIMEOUT,
+            create_issue(
+                &f.db,
+                f.repo.id,
+                f.writer.id,
+                "Plain while repo locked".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("plain create_issue must not wait on lock_repository")
+        .expect("plain create_issue succeeds");
+        assert_eq!(plain_created.title, "Plain while repo locked");
+
+        let comment = tokio::time::timeout(
+            TIMEOUT,
+            add_comment(
+                &f.db,
+                f.repo.id,
+                base_issue.number,
+                f.writer.id,
+                "Comment while repo locked".to_string(),
+            ),
+        )
+        .await
+        .expect("add_comment must not wait on lock_repository")
+        .expect("add_comment succeeds");
+        assert_eq!(comment.body, "Comment while repo locked");
+
+        let author_edit = tokio::time::timeout(
+            TIMEOUT,
+            update_issue(
+                &f.db,
+                f.repo.id,
+                base_issue.number,
+                Some("Author edit while repo locked".to_string()),
+                Some("Body".to_string()),
+                None,
+                None,
+                None,
+                None,
+                Some(f.writer.id),
+                None,
+            ),
+        )
+        .await
+        .expect("author title/body edit must not wait on lock_repository")
+        .expect("author title/body edit succeeds");
+        assert_eq!(author_edit.title, "Author edit while repo locked");
+
+        hold_repo.rollback().await.expect("release repo lock");
+
+        // ── 2) Direct `write` collaborator barrier: deleted milestone → 404 ──
+        let gone_ms = rg_db::ops::milestone_ops::create(
+            &f.db,
+            milestone::ActiveModel {
+                repo_id: Set(f.repo.id),
+                title: Set("gone-ms".to_string()),
+                state: Set("open".to_string()),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create ephemeral milestone")
+        .id;
+        let ahead = f.db.begin().await.expect("begin milestone delete");
+        milestone::Entity::delete_by_id(gone_ms)
+            .exec(&ahead)
+            .await
+            .expect("delete milestone uncommitted");
+
+        let (hook, done, proceed) = write_check_barrier();
+        let (db, repo_id, number, writer_id) =
+            (f.db.clone(), f.repo.id, base_issue.number, f.writer.id);
+        let putting = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_issue(
+                    &db,
+                    repo_id,
+                    number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(gone_ms)),
+                    Some(writer_id),
+                    None,
+                )
+                .await
+            },
+        ));
+        tokio::time::timeout(TIMEOUT, done.notified())
+            .await
+            .expect("update_issue must finish collaborator write check before delete commits");
+        ahead.commit().await.expect("commit milestone deletion");
+        proceed.notify_one();
+
+        let refused = putting
+            .await
+            .expect("join update_issue")
+            .expect_err("deleted milestone must be refused");
+        assert!(
+            refused.is::<crate::error::NotFound>(),
+            "expected NotFound (404), got {refused:#}"
+        );
+
+        // ── 3) Direct `write` collaborator barrier: concurrent bug add/remove ──
+        let now = Utc::now();
+        let label_hook = webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/srv-issue-labeled".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("issue.labeled".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert issue.labeled webhook");
+
+        // (a) Competitor adds `bug` while collaborator opens snapshot before tx_a commits.
+        let tx_a = f.db.begin().await.expect("begin tx_a");
+        issue_ops::lock_issue(&tx_a, base_issue.id)
+            .await
+            .expect("lock issue in tx_a");
+        issue_label_ops::set_labels(&tx_a, base_issue.id, vec![f.bug_id])
+            .await
+            .expect("tx_a adds bug");
+
+        let (hook, done, proceed) = write_check_barrier();
+        let (db, repo_id, number, writer_id) =
+            (f.db.clone(), f.repo.id, base_issue.number, f.writer.id);
+        let task_b = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_issue(
+                    &db,
+                    repo_id,
+                    number,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    None,
+                    None,
+                    Some(writer_id),
+                    None,
+                )
+                .await
+            },
+        ));
+        tokio::time::timeout(TIMEOUT, done.notified())
+            .await
+            .expect("interleaving (a): finish write check before tx_a commits");
+        tx_a.commit().await.expect("commit tx_a");
+        proceed.notify_one();
+        task_b.await.expect("join B").expect("interleaving (a) ok");
+
+        // (b) Competitor removes `bug` while collaborator opens snapshot before tx_a2 commits.
+        let tx_a2 = f.db.begin().await.expect("begin tx_a2");
+        issue_ops::lock_issue(&tx_a2, base_issue.id)
+            .await
+            .expect("lock issue in tx_a2");
+        issue_label_ops::set_labels(&tx_a2, base_issue.id, vec![])
+            .await
+            .expect("tx_a2 removes bug");
+
+        let (hook, done, proceed) = write_check_barrier();
+        let (db, repo_id, number, writer_id) =
+            (f.db.clone(), f.repo.id, base_issue.number, f.writer.id);
+        let task_b2 = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_issue(
+                    &db,
+                    repo_id,
+                    number,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    None,
+                    None,
+                    Some(writer_id),
+                    None,
+                )
+                .await
+            },
+        ));
+        tokio::time::timeout(TIMEOUT, done.notified())
+            .await
+            .expect("interleaving (b): finish write check before tx_a2 commits");
+        tx_a2.commit().await.expect("commit tx_a2");
+        proceed.notify_one();
+        task_b2
+            .await
+            .expect("join B2")
+            .expect("interleaving (b) ok");
+
+        // Wait for delivery of interleaving (b) and verify ONLY 1 delivery total
+        // (interleaving (a) saw `bug` already present and emitted nothing).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deliveries = loop {
+            let rows = crate::webhook::service::list_deliveries(&f.db, label_hook.id)
+                .await
+                .expect("list deliveries");
+            if !rows.is_empty() {
+                break rows;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "interleaving (b) must emit issue.labeled webhook for bug"
+            );
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "interleaving (a) must emit 0 deliveries and (b) must emit 1, got: {deliveries:?}"
+        );
+        let payload: serde_json::Value =
+            serde_json::from_str(deliveries[0].request_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["label_ids"], serde_json::json!([f.bug_id]));
+
+        // ── 4) Concurrent write-permission revocation serializes under repo lock ──
+        let revoke_tx = f.db.begin().await.expect("begin revoke tx");
+        rg_db::ops::administration_ops::lock_repository(&revoke_tx, f.repo.id)
+            .await
+            .expect("lock repo in revoke_tx");
+        rg_db::ops::administration_ops::lock_grant(&revoke_tx, f.repo.id, f.writer.id)
+            .await
+            .expect("lock grant in revoke_tx");
+        rg_db::ops::repo_collaborator_ops::update_permission_in(
+            &revoke_tx,
+            f.collab.id,
+            "read".to_string(),
+        )
+        .await
+        .expect("lower permission to read uncommitted");
+
+        let upd_at_tx = Arc::new(tokio::sync::Notify::new());
+        let upd_hook: IssueTestHook = Arc::new({
+            let n = Arc::clone(&upd_at_tx);
+            move || {
+                let n = Arc::clone(&n);
+                Box::pin(async move {
+                    n.notify_one();
+                })
+            }
+        });
+        let crt_at_tx = Arc::new(tokio::sync::Notify::new());
+        let crt_hook: IssueTestHook = Arc::new({
+            let n = Arc::clone(&crt_at_tx);
+            move || {
+                let n = Arc::clone(&n);
+                Box::pin(async move {
+                    n.notify_one();
+                })
+            }
+        });
+
+        let (db, repo_id, number, writer_id, ms_id) = (
+            f.db.clone(),
+            f.repo.id,
+            base_issue.number,
+            f.writer.id,
+            f.milestone_id,
+        );
+        let racing_update = tokio::spawn(BEFORE_ISSUE_UPDATE_TX_HOOK.scope(upd_hook, async move {
+            update_issue(
+                &db,
+                repo_id,
+                number,
+                None,
+                None,
+                None,
+                Some(vec!["docs".to_string()]),
+                None,
+                Some(Some(ms_id)),
+                Some(writer_id),
+                None,
+            )
+            .await
+        }));
+        let (db2, repo_id2, writer_id2, owner_id2) =
+            (f.db.clone(), f.repo.id, f.writer.id, f.owner.id);
+        let racing_create = tokio::spawn(BEFORE_ISSUE_CREATE_TX_HOOK.scope(crt_hook, async move {
+            create_issue(
+                &db2,
+                repo_id2,
+                writer_id2,
+                "Revoked server create".to_string(),
+                None,
+                Some(vec!["docs".to_string()]),
+                None,
+                Some(owner_id2),
+                None,
+            )
+            .await
+        }));
+        // Prove both racing calls finished their pre-transaction reads while
+        // `writer` still appeared to have write access, before `revoke_tx` commits.
+        tokio::time::timeout(TIMEOUT, upd_at_tx.notified())
+            .await
+            .expect("racing_update must reach tx boundary before revoke commits");
+        tokio::time::timeout(TIMEOUT, crt_at_tx.notified())
+            .await
+            .expect("racing_create must reach tx boundary before revoke commits");
+        revoke_tx.commit().await.expect("commit revocation");
+
+        let upd_err = racing_update
+            .await
+            .expect("join racing_update")
+            .expect_err("revoked update_issue must fail with Forbidden");
+        assert!(
+            upd_err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden, got {upd_err:#}"
+        );
+        let crt_err = racing_create
+            .await
+            .expect("join racing_create")
+            .expect_err("revoked create_issue must fail with Forbidden");
+        assert!(
+            crt_err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden, got {crt_err:#}"
+        );
+        assert_eq!(
+            issue_label_ops::get_label_names_by_issue_ids(&f.db, &[base_issue.id])
+                .await
+                .unwrap()
+                .remove(&base_issue.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()],
+            "revoked update must preserve existing bug label"
+        );
     }
 }
