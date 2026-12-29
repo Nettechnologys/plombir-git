@@ -14,8 +14,8 @@ use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact_with_options, register_runner, report_end,
     report_end_before_exit, report_step, restore_cache, save_cache, save_cache_versioned,
-    send_heartbeat, stage_artifact,
-    upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
+    send_heartbeat, stage_artifact, upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd,
+    JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -555,6 +555,12 @@ async fn publish_job_artifact(
 /// build that keeps recompiling from scratch is reading the pipeline, not this
 /// process's stderr. Only a job that was canceled meanwhile has not succeeded.
 fn unsaved_cache(job_id: i64, key: &str, error: &anyhow::Error) -> Unpublished {
+    if error.is::<crate::api::CachePresent>() {
+        return Unpublished {
+            said: format!("CI cache '{key}' already present; kept the first archive"),
+            fails_the_job: false,
+        };
+    }
     if error.is::<Canceled>() {
         tracing::info!(job_id, cache_key = %key, "the cache was given up: {error}");
         return Unpublished {
@@ -1367,12 +1373,31 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         kept.into_iter().flatten().flatten(),
                     );
                     let mut cache_was_there = false;
-                    if let Some((key, _)) = &cache {
-                        match restore_cache(
-                            client, server, runner_id, claimed, token, key, &workspace,
-                        )
-                        .await
-                        {
+                    if let Some((key, paths)) = &cache {
+                        let restored = if job.steps.is_some() {
+                            let version = rg_process::kept_files::cache_paths_version(paths);
+                            crate::api::restore_cache_versioned(
+                                client,
+                                server,
+                                runner_id,
+                                claimed,
+                                token,
+                                key,
+                                &[],
+                                &version,
+                                false,
+                                &workspace,
+                                job.archive_most(),
+                            )
+                            .await
+                            .map(|hit| hit.is_some())
+                        } else {
+                            restore_cache(
+                                client, server, runner_id, claimed, token, key, &workspace,
+                            )
+                            .await
+                        };
+                        match restored {
                             Ok(found) => cache_was_there = found,
                             Err(error) => tracing::warn!(
                                 job_id = job.job_id,
@@ -1571,12 +1596,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             (exit_code, log)
                         }
                     };
-                    let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
-                        .scope(rg_process::with_file_held_by_children(
-                            processes,
-                            // On the heap: the whole cycle is one future.
-                            Box::pin(run),
-                        ));
+                    let work = rg_process::work_lock::WorkLock::new(processes.clone(), ());
+                    let execution = work.clone().scope(rg_process::with_file_held_by_children(
+                        processes,
+                        // On the heap: the whole cycle is one future.
+                        Box::pin(run),
+                    ));
                     let bounded = async {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(timeout_seconds),
@@ -1625,6 +1650,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         job_liveness(client, server, runner_id, claimed, token)
                     })
                     .await;
+                    work.drain().await;
 
                     // It has run, whatever becomes of its cache. When an
                     // end-of-job artifact still has to be published, defer
@@ -1705,6 +1731,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Some(said) => format!("[plombir-git-runner] {said}\n{log}"),
                         None => log,
                     };
+                    if cache.is_some() || !taken.caches.is_empty() {
+                        log.push_str("\nWARNING: CI cache excludes the workspace .git directory on save and restore.\n");
+                    }
                     if exit_code == 0 {
                         if let Some(problem) = &cache_problem {
                             if !log.is_empty() {
@@ -1746,12 +1775,21 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                         // A failed job saves no cache.
                         if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
-                            if let Err(error) = save_cache(
-                                client, server, runner_id, claimed, token, key, paths, &workspace,
-                                packing,
-                            )
-                            .await
-                            {
+                            let saved = if job.steps.is_some() {
+                                let version = rg_process::kept_files::cache_paths_version(paths);
+                                save_cache_versioned(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &version, &workspace, packing,
+                                )
+                                .await
+                            } else {
+                                save_cache(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &workspace, packing,
+                                )
+                                .await
+                            };
+                            if let Err(error) = saved {
                                 let unsaved = unsaved_cache(job.job_id, key, &error);
                                 if !log.is_empty() {
                                     log.push('\n');
@@ -1764,28 +1802,25 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             }
                         }
                         if end.exit_code == 0 && !taken.caches.is_empty() {
-                            let mut seen_saves = std::collections::HashSet::new();
-                            for (key, paths) in taken.caches.iter().rev() {
-                                let version = rg_process::kept_files::cache_paths_version(paths);
-                                if !seen_saves.insert((key.clone(), version.clone())) {
-                                    continue;
+                            let http = crate::api::HttpCaches {
+                                client,
+                                server,
+                                runner_id,
+                                job: claimed,
+                                token,
+                                workspace: &workspace,
+                                packing,
+                            };
+                            for (key, error) in http.save_pending(&taken.caches).await {
+                                let unsaved = unsaved_cache(job.job_id, key, &error);
+                                if !log.is_empty() {
+                                    log.push('\n');
                                 }
-                                if let Err(error) = save_cache_versioned(
-                                    client, server, runner_id, claimed, token, key, paths,
-                                    &version, &workspace, packing,
-                                )
-                                .await
-                                {
-                                    let unsaved = unsaved_cache(job.job_id, key, &error);
-                                    if !log.is_empty() {
-                                        log.push('\n');
-                                    }
-                                    log.push_str(&unsaved.said);
-                                    if unsaved.fails_the_job {
-                                        end = JobEnd::of(1, end.outputs);
-                                        held.ended(&end);
-                                        break;
-                                    }
+                                log.push_str(&unsaved.said);
+                                if unsaved.fails_the_job {
+                                    end = JobEnd::of(1, end.outputs);
+                                    held.ended(&end);
+                                    break;
                                 }
                             }
                         }

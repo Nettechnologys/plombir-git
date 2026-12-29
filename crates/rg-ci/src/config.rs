@@ -517,6 +517,11 @@ pub(crate) struct ActionJobTemplates {
     /// for the reason [`Self::artifact_name`] has it.
     #[serde(default)]
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+    /// Options from the step when a single trailing `actions/upload-artifact`
+    /// stays on the row template and may later be promoted into
+    /// `BuiltIn::Upload` during matrix expansion (Round 3 H4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact_upload: Option<UploadActionOptions>,
     /// `actions/cache`'s `path:` lines, likewise; `cache.paths` is empty then.
     #[serde(default)]
     pub(crate) cache_paths: Option<Vec<ActionTemplate>>,
@@ -569,17 +574,17 @@ pub(crate) struct VariantAction {
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
     /// Protocol-11 in-step `actions/upload-artifact` options. When `Some`, the
     /// action becomes [`rg_process::ci_steps::BuiltIn::Upload`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upload: Option<UploadActionOptions>,
     /// Protocol-11 in-step `actions/download-artifact` declaration. When `Some`,
     /// the action becomes [`rg_process::ci_steps::BuiltIn::Download`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) download: Option<DownloadActionSpec>,
     /// Protocol-12 `actions/cache`, `actions/cache/restore`, or
     /// `actions/cache/save` declaration. When `Some`, the action becomes
     /// [`rg_process::ci_steps::BuiltIn::CacheRestore`] or
     /// [`rg_process::ci_steps::BuiltIn::CacheSave`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_action: Option<CacheActionSpec>,
 }
 
@@ -653,6 +658,8 @@ pub(crate) struct ActionPlace {
     pub(crate) after: usize,
     pub(crate) id: Option<String>,
     pub(crate) uses: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) continue_on_error: bool,
 }
 
 /// A built-in action nothing is left to ask about.
@@ -674,6 +681,7 @@ impl ActionJobTemplates {
             && self.environment.is_none()
             && self.artifact_name.is_none()
             && self.artifact_paths.is_none()
+            && self.artifact_upload.is_none()
             && self.cache_paths.is_none()
             && self.display_name.is_none()
             && self.allow_failure.is_none()

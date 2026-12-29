@@ -881,8 +881,8 @@ pub fn reads_runner_os(input: &str) -> bool {
 /// [`crate::event_context::EVENT_FIELDS`]), outside its quoted strings.
 ///
 /// `github.event.schedule` is intentionally excluded: runners below
-/// [`crate::ci_steps::EVENT_PROTOCOL`] already populate it from
-/// `CI_EVENT_SCHEDULE`.
+/// [`crate::ci_steps::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL`] already populate it
+/// from `CI_EVENT_SCHEDULE`.
 pub fn reads_event_context(input: &str) -> bool {
     unwrap_expression(input)
         .and_then(tokenize)
@@ -975,16 +975,38 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
     }
 }
 
-/// What the filter `name` matches, in the order of the names.
+/// Expansion numbers its anonymous actions and internal steps from one.
+/// Other double-underscore names can be ordinary workflow ids.
+fn generated_step_id(id: &str) -> bool {
+    id.strip_prefix("__step")
+        .or_else(|| id.strip_prefix("__action"))
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// What the filter matches, in the order of the names. Generated ids remain
+/// directly addressable even though the steps wildcard skips them.
 fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
+    let is_steps = name
+        .split('.')
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case("steps"));
     let matches = |key: &str| {
         let (mut parts, mut wanted) = (key.split('.'), name.split('.'));
+        let mut idx = 0usize;
         loop {
             match (parts.next(), wanted.next()) {
                 (None, None) => return true,
-                (Some(part), Some(wanted)) if wanted == "*" || same_name(part, wanted) => {}
+                (Some(part), Some("*")) => {
+                    if is_steps && idx == 1 && generated_step_id(part) {
+                        return false;
+                    }
+                }
+                (Some(part), Some(wanted)) if same_name(part, wanted) => {}
                 _ => return false,
             }
+            idx += 1;
         }
     };
     let found = context
@@ -1235,13 +1257,35 @@ fn unwrap_expression(input: &str) -> Result<&str> {
 }
 
 /// Where the `}}` stands that ends an expression, in the text `after` its `${{`: the
-/// first that is not in a `'…'`, as on GitHub.
+/// first that is not inside `'…'` or `"…"` (with doubled quote escapes).
 pub fn end_of_expression(after: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    after.as_bytes().windows(2).position(|pair| {
-        in_quotes ^= pair[0] == b'\'';
-        !in_quotes && pair == b"}}"
-    })
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(open) = quote {
+            if b == open {
+                if bytes.get(i + 1) == Some(&open) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The inside of the expression `text` is, when there is nothing beside it.
@@ -2875,5 +2919,18 @@ mod tests {
             "env.X == 'github.event.pull_request.draft'"
         ));
         assert!(!reads_event_context("success()"));
+    }
+
+    /// Review 309 (#6.2): `end_of_expression` must treat double-quoted strings
+    /// (including apostrophes and `}}` inside them, and doubled `""`) as quoted
+    /// literals, matching `rewrite_action_status` and `expression_body`.
+    #[test]
+    fn end_of_expression_respects_double_quotes() {
+        let s1 = " env.A == \"don't\" }} tail";
+        assert_eq!(end_of_expression(s1), Some(s1.find("}}").unwrap()));
+        let s2 = " env.A == \"}}\" }} tail";
+        assert_eq!(end_of_expression(s2), Some(s2.rfind("}}").unwrap()));
+        let s3 = " env.A == \"a\"\"}}b\" }} tail";
+        assert_eq!(end_of_expression(s3), Some(s3.rfind("}}").unwrap()));
     }
 }

@@ -1607,6 +1607,11 @@ pub struct GiteaStep {
     /// Node, in place of `run:`.
     #[serde(skip)]
     pub(crate) action: Option<rg_process::ci_steps::ActionStep>,
+
+    /// Never in a workflow: set on a built-in action step inside a composite
+    /// action whose caller set `continue-on-error: true`.
+    #[serde(skip)]
+    pub(crate) absorbed_error: bool,
 }
 
 /// The secrets `text` names: every `secrets.<name>` in it, read the way
@@ -1648,6 +1653,7 @@ pub(crate) fn secrets_named_by_step(step: &GiteaStep, names: &mut BTreeSet<Strin
         with,
         granted_secrets: _,
         action: _,
+        absorbed_error: _,
     } = step;
     for text in [name, uses, run, shell, working_directory, condition]
         .into_iter()
@@ -2344,7 +2350,12 @@ fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaSte
     errors
 }
 
-fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> Vec<String> {
+fn validate_cache_action_inputs(
+    job_name: &str,
+    index: usize,
+    step: &GiteaStep,
+    matrix: bool,
+) -> Vec<String> {
     let Some(uses) = step.uses.as_deref().filter(|uses| is_cache(uses)) else {
         return Vec::new();
     };
@@ -2385,7 +2396,8 @@ fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) 
     }
     if let Some(key) = step.with.get("key") {
         let trimmed = key.trim();
-        if !trimmed.contains("${{") && !trimmed.contains('$') {
+        // For a matrix, charge the expansion budget before checking the resolved key.
+        if !matrix && !trimmed.contains("${{") && !trimmed.contains('$') {
             if let Err(err) = rg_process::kept_files::check_actions_cache_key(trimmed) {
                 errors.push(format!("{prefix} input 'key': {err}"));
             }
@@ -3443,7 +3455,12 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
             if is_cache_step {
                 for input in ["key", "restore-keys", "path"] {
                     if let Some(value) = step.with.get(input) {
-                        texts.push((format!("with.{input}"), keys(value)));
+                        let refs = workflow_expressions(value)
+                            .into_iter()
+                            .flat_map(|expr| rg_process::ci_condition::names(&expr))
+                            .filter_map(|key| RuntimeKey::parse(&key).map(|parsed| (key, parsed)))
+                            .collect();
+                        texts.push((format!("with.{input}"), refs));
                     }
                 }
             }
@@ -4712,7 +4729,7 @@ impl GiteaWorkflow {
                     unsupported_action_inputs(job_name, index, step)
                         .into_iter()
                         .chain(validate_artifact_action_inputs(job_name, index, step))
-                        .chain(validate_cache_action_inputs(job_name, index, step))
+                        .chain(validate_cache_action_inputs(job_name, index, step, job.strategy.is_some()))
                 }),
             )
         }));
@@ -5009,6 +5026,7 @@ impl GiteaWorkflow {
                 variables: job_vars,
                 cache,
                 artifacts,
+                artifact_upload,
                 variant_actions,
                 decided_actions,
                 steps,
@@ -5151,6 +5169,7 @@ impl GiteaWorkflow {
                         .unwrap_or_else(|| ActionTemplate::literal(name.clone()))
                 }),
                 allow_failure: continue_on_error_template,
+                artifact_upload,
                 empty_vars: job.empty_vars.clone(),
                 variant_actions,
                 decided_actions,
@@ -5358,6 +5377,7 @@ impl GiteaWorkflow {
         let mut job_vars: HashMap<String, String> = HashMap::new();
         let mut cache = None;
         let mut artifacts = None;
+        let mut artifact_upload = None;
         let mut variant_actions = Vec::<VariantAction>::new();
         let mut decided_actions = Vec::<DecidedAction>::new();
         let mut steps = Vec::new();
@@ -5446,9 +5466,10 @@ impl GiteaWorkflow {
                 }
             })
         };
-        // H3: an upload that still has executable steps after it must run in
-        // place so later edits, deletions or failures cannot change what it
-        // captures. A simple trailing upload stays on protocol 10.
+        // H3 / M3: an upload that still has executable steps after it (including
+        // expanded JS actions) must run in place so later edits, deletions or
+        // failures cannot change what it captures. A simple trailing upload
+        // stays on protocol 10.
         let has_step_after_upload = job
             .steps
             .iter()
@@ -5456,6 +5477,7 @@ impl GiteaWorkflow {
             .is_some_and(|idx| {
                 job.steps[idx + 1..].iter().any(|later| {
                     later.run.is_some()
+                        || later.action.is_some()
                         || later
                             .uses
                             .as_deref()
@@ -5477,11 +5499,11 @@ impl GiteaWorkflow {
                 .get("overwrite")
                 .and_then(|v| parse_bool_action_input("overwrite", v).ok())
                 .unwrap_or(false);
-            let include_hidden = step
-                .with
-                .get("include-hidden-files")
-                .and_then(|v| parse_bool_action_input("include-hidden-files", v).ok())
-                .unwrap_or(false);
+            // Round 3 H3: explicit `include-hidden-files: false` OR `true`
+            // requires protocol 11 so an older runner never silently disobeys
+            // the explicit input. When omitted, a simple trailing upload may
+            // still go to protocol-10 runners (with a log notice).
+            let explicit_include_hidden = step.with.contains_key("include-hidden-files");
             let runs_after_fail = step
                 .condition
                 .as_deref()
@@ -5497,7 +5519,7 @@ impl GiteaWorkflow {
             if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
                 || retention.is_some()
                 || overwrite
-                || include_hidden
+                || explicit_include_hidden
                 || runs_after_fail
                 || reads_artifact_id
                 || non_legacy_name
@@ -5524,7 +5546,17 @@ impl GiteaWorkflow {
             .count();
         let cache_output_is_read = |id: &str, output: &str| {
             let needle = format!("steps.{id}.outputs.{output}").to_ascii_lowercase();
-            let matches_text = |text: &str| text.to_ascii_lowercase().contains(&needle);
+            let matches_text = |text: &str| {
+                text.to_ascii_lowercase().contains(&needle)
+                    || (text.contains('[')
+                        && (rg_process::ci_condition::names(text)
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&needle))
+                            || workflow_expressions(text)
+                                .iter()
+                                .flat_map(|expr| rg_process::ci_condition::names(expr))
+                                .any(|name| name.eq_ignore_ascii_case(&needle))))
+            };
             job.outputs.values().any(|v| matches_text(v))
                 || job.steps.iter().any(|s| {
                     s.run.as_deref().is_some_and(matches_text)
@@ -5603,9 +5635,9 @@ impl GiteaWorkflow {
             // as if the steps before it succeeded. The steps themselves carry
             // their `if:` to the runner, which reads it between steps.
             // One that asks for the matrix is another in each variant.
-            let statically_runs = step.condition.as_deref().is_none_or(|condition| {
+            let prediction = step.condition.as_deref().map_or(Ok(true), |condition| {
                 if step.uses.is_none() && reads_the_matrix(condition) {
-                    return true;
+                    return Ok(true);
                 }
                 let variables = names_in_condition(condition)
                     .into_iter()
@@ -5626,8 +5658,10 @@ impl GiteaWorkflow {
                     &context,
                     crate::condition::StepStatus::default(),
                 )
-                .unwrap_or(false)
             });
+            // An indeterminate action stays in the runtime plan even when we
+            // cannot give an older runner a precomputed answer.
+            let statically_runs = matches!(prediction, Ok(true));
             // A built-in action that the runner decides, or fills in, or each
             // variant.
             let is_p11_artifact = step.uses.as_deref().is_some_and(|uses| {
@@ -5638,14 +5672,24 @@ impl GiteaWorkflow {
                     || is_cache_save(uses)
                     || (use_protocol_12_caches && is_cache_combined(uses))
             });
-            let waits = is_p11_artifact
-                || is_p12_cache
-                || (step.uses.is_some() && env.waits_for_the_steps(step, &steps));
-            let at_run_time = waits || env.reads_what_a_step_may_write(step, &steps);
+            let runner_condition = step.uses.is_some()
+                && (prediction.is_err()
+                    || env.waits_for_the_steps(step, &steps)
+                    || step.condition.as_deref().is_some_and(|expr| {
+                        rg_process::ci_condition::calls_hash_files(expr)
+                            || rg_process::ci_condition::reads_runner_os(expr)
+                    }));
+            // Keep the legacy pre-step projection of simple caches, including
+            // the last enabled one in each matrix row. The runner executes the list.
+            let project_cache = is_p12_cache && !runner_condition && !cache_needs_protocol_12(step);
+            let waits = is_p11_artifact || (is_p12_cache && !project_cache) || runner_condition;
+            let at_run_time =
+                waits || project_cache || env.reads_what_a_step_may_write(step, &steps);
             let place = ActionPlace {
                 after: steps.len(),
                 id: step.id.clone(),
                 uses: step.uses.clone().unwrap_or_default(),
+                continue_on_error: step.absorbed_error,
             };
             let of_a_variant = step
                 .condition
@@ -5688,12 +5732,23 @@ impl GiteaWorkflow {
             if let Some(ref uses) = step.uses {
                 if uses.starts_with("actions/checkout") {
                     has_checkout = true;
+                    if let Some(action) = of_a_variant {
+                        variant_actions.push(action);
+                    }
                     continue;
                 }
                 if is_cache(uses) {
                     if let (Some(path), Some(key)) = (step.with.get("path"), step.with.get("key")) {
                         if use_protocol_12_caches {
-                            if let Some(action) = of_a_variant {
+                            if let Some(mut action) = of_a_variant {
+                                if project_cache {
+                                    let (cache, paths) = split_cache(CacheConfig {
+                                        key: env.substitute(key, Some(&step.env), false),
+                                        paths: action_field_lines(path, env, &step.env),
+                                    });
+                                    action.cache = Some(cache);
+                                    action.cache_paths = paths;
+                                }
                                 let spec = env.cache_action_spec(step, uses);
                                 variant_actions.push(VariantAction {
                                     cache_action: Some(spec),
@@ -5741,30 +5796,30 @@ impl GiteaWorkflow {
                             name: Some(name),
                             paths,
                         };
+                        let upload_opts = UploadActionOptions {
+                            if_no_files_found: step
+                                .with
+                                .get("if-no-files-found")
+                                .and_then(|v| parse_if_no_files_found(v).ok())
+                                .unwrap_or_default(),
+                            retention_days: step
+                                .with
+                                .get("retention-days")
+                                .and_then(|v| parse_retention_days(v).ok().flatten()),
+                            overwrite: step
+                                .with
+                                .get("overwrite")
+                                .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                                .unwrap_or(false),
+                            include_hidden_files: step
+                                .with
+                                .get("include-hidden-files")
+                                .and_then(|v| {
+                                    parse_bool_action_input("include-hidden-files", v).ok()
+                                })
+                                .unwrap_or(false),
+                        };
                         if use_protocol_11_artifacts {
-                            let upload_opts = UploadActionOptions {
-                                if_no_files_found: step
-                                    .with
-                                    .get("if-no-files-found")
-                                    .and_then(|v| parse_if_no_files_found(v).ok())
-                                    .unwrap_or_default(),
-                                retention_days: step
-                                    .with
-                                    .get("retention-days")
-                                    .and_then(|v| parse_retention_days(v).ok().flatten()),
-                                overwrite: step
-                                    .with
-                                    .get("overwrite")
-                                    .and_then(|v| parse_bool_action_input("overwrite", v).ok())
-                                    .unwrap_or(false),
-                                include_hidden_files: step
-                                    .with
-                                    .get("include-hidden-files")
-                                    .and_then(|v| {
-                                        parse_bool_action_input("include-hidden-files", v).ok()
-                                    })
-                                    .unwrap_or(false),
-                            };
                             if let Some(action) = of_a_variant {
                                 let (published, artifact_name, artifact_paths) =
                                     split_artifacts(published);
@@ -5779,6 +5834,7 @@ impl GiteaWorkflow {
                         } else if let Some(action) = of_a_variant {
                             let (published, artifact_name, artifact_paths) =
                                 split_artifacts(published);
+                            artifact_upload = Some(upload_opts);
                             variant_actions.push(VariantAction {
                                 artifacts: Some(published),
                                 artifact_name,
@@ -5786,6 +5842,7 @@ impl GiteaWorkflow {
                                 ..action
                             });
                         } else {
+                            artifact_upload = Some(upload_opts);
                             artifacts = Some(published);
                         }
                     } else {
@@ -5938,6 +5995,7 @@ impl GiteaWorkflow {
             variables: job_vars,
             cache,
             artifacts,
+            artifact_upload,
             variant_actions,
             // A cache without an `id:` counts too: it may be the job's.
             decided_actions: if job.steps.iter().any(|step| step.id.is_some()) {
@@ -6000,6 +6058,7 @@ struct JobTranslation {
     variables: HashMap<String, String>,
     cache: Option<CacheConfig>,
     artifacts: Option<ArtifactsConfig>,
+    artifact_upload: Option<UploadActionOptions>,
     /// The caches and the artifact only some of the job's variants take.
     variant_actions: Vec<VariantAction>,
     /// The rest of its built-in actions.
@@ -8255,6 +8314,18 @@ impl GiteaWorkflow {
                     *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
                 }
             }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text)
+                            .iter()
+                            .any(|expr| expr.contains("inputs.") && !supported_run_expression(expr))
+                        {
+                            *text = context_in_text(text, "inputs.", literal).map_err(at)?;
+                        }
+                    }
+                }
+            }
             if let Some(name) = job_texts(job)
                 .into_iter()
                 .map(String::as_str)
@@ -8358,6 +8429,18 @@ impl GiteaWorkflow {
                 *expression =
                     context_in_expression(expression, "github.event.inputs.", &mut { literal })
                         .map_err(|error| at(format!("strategy.matrix {error}")))?;
+            }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text).iter().any(|expr| {
+                            expr.contains("github.event.inputs.") && !supported_run_expression(expr)
+                        }) {
+                            *text = context_in_text(text, "github.event.inputs.", literal)
+                                .map_err(at)?;
+                        }
+                    }
+                }
             }
             for name in job_texts(job)
                 .into_iter()
@@ -9125,7 +9208,7 @@ impl<'a> JobEnv<'a> {
                     TextPart::Expression(key)
                         if context_member(&key, "env").is_some()
                             || key.eq_ignore_ascii_case("runner.os")
-                            || rg_process::ci_condition::calls_hash_files(&key) =>
+                            || !supported_run_expression(&key) =>
                     {
                         format!("${{{{ {key} }}}}")
                     }
@@ -9713,7 +9796,7 @@ mod tests {
         }
     }
 
-    fn test_context() -> WorkflowContext {
+    pub(super) fn test_context() -> WorkflowContext {
         WorkflowContext {
             ref_name: "refs/heads/main".into(),
             sha: "abc123".into(),
@@ -11787,6 +11870,38 @@ jobs:
     /// job, and one that names nothing is refused by that name at parse time —
     /// GitHub would hand the step an empty string instead.
     #[test]
+    fn cache_runtime_references_inside_functions_and_bracket_outputs() {
+        for expr in [
+            "format('{0}', steps.later.outputs.key)",
+            "format('{0}', needs.missing.outputs.key)",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - uses: actions/cache@v4\n        with:\n          key: ${{ EXPR }}\n          path: out\n      - id: later\n        run: echo ok\n".replace("EXPR",expr);
+            let error = GiteaWorkflow::parse(&yaml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("with.key"), "{error}");
+        }
+        for reference in [
+            "steps['c'].outputs.cache-matched-key",
+            "steps.c.outputs['cache-primary-key']",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - id: c\n        uses: actions/cache@v4\n        with: {path: out, key: test}\n      - if: REF != ''\n        run: echo ok\n".replace("REF",reference);
+            let wf = GiteaWorkflow::parse(&yaml).unwrap();
+            wf.validate_supported_actions().unwrap();
+            let config = wf.to_ci_config(&test_context());
+            assert!(config.jobs["build"]
+                .action_templates
+                .as_ref()
+                .unwrap()
+                .variant_actions
+                .iter()
+                .any(|a| a.cache_action.is_some()));
+        }
+    }
+
+    #[test]
     fn runtime_references_must_name_a_step_or_job_that_has_a_value() {
         for (jobs, named) in [
             (
@@ -13484,6 +13599,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let build_actions = &cfg.jobs["build"]
             .action_templates
@@ -13604,6 +13720,49 @@ jobs:
         assert_eq!(
             strip_github_workspace_prefix(r"${{ github.workspace }}/a\ b"),
             r"a\ b"
+        );
+
+        // Round 3 M3: a single upload-artifact followed by an expanded JS action
+        // step (`run: None, uses: None, action: Some(...)`) promotes to protocol 11.
+        let mut wf = GiteaWorkflow::parse(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p dist && echo ok > dist/a.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: dist\n          path: dist/\n",
+        )
+        .unwrap();
+        wf.jobs.get_mut("build").unwrap().steps.push(GiteaStep {
+            name: Some("Post JS action".to_owned()),
+            absorbed_error: false,
+            id: None,
+            uses: None,
+            with: HashMap::new(),
+            run: None,
+            shell: None,
+            env: HashMap::new(),
+            working_directory: None,
+            condition: None,
+            continue_on_error: None,
+            timeout_minutes: None,
+            action: Some(rg_process::ci_steps::ActionStep {
+                files: rg_process::ci_steps::ActionFiles::Workspace {
+                    path: ".github/actions/post".to_owned(),
+                },
+                repository: String::new(),
+                git_ref: String::new(),
+                using: "node20".to_owned(),
+                entry: "post.js".to_owned(),
+                state: "s1".to_owned(),
+            }),
+            granted_secrets: None,
+        });
+        let ci = wf.ci_config(&tests::test_context()).unwrap();
+        let build_job = ci.jobs.get("build").unwrap();
+        assert!(
+            build_job.artifacts.is_none(),
+            "M3: upload before expanded JS action must not stay as end-of-job row artifact"
+        );
+        let actions = &build_job.action_templates.as_ref().unwrap().variant_actions;
+        assert!(
+            actions.iter().any(|a| a.upload.is_some()),
+            "M3: upload before expanded JS action must promote to protocol-11 BuiltIn::Upload"
         );
     }
 }

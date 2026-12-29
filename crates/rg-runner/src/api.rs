@@ -998,6 +998,45 @@ pub(crate) struct HttpCaches<'a> {
     pub(crate) packing: PackingLimits,
 }
 
+impl HttpCaches<'_> {
+    /// Save in post-step order. A conflict means that ownership ended, so
+    /// even packing the remaining paths would race workspace cleanup.
+    pub(crate) async fn save_pending<'a>(
+        &self,
+        caches: &'a [(String, Vec<String>)],
+    ) -> Vec<(&'a str, anyhow::Error)> {
+        let mut errors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (key, paths) in caches.iter().rev() {
+            let version = rg_process::kept_files::cache_paths_version(paths);
+            if !seen.insert((key, version.clone())) {
+                continue;
+            }
+            if let Err(error) = save_cache_versioned(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                key,
+                paths,
+                &version,
+                self.workspace,
+                self.packing,
+            )
+            .await
+            {
+                let canceled = error.is::<Canceled>();
+                errors.push((key.as_str(), error));
+                if canceled {
+                    break;
+                }
+            }
+        }
+        errors
+    }
+}
+
 impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
     fn restore<'a>(
         &'a self,
@@ -1007,17 +1046,9 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
         Box::pin(async move {
             let (key, _) =
                 crate::executor::cache_of(key, paths, &[]).map_err(|error| format!("{error:#}"))?;
-            restore_cache(
-                self.client,
-                self.server,
-                self.runner_id,
-                self.job,
-                self.token,
-                &key,
-                self.workspace,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))
+            self.restore_versioned(&key, &[], paths, false)
+                .await
+                .map(|hit| hit.is_some())
         })
     }
 
@@ -1042,6 +1073,7 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
                 &version,
                 lookup_only,
                 self.workspace,
+                self.packing.most,
             )
             .await
             .map_err(|error| format!("{error:#}"))
@@ -1070,7 +1102,10 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
             .await
             {
                 Ok(()) => Ok(true),
-                Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
+                Err(error)
+                    if error.is::<CachePresent>()
+                        || format!("{error:#}").contains("there is nothing at its paths:") =>
+                {
                     Ok(false)
                 }
                 Err(error) => Err(format!("{error:#}")),
@@ -1351,7 +1386,8 @@ pub async fn restore_cache(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
         .about(job, token)
-        .header("x-cache-key", key)
+        .header("x-cache-key", urlencoding::encode(key).as_ref())
+        .header("x-plombir-git-cache-key-encoded", "1")
         .send()
         .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1373,31 +1409,8 @@ pub async fn restore_cache(
     }
     let spool = cache_download_spool_path(workspace);
     let spool_outcome = spool_response_body(response, &spool, "cache").await;
-    let workspace = workspace.to_path_buf();
     let unpack_outcome = match spool_outcome {
-        Ok(_) => {
-            let spool_path = spool.clone();
-            match tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::open(&spool_path).with_context(|| {
-                    format!(
-                        "failed to open cache download spool `{}`",
-                        spool_path.display()
-                    )
-                })?;
-                rg_process::workspace_archive::unpack_into(
-                    std::io::BufReader::new(file),
-                    &workspace,
-                )
-                .context("unpack job cache")
-            })
-            .await
-            {
-                Ok(inner) => inner,
-                Err(error) => Err(anyhow::anyhow!(
-                    "unpacking the cache archive panicked: {error}"
-                )),
-            }
-        }
+        Ok(_) => unpack_downloaded_cache(&spool, workspace, None).await,
         Err(error) => Err(error),
     };
     remove_download_spool(&spool, job_id, "cache").await;
@@ -1419,6 +1432,7 @@ pub async fn restore_cache_versioned(
     version: &str,
     lookup_only: bool,
     workspace: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
     let job = job.into();
     let job_id = job.id;
@@ -1470,31 +1484,8 @@ pub async fn restore_cache_versioned(
         }
         let spool = cache_download_spool_path(workspace);
         let spool_outcome = spool_response_body(response, &spool, "cache").await;
-        let workspace = workspace.to_path_buf();
         let unpack_outcome = match spool_outcome {
-            Ok(_) => {
-                let spool_path = spool.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let file = std::fs::File::open(&spool_path).with_context(|| {
-                        format!(
-                            "failed to open cache download spool `{}`",
-                            spool_path.display()
-                        )
-                    })?;
-                    rg_process::workspace_archive::unpack_into(
-                        std::io::BufReader::new(file),
-                        &workspace,
-                    )
-                    .context("unpack job cache")
-                })
-                .await
-                {
-                    Ok(inner) => inner,
-                    Err(error) => Err(anyhow::anyhow!(
-                        "unpacking the cache archive panicked: {error}"
-                    )),
-                }
-            }
+            Ok(_) => unpack_downloaded_cache(&spool, workspace, most).await,
             Err(error) => Err(error),
         };
         remove_download_spool(&spool, job_id, "cache").await;
@@ -1525,6 +1516,35 @@ pub async fn restore_cache_versioned(
 /// mid-transfer disconnect from a valid short tar: a truncated tar looks like a
 /// short-but-valid one to `unpack`, silently omitting the entries that never
 /// arrived.
+async fn unpack_downloaded_cache(
+    spool: &std::path::Path,
+    workspace: &std::path::Path,
+    most: Option<u64>,
+) -> Result<()> {
+    let stopping = StopOnDrop::default();
+    let stop = stopping.stop();
+    let workspace = workspace.to_path_buf();
+    let spool_path = spool.to_path_buf();
+    rg_process::work_lock::run_blocking(move || {
+        let file = std::fs::File::open(&spool_path).with_context(|| {
+            format!(
+                "failed to open cache download spool {}",
+                spool_path.display()
+            )
+        })?;
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(most);
+        rg_process::workspace_archive::unpack_cache(
+            std::io::BufReader::new(file),
+            &workspace,
+            &mut budget,
+            &stop,
+        )
+        .context("unpack job cache")
+    })
+    .await
+    .context("unpacking the cache archive panicked")?
+}
+
 async fn spool_response_body(
     response: reqwest::Response,
     spool: &std::path::Path,
@@ -1622,8 +1642,9 @@ fn pack_cache_archive(
     let file = std::fs::File::create(archive)
         .with_context(|| format!("failed to create the cache archive `{}`", archive.display()))?;
     let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .for_cache()
+        .stopped_by(stop);
     let kept = builder
         .append_declared(paths)
         .context("failed to add to the cache archive")?;
@@ -1647,6 +1668,15 @@ fn pack_cache_archive(
 /// A job that the server does not count as this runner's any more.
 #[derive(Debug)]
 pub(crate) struct Canceled;
+
+#[derive(Debug)]
+pub(crate) struct CachePresent;
+impl std::fmt::Display for CachePresent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache already present; kept the first archive")
+    }
+}
+impl std::error::Error for CachePresent {}
 
 impl std::fmt::Display for Canceled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1840,16 +1870,22 @@ async fn upload_cache_archive(
         .about(job, token)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len);
+    request = request
+        .header("x-cache-key", urlencoding::encode(key).as_ref())
+        .header("x-plombir-git-cache-key-encoded", "1");
     if let Some(version) = version {
-        let encoded = urlencoding::encode(key);
-        request = request
-            .header("x-cache-key", encoded.as_ref())
-            .header("x-plombir-git-cache-key-encoded", "1")
-            .header("x-plombir-git-cache-version", version);
-    } else {
-        request = request.header("x-cache-key", key);
+        request = request.header("x-plombir-git-cache-version", version);
     }
     let response = request.body(archive_body(archive).await?).send().await?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Err(Canceled.into());
+    }
+    if response
+        .headers()
+        .contains_key("x-plombir-git-cache-present")
+    {
+        return Err(CachePresent.into());
+    }
     if !response.status().is_success() {
         let status = response.status();
         anyhow::bail!(
@@ -2502,6 +2538,34 @@ mod tests {
 
     /// Whoever answers an artifact with `413`, and at which step, the job fails for
     /// it and its log has the answer. Another answer is not one about the size.
+    #[tokio::test]
+    async fn cache_post_job_conflict_stops_later_saves() {
+        let server = spawn_fake_server("409 Conflict", "job is no longer active").await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("job-7");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("lock"), b"bytes").unwrap();
+        let client = reqwest::Client::new();
+        let http = super::HttpCaches {
+            client: &client,
+            server: &server.url,
+            runner_id: 4,
+            job: 7.into(),
+            token: "token",
+            workspace: &workspace,
+            packing: Default::default(),
+        };
+        let pending = vec![
+            ("first".into(), vec!["lock".into()]),
+            ("last".into(), vec!["lock".into()]),
+        ];
+        let errors = http.save_pending(&pending).await;
+        assert_eq!(server.requests(), 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "last");
+        assert!(errors[0].1.is::<super::Canceled>(), "{}", errors[0].1);
+    }
+
     #[tokio::test]
     async fn an_artifact_answered_with_413_is_told_from_another_failure() {
         let dir = tempfile::tempdir().unwrap();

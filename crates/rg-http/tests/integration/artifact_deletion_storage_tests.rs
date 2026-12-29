@@ -54,6 +54,11 @@ pub(crate) async fn upload_artifact(
         .await
         .expect("assign job");
 
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&app.db, job.id, None)
+            .await
+            .unwrap()
+    );
     let client = reqwest::Client::new();
     let response = upload_artifact_metadata(
         &app.base,
@@ -336,4 +341,33 @@ async fn expired_artifact_cleanup_counts_a_retained_tombstone_as_a_failure() {
     );
     assert_eq!(summary["failures"], 1, "the cleanup debt was not reported");
     assert!(!live.exists(), "the live blob outlived a committed delete");
+}
+
+#[tokio::test]
+async fn immediate_artifact_cleanup_restores_bytes_on_metadata_failure() {
+    let app = spawn_test_app_for_fault_sweep().await;
+    let (token, _) = register_full(&app.base, "fastcleanup", "fastcleanup@example.com").await;
+    let repo_id = create_repo(&app.base, &token, "ci").await;
+    let (id, live) = upload_artifact(&app, repo_id, "early.txt").await;
+    let job_id = rg_db::ops::artifact_ops::get_by_id(&app.db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .job_id;
+    expire(&app, id).await;
+    let fault = fail_db_writes(&app.db, "artifacts", DbWrite::Delete).await;
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&app.repo_root);
+    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, &app.repo_root, job_id).await;
+    fault.clear().await;
+    assert_eq!(std::fs::read(&live).unwrap(), b"bytes of early.txt");
+    assert!(rg_db::ops::artifact_ops::get_by_id(&app.db, id)
+        .await
+        .unwrap()
+        .is_some());
+    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, &app.repo_root, job_id).await;
+    assert!(!live.exists());
+    assert!(rg_db::ops::artifact_ops::get_by_id(&app.db, id)
+        .await
+        .unwrap()
+        .is_none());
 }

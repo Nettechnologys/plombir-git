@@ -269,4 +269,130 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
             .map(|row| row.id),
         Some(foreign.id)
     );
+
+    // Round 3 M4: list_expired_by_job returns the expired rows of job_a1 so
+    // requeue cleanup can purge their blobs/rows immediately.
+    let expired_for_a1: Vec<i64> = artifact_ops::list_expired_by_job(&db, job_a1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert!(
+        expired_for_a1.contains(&first.id)
+            && expired_for_a1.contains(&second.id)
+            && expired_for_a1.contains(&expired.id),
+        "{expired_for_a1:?}"
+    );
+    assert!(artifact_ops::list_expired_by_job(&db, job_b1)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Round 3 H2: `create_artifact_if_job_running` atomically checks
+    // `status == 'running' AND attempt == expected_attempt` under row lock.
+    use rg_db::entities::pipeline_job;
+    use rg_db::sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
+
+    assert!(
+        pipeline_ops::start_job_if_active(&db, job_a1, Some(now.naive_utc()))
+            .await
+            .unwrap()
+    );
+    let current_attempt = pipeline_ops::attempt_of_job(&db, job_a1).await.unwrap();
+
+    // Two immediate publications at the same attempt both succeed (guards
+    // MySQL/MariaDB CLIENT_FOUND_ROWS when `updated_at` falls in the same tick).
+    let live1 = artifact_ops::create_artifact_if_job_running(
+        &db,
+        job_a1,
+        current_attempt,
+        "live-1",
+        "artifacts/p1/live1.tar",
+        12,
+        None,
+        future,
+    )
+    .await
+    .unwrap()
+    .expect("running job at matching attempt must commit");
+    let live2 = artifact_ops::create_artifact_if_job_running(
+        &db,
+        job_a1,
+        current_attempt,
+        "live-2",
+        "artifacts/p1/live2.tar",
+        12,
+        None,
+        future,
+    )
+    .await
+    .unwrap()
+    .expect("second upload in same tick must commit");
+    assert_ne!(live1.id, live2.id);
+
+    // Wrong attempt is refused without inserting a row.
+    assert!(artifact_ops::create_artifact_if_job_running(
+        &db,
+        job_a1,
+        current_attempt - 1,
+        "stale-attempt",
+        "artifacts/p1/stale.tar",
+        12,
+        None,
+        future,
+    )
+    .await
+    .unwrap()
+    .is_none());
+
+    // Controlled concurrency race: hold the exclusive row lock on `job_a1` in
+    // tx1, start `create_artifact_if_job_running` concurrently, transition
+    // `job_a1` out of `running` inside tx1 and commit; the waiting artifact
+    // insert must wake up, observe the changed status, and return `Ok(None)`.
+    let tx_hold = db.begin().await.unwrap();
+    let locked = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_a1))
+        .col_expr(
+            pipeline_job::Column::Status,
+            rg_db::sea_orm::sea_query::Expr::value("pending"),
+        )
+        .exec(&tx_hold)
+        .await
+        .unwrap();
+    assert_eq!(locked.rows_affected, 1);
+
+    let db_racer = db.clone();
+    let racer = tokio::spawn(async move {
+        artifact_ops::create_artifact_if_job_running(
+            &db_racer,
+            job_a1,
+            current_attempt,
+            "raced-after-requeue",
+            "artifacts/p1/raced.tar",
+            12,
+            None,
+            future,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        !racer.is_finished(),
+        "artifact insert must block on the pipeline_job row lock while requeue tx is open"
+    );
+    tx_hold.commit().await.unwrap();
+    let raced = racer.await.unwrap().unwrap();
+    assert!(
+        raced.is_none(),
+        "late artifact insert must see requeued status and commit no row"
+    );
+    assert!(
+        !artifact_ops::list_by_pipeline(&db, pipeline_a)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.name == "raced-after-requeue"),
+        "raced artifact must not exist in pipeline"
+    );
 }

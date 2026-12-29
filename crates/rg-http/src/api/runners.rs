@@ -232,86 +232,109 @@ impl StoredJobContext {
     /// was upgraded, and it runs there as it did: a refusal would stop workflows
     /// that work. What an older version refused to read at all is another
     /// matter, and so is what an old runner would give away: see [`lacking`].
-    fn done_otherwise_by(&self, protocol: u32, steps: Option<&str>) -> Option<String> {
-        if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+    fn done_otherwise_by(
+        &self,
+        protocol: u32,
+        steps: Option<&str>,
+        has_legacy_artifact: bool,
+    ) -> Option<String> {
+        if protocol >= rg_core::ci::ARTIFACTS_PROTOCOL {
             return None;
         }
-        let steps: Vec<serde_json::Value> = stored(steps);
         let mut done = Vec::new();
-        for action in &self.actions {
-            let uses = action["uses"].as_str().unwrap_or_default();
-            if action["answered_before"] != true {
+        if protocol < rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+            let steps: Vec<serde_json::Value> = stored(steps);
+            for action in &self.actions {
+                let uses = action["uses"].as_str().unwrap_or_default();
+                if action["answered_before"] != true {
+                    done.push(format!(
+                        "not run: {uses} (if: {}), for this runner cannot decide such an if:",
+                        action["condition"].as_str().unwrap_or_default()
+                    ));
+                } else if action["does"].get("decided").is_none() {
+                    // The runner went by the job's row, which knows nothing of the
+                    // steps.
+                    done.push(format!(
+                        "{uses} read the variables of the workflow's own env:, whatever a step \
+                         wrote to $GITHUB_ENV"
+                    ));
+                }
+                if let Some(id) = action["id"].as_str() {
+                    let read = format!("steps.{id}.");
+                    let reads = |text: &serde_json::Value| text.to_string().contains(&read);
+                    if steps.iter().any(reads)
+                        || self.outputs.values().any(|output| output.contains(&read))
+                    {
+                        done.push(format!(
+                            "{read}* was empty, for this runner does not tell of {uses}"
+                        ));
+                    }
+                }
+            }
+            let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
+            let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
+            let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
+            if !env_outputs.is_empty() {
                 done.push(format!(
-                    "not run: {uses} (if: {}), for this runner cannot decide such an if:",
-                    action["condition"].as_str().unwrap_or_default()
-                ));
-            } else if action["does"].get("decided").is_none() {
-                // The runner went by the job's row, which knows nothing of the
-                // steps.
-                done.push(format!(
-                    "{uses} read the variables of the workflow's own env:, whatever a step \
-                     wrote to $GITHUB_ENV"
+                    "outputs: {} read the variables of the workflow's own env:, whatever a step \
+                     wrote to $GITHUB_ENV",
+                    env_outputs.join(", ")
                 ));
             }
-            if let Some(id) = action["id"].as_str() {
-                let read = format!("steps.{id}.");
-                let reads = |text: &serde_json::Value| text.to_string().contains(&read);
-                if steps.iter().any(reads)
-                    || self.outputs.values().any(|output| output.contains(&read))
-                {
+            if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
+                done.push("if the job failed, its outputs: are empty".to_owned());
+            }
+            if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
+                if url.contains("${{ env.") {
+                    done.push(
+                        "environment.url read the variables of the workflow's own env:, whatever a \
+                         step wrote to $GITHUB_ENV"
+                            .to_owned(),
+                    );
+                }
+                done.push("if the job failed, it has no environment.url".to_owned());
+            }
+            // The first step has only what the workflow declares.
+            let read = steps
+                .iter()
+                .skip(1)
+                .filter(|step| reads_env(&step["reads_env"]));
+            let read = read
+                .map(|step| step["name"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            if !read.is_empty() {
+                done.push(format!(
+                    "${{{{ env.* }}}} in the steps {} was the workflow's own env:, whatever a step \
+                     wrote to $GITHUB_ENV",
+                    read.join(", ")
+                ));
+            }
+            for step in &steps {
+                let condition = step["condition"].as_str().unwrap_or_default();
+                let differs = rg_core::ci::answered_otherwise_before(condition);
+                if !differs.is_empty() {
                     done.push(format!(
-                        "{read}* was empty, for this runner does not tell of {uses}"
+                        "if: {condition} may have been answered otherwise. On this runner {}",
+                        differs.join("; ")
                     ));
                 }
             }
         }
-        let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
-        let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
-        let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
-        if !env_outputs.is_empty() {
-            done.push(format!(
-                "outputs: {} read the variables of the workflow's own env:, whatever a step \
-                 wrote to $GITHUB_ENV",
-                env_outputs.join(", ")
-            ));
-        }
-        if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
-            done.push("if the job failed, its outputs: are empty".to_owned());
-        }
-        if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
-            if url.contains("${{ env.") {
-                done.push(
-                    "environment.url read the variables of the workflow's own env:, whatever a \
-                     step wrote to $GITHUB_ENV"
-                        .to_owned(),
-                );
-            }
-            done.push("if the job failed, it has no environment.url".to_owned());
-        }
-        // The first step has only what the workflow declares.
-        let read = steps
-            .iter()
-            .skip(1)
-            .filter(|step| reads_env(&step["reads_env"]));
-        let read = read
-            .map(|step| step["name"].as_str().unwrap_or_default())
-            .collect::<Vec<_>>();
-        if !read.is_empty() {
-            done.push(format!(
-                "${{{{ env.* }}}} in the steps {} was the workflow's own env:, whatever a step \
-                 wrote to $GITHUB_ENV",
-                read.join(", ")
-            ));
-        }
-        for step in &steps {
-            let condition = step["condition"].as_str().unwrap_or_default();
-            let differs = rg_core::ci::answered_otherwise_before(condition);
-            if !differs.is_empty() {
-                done.push(format!(
-                    "if: {condition} may have been answered otherwise. On this runner {}",
-                    differs.join("; ")
-                ));
-            }
+        // Round 3 H3: an Actions job whose sole trailing `actions/upload-artifact`
+        // omitted `include-hidden-files` may still run on a runner below protocol 11,
+        // which packs hidden files (unlike protocol 11's GitHub-compatible default `false`).
+        if steps.is_some()
+            && (has_legacy_artifact
+                || self
+                    .actions
+                    .iter()
+                    .any(|action| action["does"].get("artifact").is_some()))
+        {
+            done.push(
+                "actions/upload-artifact ran on a runner below protocol 11, which still includes \
+                 hidden files (set include-hidden-files: false explicitly to require protocol 11)"
+                    .to_owned(),
+            );
         }
         if done.is_empty() {
             return None;
@@ -337,6 +360,75 @@ fn reads_env(reads: &serde_json::Value) -> bool {
 
 /// Whether a job may restore and save a cache: it has one, or its runner may
 /// take one between the steps.
+// Legacy Actions clients send only a key. Match the definition carried by
+// this job, keeping native CI in its own (unversioned, mutable) namespace.
+fn cache_version_for_job(
+    job: &rg_db::entities::pipeline_job::Model,
+    key: &str,
+    supplied: Option<&str>,
+    saving: bool,
+) -> Result<Option<String>, AppError> {
+    let context: StoredJobContext = stored(job.job_context.as_deref());
+    if job.steps.is_none() && !context.may_cache() && supplied.is_none() && job.cache_key.is_some()
+    {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    let mut versioned = false;
+    for action in &context.actions {
+        let does = &action["does"];
+        for kind in ["cache_save", "cache_restore", "cache"] {
+            let Some(spec) = does.get(kind) else { continue };
+            versioned |= kind != "cache";
+            if saving
+                && kind == "cache_restore"
+                && (spec["save_on_success"] != true || spec["lookup_only"] == true)
+            {
+                continue;
+            }
+            if !saving && kind == "cache_save" {
+                continue;
+            }
+            if kind != "cache" && supplied.is_none() {
+                continue;
+            }
+            if let Some(paths) = spec
+                .get("paths")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                candidates.push((spec["key"].as_str().unwrap_or_default().to_owned(), paths));
+            }
+        }
+    }
+    if !versioned {
+        if let Some(pair) = context.settled_actions.and_then(|s| s.cache) {
+            candidates.push(pair);
+        }
+        if let (Some(name), Some(paths)) = (&job.cache_key, &job.cache_paths) {
+            candidates.push((name.clone(), stored(Some(paths))));
+        }
+    }
+    for (name, paths) in candidates {
+        if supplied.is_none() && key != name && !name.contains('$') {
+            continue;
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        let version = rg_core::ci::cache_paths_version(&paths);
+        if let Some(value) = supplied {
+            if version != value && !paths.iter().any(|p| p.contains('$')) {
+                continue;
+            }
+            return Ok(Some(value.to_owned()));
+        }
+        return Ok(Some(version));
+    }
+    Err(AppError::bad_request(
+        "job has no matching cache declaration for this operation and path version",
+    ))
+}
+
 fn has_a_cache(job: &rg_db::entities::pipeline_job::Model) -> bool {
     job.cache_key.is_some() || stored::<StoredJobContext>(job.job_context.as_deref()).may_cache()
 }
@@ -680,17 +772,30 @@ pub async fn deregister(
     // Releasing the jobs and going offline is one transaction, as in the
     // watchdog's retirement: a failure answers `5xx` with nothing half-done,
     // and the runner, which does not retry, leaves the rest to that watchdog.
-    let stopped = match held_jobs(&headers) {
-        Ok(Some(held)) => {
-            rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(&held))
-                .await
-        }
-        Ok(None) => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
+    let held_for_cleanup = match held_jobs(&headers) {
+        Ok(held) => held,
         Err(error) => return error.into_response(),
+    };
+    let stopped = match &held_for_cleanup {
+        Some(held) => {
+            rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(held)).await
+        }
+        None => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
     };
     match stopped {
         Ok(Some(ended)) => {
             settle_ended_jobs(&state, ended).await;
+            if let Some(held) = held_for_cleanup {
+                for job in held {
+                    rg_core::artifact::purge_expired_job_artifacts(
+                        &state.db,
+                        &*state.blob_storage,
+                        &state.repo_root,
+                        job.id,
+                    )
+                    .await;
+                }
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"status": "offline"})),
@@ -727,10 +832,21 @@ pub(crate) async fn settle_ended_jobs(
 /// What follows once a job was to go back to the queue. Whether it is there.
 pub(crate) async fn after_hand_back(
     state: &AppState,
+    job_id: i64,
     handed_back: rg_db::ops::pipeline_ops::HandBack,
 ) -> bool {
     let queued = handed_back.is_queued();
-    if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
+    if queued {
+        // Round 3 M4: immediately retire expired artifacts from the interrupted
+        // attempt so repository quota is freed before the next attempt starts.
+        rg_core::artifact::purge_expired_job_artifacts(
+            &state.db,
+            &*state.blob_storage,
+            &state.repo_root,
+            job_id,
+        )
+        .await;
+    } else if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
         settle_ended_jobs(state, vec![*ended]).await;
     }
     queued
@@ -843,7 +959,7 @@ async fn settle_jobs_of_no_runner(
         }
         match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job).await {
             Ok(handed_back) => {
-                if after_hand_back(state, handed_back).await {
+                if after_hand_back(state, job.id, handed_back).await {
                     tracing::info!(
                         runner_id,
                         job_id = job.id,
@@ -1525,6 +1641,7 @@ enum Lacking {
     Expressions,
     Artifacts,
     Caches,
+    BuiltInContinueOnError,
     EventContext,
 }
 
@@ -1541,6 +1658,16 @@ impl Lacking {
             Self::Expressions => expressions_protocol_refusal(runner_id, job),
             Self::Artifacts => artifacts_protocol_refusal(runner_id, job),
             Self::Caches => caches_protocol_refusal(runner_id, job),
+            Self::BuiltInContinueOnError => (
+                StatusCode::UPGRADE_REQUIRED,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "job #{} ({}) uses continue-on-error on a built-in action. Upgrade plombir-git-runner to protocol {} or later.",
+                        job.id, job.name, rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
+                    ),
+                })),
+            )
+                .into_response(),
             Self::EventContext => event_protocol_refusal(runner_id, job),
         }
     }
@@ -1552,6 +1679,10 @@ impl Lacking {
             Self::TextOutputs => Some((
                 "puts an output of a step or of a needed job into `env:` or `working-directory`",
                 rg_core::ci::TEXT_OUTPUTS_PROTOCOL,
+            )),
+            Self::BuiltInContinueOnError => Some((
+                "uses continue-on-error on a built-in action",
+                rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL,
             )),
             Self::Expressions => Some((
                 "has an `if:` of a step, or an expression, that older runners do not know",
@@ -1567,7 +1698,7 @@ impl Lacking {
             )),
             Self::EventContext => Some((
                 "has a step or built-in action condition that reads `github.event.*` fields",
-                rg_core::ci::EVENT_PROTOCOL,
+                rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL,
             )),
             _ => None,
         }
@@ -1589,7 +1720,7 @@ fn lacking(
     protocol: u32,
     agent_jobs: &std::collections::HashSet<i64>,
 ) -> Option<Lacking> {
-    if protocol >= rg_core::ci::EVENT_PROTOCOL {
+    if protocol >= rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL {
         return None;
     }
     if !confines_egress(protocol) && agent_jobs.contains(&job.id) {
@@ -1598,8 +1729,19 @@ fn lacking(
     if protocol < rg_core::ci::STEPS_PROTOCOL && job.steps.is_some() {
         return Some(Lacking::Steps);
     }
-    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
     let context: StoredJobContext = stored(job.job_context.as_deref());
+    if context
+        .actions
+        .iter()
+        .any(|action| action["continue_on_error"] == true)
+    {
+        return Some(Lacking::BuiltInContinueOnError);
+    }
+    let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
+    if protocol >= rg_core::ci::CACHES_PROTOCOL {
+        return uses_protocol_13_event_conditions(&steps, &context)
+            .then_some(Lacking::EventContext);
+    }
     let names_a_secret = context
         .secrets
         .iter()
@@ -1628,7 +1770,9 @@ fn lacking(
         Some(Lacking::Expressions)
     } else if protocol < rg_core::ci::ARTIFACTS_PROTOCOL && uses_protocol_11_artifacts(&context) {
         Some(Lacking::Artifacts)
-    } else if protocol < rg_core::ci::CACHES_PROTOCOL && uses_protocol_12_caches(&steps, &context) {
+    } else if uses_protocol_12_caches(&steps, &context)
+        || (job.steps.is_some() && job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
+    {
         Some(Lacking::Caches)
     } else if uses_protocol_13_event_conditions(&steps, &context) {
         Some(Lacking::EventContext)
@@ -1711,7 +1855,7 @@ fn event_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::M
         runner_id,
         job_id = job.id,
         "poll_job: refused a job with protocol-13 github.event.* conditions to a runner below protocol {}",
-        rg_core::ci::EVENT_PROTOCOL
+        rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
     );
     (
         StatusCode::UPGRADE_REQUIRED,
@@ -1720,7 +1864,7 @@ fn event_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::M
                 "job #{} ({}) evaluates `github.event.*` fields in a step or action condition, \
                  which requires runner protocol {}. Upgrade plombir-git-runner; the job waits \
                  for a runner that can run it.",
-                job.id, job.name, rg_core::ci::EVENT_PROTOCOL
+                job.id, job.name, rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
             ),
         })),
     )
@@ -1739,19 +1883,25 @@ fn uses_protocol_11_artifacts(context: &StoredJobContext) -> bool {
 /// Whether the job uses protocol-12 versioned caches (`BuiltIn::CacheRestore` /
 /// `BuiltIn::CacheSave`) or `hashFiles(...)` / `runner.os` in step conditions.
 fn uses_protocol_12_caches(steps: &[serde_json::Value], context: &StoredJobContext) -> bool {
-    let has_p12_action = context.actions.iter().any(|action| {
+    let condition = |s: &serde_json::Value| {
+        s["condition"].as_str().is_some_and(|expr| {
+            rg_core::ci::calls_hash_files(expr) || rg_core::ci::reads_runner_os(expr)
+        })
+    };
+    let os = |s: &serde_json::Value| s.as_str().is_some_and(|text| text.contains("${RUNNER_OS}"));
+    context.actions.iter().any(|action| {
         let does = &action["does"];
-        does.get("cache_restore").is_some() || does.get("cache_save").is_some()
-    });
-    if has_p12_action {
-        return true;
-    }
-    steps.iter().any(|step| {
-        step.get("condition")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|cond| {
-                rg_core::ci::calls_hash_files(cond) || rg_core::ci::reads_runner_os(cond)
-            })
+        does.get("cache_restore").is_some()
+            || does.get("cache_save").is_some()
+            || does["cache"]["key"].as_str().is_some_and(|k| !k.is_ascii())
+            || condition(action)
+    }) || steps.iter().any(|step| {
+        condition(step)
+            || os(&step["run"])
+            || os(&step["working_directory"])
+            || step["env"]
+                .as_object()
+                .is_some_and(|vars| vars.values().any(os))
     })
 }
 
@@ -2929,6 +3079,13 @@ async fn prepare_dispatch(
             }
         }
     }
+    if context
+        .actions
+        .iter()
+        .any(|a| a["does"].get("cache_restore").is_some() || a["does"].get("cache_save").is_some())
+    {
+        cache = (None, None);
+    }
     let (cache_key, cache_paths) = cache;
     let (artifact_name, artifact_paths) = artifact;
     let tool_cache = match rg_core::ci::tool_caches::refs_of_pipeline(&state.db, &pipeline).await {
@@ -3076,7 +3233,7 @@ async fn claim_to_its_end(
     job.attempt += 1;
     match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, &job).await {
         Ok(handed_back) => {
-            let queued = after_hand_back(&state, handed_back).await;
+            let queued = after_hand_back(&state, job.id, handed_back).await;
             tracing::info!(
                 job_id = job.id,
                 runner_id,
@@ -3124,7 +3281,17 @@ pub async fn start_job(
 
     let now = chrono::Utc::now().naive_utc();
     match rg_db::ops::pipeline_ops::start_runner_job(&state.db, &job, now).await {
-        Ok(true) => {}
+        Ok(true) => {
+            // Round 3 M4: retire any expired artifacts from an earlier attempt
+            // right away so repository quota is freed before steps run.
+            rg_core::artifact::purge_expired_job_artifacts(
+                &state.db,
+                &*state.blob_storage,
+                &state.repo_root,
+                job_id,
+            )
+            .await;
+        }
         // The job settled while this runner was picking it up — a cancellation,
         // or the watchdog — or the runner itself was removed or stopped. Saying
         // `200` here would tell the runner to go execute work the server has
@@ -3281,7 +3448,9 @@ pub async fn upload_log(
     if replace {
         let context: StoredJobContext = stored(job.job_context.as_deref());
         let protocol = runner_protocol(&headers);
-        if let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) {
+        if let Some(notice) =
+            context.done_otherwise_by(protocol, job.steps.as_deref(), job.artifacts.is_some())
+        {
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
@@ -3847,7 +4016,12 @@ pub async fn download_cache(
     };
     let mut expired_seen = false;
     let mut live = None;
-    for key_hash in scope.restore_hashes(&key) {
+    let hashes = match cache_version_for_job(&job, &key, None, false) {
+        Ok(Some(version)) => scope.restore_versioned_hashes(&version, &key),
+        Ok(None) => scope.restore_hashes(&key),
+        Err(error) => return error.into_response(),
+    };
+    for key_hash in hashes {
         // The row is the handle on the archive, not a hint about it: every
         // publication is written under its own name, so a file this lookup
         // cannot reach is residue rather than a cache.
@@ -3979,12 +4153,16 @@ pub async fn restore_cache_versioned(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
     asked: Asked,
+    headers: HeaderMap,
     Json(body): Json<CacheRestoreRequest>,
 ) -> impl IntoResponse {
     let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if let Err(error) = assigned_active_job(&state, runner_id, job_id, &headers).await {
+        return error.into_response();
+    }
     if !has_a_cache(&job) {
         return AppError::not_found("job has no cache configuration").into_response();
     }
@@ -4002,6 +4180,7 @@ pub async fn restore_cache_versioned(
         Err(error) => return error.into_response(),
     };
     let found = match rg_core::ci_cache::find_versioned_cache_entry(
+        &state.repo_root,
         &state.db,
         repo_id,
         &scope,
@@ -4283,6 +4462,10 @@ pub async fn upload_cache(
         Ok(scope) => scope,
         Err(error) => return error.into_response(),
     };
+    let version = match cache_version_for_job(&job, &key, version.as_deref(), true) {
+        Ok(version) => version,
+        Err(error) => return error.into_response(),
+    };
     let key_hash = match version.as_deref() {
         Some(version) => scope.save_versioned_hash(version, &key),
         None => scope.save_hash(&key),
@@ -4332,7 +4515,7 @@ pub async fn upload_cache(
             version_hash,
             cache_key: &key,
         });
-    if let Err(error) = rg_core::ci_cache::publish_from_spool_with_meta(
+    match rg_core::ci_cache::publish_cache_for_job(
         &state.db,
         &state.repo_root,
         repo_id,
@@ -4342,12 +4525,21 @@ pub async fn upload_cache(
         &sha256,
         &state.storage_limits,
         meta,
+        Some((job.id, job.attempt)),
     )
     .await
     {
-        return AppError::from(error).into_response();
+        Ok((_, true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok((_, false)) => (
+            StatusCode::NO_CONTENT,
+            [("x-plombir-git-cache-present", "1")],
+        )
+            .into_response(),
+        Err(error) if error.is::<rg_db::ops::ci_retention_ops::StaleCacheAttempt>() => {
+            StatusCode::CONFLICT.into_response()
+        }
+        Err(error) => AppError::from(error).into_response(),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// The job named by `{job_id}`, provided it is the one this runner was given.
@@ -4823,7 +5015,9 @@ async fn name_what_was_done_otherwise(
     protocol: u32,
 ) {
     let context: StoredJobContext = stored(job.job_context.as_deref());
-    let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) else {
+    let Some(notice) =
+        context.done_otherwise_by(protocol, job.steps.as_deref(), job.artifacts.is_some())
+    else {
         return;
     };
     // The whole log ends with it, and may have come since `job` was read.
@@ -5827,3 +6021,6 @@ mod cache_upload_staging_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod action_baseline;

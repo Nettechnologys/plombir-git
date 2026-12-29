@@ -46,6 +46,20 @@ fn of_home(line: &str) -> Option<&str> {
 }
 
 /// Why nothing can be kept from `line`; `Ok(false)` when it names nothing itself.
+/// Parse with the same home expansion and component rules as the archive selector.
+pub(crate) fn canonical_cache_line(raw: &str) -> String {
+    let Ok(Some(line)) = Line::read(raw) else {
+        return raw.to_owned();
+    };
+    let path = line.components().collect::<Vec<_>>().join("/");
+    let body = if path.is_empty() { "." } else { &path };
+    if line.keeps {
+        body.to_owned()
+    } else {
+        format!("!{body}")
+    }
+}
+
 pub(crate) fn check_line(line: &str) -> Result<bool, String> {
     Ok(Line::read(line)?.is_some_and(|line| line.keeps))
 }

@@ -113,7 +113,7 @@ pub fn hash_files(workspace: &Path, patterns: &[String], stop: &Stop) -> Result<
         let normalized_body = body.replace('\\', "/");
         #[cfg(not(windows))]
         let normalized_body = body.to_owned();
-        if normalized_body.starts_with('~') {
+        if normalized_body == "~" || normalized_body.starts_with("~/") {
             continue;
         }
         let path = Path::new(&normalized_body);
@@ -252,7 +252,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(unix)]
 mod unix_walk {
     use std::os::unix::fs::MetadataExt as _;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use rustix::fs::FileType;
     use rustix::io::Errno;
@@ -315,9 +315,12 @@ mod unix_walk {
             ));
         }
         let _deep = held::wait_to_go_deep(depth);
-        let mut entries = dir
-            .names()
-            .map_err(|error| format!("hashFiles() could not list directory: {error}"))?;
+        let mut entries = dir.names().map_err(|error| {
+            format!(
+                "hashFiles() could not list directory `{}`: {error}",
+                relative.display()
+            )
+        })?;
         // Sort directory entries lexicographically for deterministic hashing across filesystems.
         entries.sort();
 
@@ -329,11 +332,15 @@ mod unix_walk {
             if !descend {
                 continue;
             }
+            let child_rel = relative.join(&name);
             let stat = match dir.stat(&name) {
                 Ok(stat) => stat,
                 Err(Errno::NOENT) => continue,
                 Err(error) => {
-                    return Err(format!("hashFiles() could not stat entry: {error}"));
+                    return Err(format!(
+                        "hashFiles() could not stat entry at `{}`: {error}",
+                        child_rel.display()
+                    ));
                 }
             };
             let kind = FileType::from_raw_mode(stat.st_mode);
@@ -343,18 +350,24 @@ mod unix_walk {
                         Ok(child_dir) => child_dir,
                         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => continue,
                         Err(error) => {
-                            return Err(format!("hashFiles() could not open directory: {error}"));
+                            return Err(format!(
+                                "hashFiles() could not open directory at `{}`: {error}",
+                                child_rel.display()
+                            ));
                         }
                     };
                     let meta = child_dir.metadata().map_err(|error| {
-                        format!("hashFiles() could not stat directory: {error}")
+                        format!(
+                            "hashFiles() could not stat directory at `{}`: {error}",
+                            child_rel.display()
+                        )
                     })?;
                     let id = (meta.dev(), meta.ino());
                     if ancestors.contains(&id) {
                         continue;
                     }
                     ancestors.push(id);
-                    let child_rel = relative.join(&name);
+
                     let res = walk_dir(
                         root,
                         root_names,
@@ -375,21 +388,27 @@ mod unix_walk {
                         continue;
                     }
                     match dir.file(&name) {
-                        Ok(Some(file)) => state.hash_regular_file(file)?,
+                        Ok(Some(file)) => state
+                            .hash_regular_file(file)
+                            .map_err(|why| format!("{}: {why}", child_rel.display()))?,
                         Ok(None) => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(error) => {
-                            return Err(format!("hashFiles() could not open file: {error}"));
+                            return Err(format!(
+                                "hashFiles() could not open file at `{}`: {error}",
+                                child_rel.display()
+                            ));
                         }
                     }
                 }
                 FileType::Symlink if follow_symlinks => {
-                    let child_rel: PathBuf = relative.join(&name);
                     match root.find(&child_rel, root_names) {
-                        Ok(Found::File(file)) if keep => state.hash_regular_file(file)?,
+                        Ok(Found::File(file)) if keep => state
+                            .hash_regular_file(file)
+                            .map_err(|why| format!("{}: {why}", child_rel.display()))?,
                         Ok(Found::Directory(child_dir)) => {
                             let meta = child_dir.metadata().map_err(|error| {
-                                format!("hashFiles() could not stat symlinked directory: {error}")
+                                format!("hashFiles() could not stat symlinked directory at `{}`: {error}",child_rel.display())
                             })?;
                             let id = (meta.dev(), meta.ino());
                             if ancestors.contains(&id) {
@@ -416,7 +435,10 @@ mod unix_walk {
                         Ok(Found::File(_) | Found::Other)
                         | Err(NotFound::Absent | NotFound::Outside(_)) => continue,
                         Err(NotFound::Error(error)) => {
-                            return Err(format!("hashFiles() could not follow symlink: {error}"));
+                            return Err(format!(
+                                "hashFiles() could not follow symlink at `{}`: {error}",
+                                child_rel.display()
+                            ));
                         }
                     }
                 }
@@ -428,7 +450,7 @@ mod unix_walk {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 mod fallback_walk {
     use std::path::{Path, PathBuf};
 
@@ -475,8 +497,12 @@ mod fallback_walk {
                 "hashFiles() exceeded maximum directory depth ({MAX_DEPTH})"
             ));
         }
-        let read_dir = std::fs::read_dir(dir)
-            .map_err(|error| format!("hashFiles() could not list directory: {error}"))?;
+        let read_dir = std::fs::read_dir(dir).map_err(|error| {
+            format!(
+                "hashFiles() could not list directory {}: {error}",
+                dir.strip_prefix(workspace).unwrap_or(dir).display()
+            )
+        })?;
         let mut names = Vec::new();
         for entry in read_dir {
             let entry = entry
@@ -494,11 +520,27 @@ mod fallback_walk {
                 continue;
             }
             let child_path = dir.join(&name);
+            let relative = child_path
+                .strip_prefix(workspace)
+                .unwrap_or(&child_path)
+                .to_path_buf();
             let sym_meta = match std::fs::symlink_metadata(&child_path) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("hashFiles() could not stat entry: {error}")),
+                Err(error) => {
+                    return Err(format!(
+                        "hashFiles() could not stat entry at {}: {error}",
+                        relative.display()
+                    ))
+                }
             };
+            #[cfg(windows)]
+            let is_symlink = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
             let is_symlink = sym_meta.file_type().is_symlink();
             if is_symlink && !follow_symlinks {
                 continue;
@@ -506,11 +548,23 @@ mod fallback_walk {
             let (target_path, meta) = if is_symlink {
                 let canonical = match child_path.canonicalize() {
                     Ok(path) if path.starts_with(workspace) => path,
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!(
+                            "hashFiles() could not resolve {}: {error}",
+                            relative.display()
+                        ))
+                    }
                     _ => continue,
                 };
                 let meta = match std::fs::metadata(&canonical) {
                     Ok(meta) => meta,
-                    Err(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "hashFiles() could not stat {}: {error}",
+                            relative.display()
+                        ))
+                    }
                 };
                 (canonical, meta)
             } else {
@@ -522,6 +576,12 @@ mod fallback_walk {
                 } else {
                     match target_path.canonicalize() {
                         Ok(path) if path.starts_with(workspace) => path,
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(format!(
+                                "hashFiles() could not resolve {}: {error}",
+                                relative.display()
+                            ))
+                        }
                         _ => continue,
                     }
                 };
@@ -545,14 +605,26 @@ mod fallback_walk {
                 let file = match std::fs::File::open(&target_path) {
                     Ok(file) => file,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(format!("hashFiles() could not open file: {error}")),
+                    Err(error) => {
+                        return Err(format!(
+                            "hashFiles() could not open file at {}: {error}",
+                            relative.display()
+                        ))
+                    }
                 };
                 if file
                     .metadata()
-                    .map_err(|error| format!("hashFiles() could not stat file: {error}"))?
+                    .map_err(|error| {
+                        format!(
+                            "hashFiles() could not stat file at {}: {error}",
+                            relative.display()
+                        )
+                    })?
                     .is_file()
                 {
-                    state.hash_regular_file(file)?;
+                    state
+                        .hash_regular_file(file)
+                        .map_err(|why| format!("{}: {why}", relative.display()))?;
                 }
             }
         }
@@ -665,5 +737,139 @@ mod tests {
         )
         .unwrap();
         assert_eq!(follow_hash, expected_hash(&[b"real", b"real"]));
+    }
+}
+
+#[cfg(test)]
+mod cache_walk_tests {
+    use super::*;
+    #[test]
+    fn cache_hash_walk_does_not_depend_on_pattern_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["~backup", "src"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("lock"), name).unwrap();
+        }
+        let hash = |patterns: &[&str]| {
+            hash_files(
+                dir.path(),
+                &patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                &Stop::default(),
+            )
+            .unwrap()
+        };
+        assert!(!hash(&["~backup/lock"]).is_empty());
+        assert_eq!(
+            hash(&["~backup/**", "src/**"]),
+            hash(&["src/**", "~backup/**"])
+        );
+        assert_ne!(hash(&["src/**"]), hash(&["~backup/**", "src/**"]));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cache_hash_walk_reports_relative_path_and_revisits_dag() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let hash = |p: &str| {
+            hash_files(
+                root,
+                &["--follow-symbolic-links".into(), p.into()],
+                &Stop::default(),
+            )
+        };
+        std::fs::create_dir(root.join("src")).unwrap();
+        let file = root.join("src/lock");
+        std::fs::write(&file, b"x").unwrap();
+        symlink("src", root.join("alt")).unwrap();
+        assert_ne!(hash("**/lock").unwrap(), hash("src/lock").unwrap());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_err() {
+            assert!(hash("src/lock").unwrap_err().contains("src/lock"));
+        }
+        symlink("cycle", root.join("cycle")).unwrap();
+        assert!(hash("cycle").unwrap_err().contains("cycle"));
+    }
+    #[test]
+    fn cache_hash_walk_portable_only_follows_links_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lock"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", "alias", "src"])
+            .status()
+            .unwrap()
+            .success());
+        let stop = Stop::default();
+        for follow in [false, true] {
+            let mut state = HashState {
+                outer: Sha256::new(),
+                files: 0,
+                bytes: 0,
+                visited: 0,
+                buf: vec![0; 4],
+                stop: &stop,
+            };
+            let mut selection = Selection::read(&["alias/lock".into()], |_| false).unwrap();
+            let top = selection.top();
+            fallback_walk::walk(&root, &mut selection, &top, follow, &mut state).unwrap();
+            assert_eq!(state.files, usize::from(follow));
+        }
+    }
+
+    #[test]
+    fn cache_hash_walk_limits() {
+        let stop = Stop::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = HashState {
+            outer: Sha256::new(),
+            files: MAX_HASH_FILES,
+            bytes: MAX_HASH_BYTES,
+            visited: MAX_HASH_VISITED,
+            buf: vec![0; 4],
+            stop: &stop,
+        };
+        let path = dir.path().join("lock");
+        std::fs::write(&path, "x").unwrap();
+        let file = || std::fs::File::open(&path).unwrap();
+        assert!(state.count_visit().unwrap_err().contains("entries"));
+        assert!(state
+            .hash_regular_file(file())
+            .unwrap_err()
+            .contains("files"));
+        state.files = 0;
+        assert!(state
+            .hash_regular_file(file())
+            .unwrap_err()
+            .contains("read limit"));
+        assert!(
+            hash_files(dir.path(), &vec!["*".into(); MAX_HASH_PATTERNS + 1], &stop)
+                .unwrap_err()
+                .contains("patterns")
+        );
+        let mut left = MAX_HASH_CALLS_PER_STEP;
+        for _ in 0..MAX_HASH_CALLS_PER_STEP {
+            crate::ci_condition::evaluate_step_text_with_workspace(
+                "hashFiles('x')",
+                &std::collections::HashMap::new(),
+                dir.path(),
+                &stop,
+                &mut left,
+            )
+            .unwrap();
+        }
+        assert!(crate::ci_condition::evaluate_step_text_with_workspace(
+            "hashFiles('x')",
+            &std::collections::HashMap::new(),
+            dir.path(),
+            &stop,
+            &mut left
+        )
+        .is_err());
     }
 }

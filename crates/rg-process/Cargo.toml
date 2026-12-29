@@ -24,7 +24,6 @@ libc = { workspace = true }
 rustix = { workspace = true }
 
 [target.'cfg(not(unix))'.dependencies]
-tempfile = { workspace = true }
 same-file = "1"
 
 [target.'cfg(windows)'.dependencies]

@@ -33,6 +33,7 @@ tokio::task_local! {
 pub struct WorkLock {
     file: Option<Arc<File>>,
     _held: Arc<dyn Any + Send + Sync>,
+    work: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl WorkLock {
@@ -42,10 +43,21 @@ impl WorkLock {
         Self {
             file,
             _held: Arc::new(held),
+            work: Default::default(),
         }
     }
 
     /// Do `work` under this lock.
+    /// Join blocking work left behind when a timeout dropped its async caller.
+    pub async fn drain(&self) {
+        drop(self.work.write().await);
+    }
+    pub async fn drain_current() {
+        if let Ok(lock) = CURRENT.try_with(Clone::clone) {
+            lock.drain().await;
+        }
+    }
+
     pub async fn scope<F: Future>(self, work: F) -> F::Output {
         CURRENT.scope(self, work).await
     }
@@ -74,11 +86,16 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     let lock = CURRENT.try_with(Clone::clone).ok();
+    let running = match &lock {
+        Some(lock) => Some(lock.work.clone().read_owned().await),
+        None => None,
+    };
     let mut files = crate::files_held_by_children();
     files.extend(lock.as_ref().and_then(|lock| lock.file.clone()));
     tokio::task::spawn_blocking(move || {
         let done = crate::with_file_held_by_children_of(files, step);
         drop(lock);
+        drop(running);
         done
     })
     .await

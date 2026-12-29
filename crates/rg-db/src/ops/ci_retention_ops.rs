@@ -208,6 +208,60 @@ pub async fn replace_cache_entry_with_meta(
     retention_days: i32,
     meta: Option<CacheKeyMeta<'_>>,
 ) -> Result<ci_cache_entry::Model> {
+    replace_cache_entry_for_job(
+        db,
+        repo_id,
+        key_hash,
+        replaces,
+        file_path,
+        size,
+        sha256,
+        retention_days,
+        meta,
+        None,
+    )
+    .await
+}
+
+#[derive(Debug)]
+pub struct StaleCacheAttempt;
+impl std::fmt::Display for StaleCacheAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the job attempt is no longer running")
+    }
+}
+impl std::error::Error for StaleCacheAttempt {}
+
+async fn begin_cache_publication(
+    db: &DatabaseConnection,
+    job: Option<(i64, i64)>,
+) -> Result<sea_orm::DatabaseTransaction> {
+    let transaction = db.begin().await.context("db: begin CI cache entry")?;
+    if let Some((id, attempt)) = job {
+        if !super::artifact_ops::lock_running_attempt(&transaction, id, attempt).await? {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back stale cache publication")?;
+            return Err(StaleCacheAttempt.into());
+        }
+    }
+    Ok(transaction)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_cache_entry_for_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    key_hash: &str,
+    replaces: Option<&str>,
+    file_path: &str,
+    size: i64,
+    sha256: Option<&str>,
+    retention_days: i32,
+    meta: Option<CacheKeyMeta<'_>>,
+    job: Option<(i64, i64)>,
+) -> Result<ci_cache_entry::Model> {
     let now = Utc::now();
     let expires_at = FarDate::from(now + Duration::days(retention_days as i64));
     // Another turn takes a row that came and went between two statements.
@@ -216,7 +270,7 @@ pub async fn replace_cache_entry_with_meta(
         if let Some(replaces) = replaces {
             registered =
                 crate::contention::retry_transaction("replace a CI cache entry", || async {
-                    let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                    let transaction = begin_cache_publication(db, job).await?;
                     let mut change = ci_cache_entry::Entity::update_many()
                         .col_expr(ci_cache_entry::Column::FilePath, Expr::value(file_path))
                         .col_expr(ci_cache_entry::Column::Size, Expr::value(size))
@@ -255,7 +309,7 @@ pub async fn replace_cache_entry_with_meta(
         }
         if !registered {
             registered = crate::contention::retry_transaction("add a CI cache entry", || async {
-                let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                let transaction = begin_cache_publication(db, job).await?;
                 let added = ci_cache_entry::Entity::insert(ci_cache_entry::ActiveModel {
                     repo_id: Set(repo_id),
                     key_hash: Set(key_hash.to_string()),
@@ -309,6 +363,26 @@ pub async fn replace_cache_entry_with_meta(
 /// lands after the read, writing the whole publication would point the row back at
 /// the old archive and could resurrect bytes the successful upload is retiring.
 /// `false` means that exact publication was replaced or deleted meanwhile.
+/// A deleted ref must stop serving its entries immediately. The ordinary
+/// retention sweep owns removal of both metadata and files, including recovery.
+pub async fn expire_cache_scope(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    scope_hash: &str,
+) -> Result<()> {
+    ci_cache_entry::Entity::update_many()
+        .col_expr(
+            ci_cache_entry::Column::ExpiresAt,
+            Expr::value(FarDate::from(Utc::now() - Duration::seconds(1))),
+        )
+        .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
+        .filter(ci_cache_entry::Column::ScopeHash.eq(scope_hash))
+        .exec(db)
+        .await
+        .context("db: expire caches of a deleted ref")?;
+    Ok(())
+}
+
 pub async fn refresh_cache_entry(
     db: &DatabaseConnection,
     observed: &ci_cache_entry::Model,
@@ -323,6 +397,10 @@ pub async fn refresh_cache_entry(
         .filter(ci_cache_entry::Column::RepoId.eq(observed.repo_id))
         .filter(ci_cache_entry::Column::KeyHash.eq(observed.key_hash.clone()))
         .filter(ci_cache_entry::Column::FilePath.eq(observed.file_path.clone()))
+        .filter(
+            ci_cache_entry::Column::ExpiresAt
+                .gt(FarDate::bound(db.get_database_backend(), Utc::now())),
+        )
         .exec(db)
         .await
         .context("db: refresh CI cache entry")?;
@@ -339,7 +417,9 @@ pub async fn refresh_cache_entry(
     Ok(find_cache_entry(db, observed.repo_id, &observed.key_hash)
         .await?
         .is_some_and(|current| {
-            current.id == observed.id && current.file_path == observed.file_path
+            current.id == observed.id
+                && current.file_path == observed.file_path
+                && current.expires_at > Utc::now()
         }))
 }
 
@@ -435,7 +515,39 @@ pub async fn find_latest_cache_by_prefix(
     if prefix.is_empty() {
         return Ok(None);
     }
-    let backend = db.get_database_backend();
+    let query = cache_prefix_query(
+        db.get_database_backend(),
+        repo_id,
+        scope_hash,
+        version_hash,
+        prefix,
+        now,
+        empty_archive_bytes,
+    );
+    let found = query
+        .one(db)
+        .await
+        .context("db: find latest CI cache entry by prefix")?;
+
+    Ok(found.filter(|entry| {
+        entry
+            .cache_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(prefix))
+    }))
+}
+
+/// Shared with the parameterized EXPLAIN test, including the live-entry
+/// predicates and ordering used to select the newest matching key.
+pub fn cache_prefix_query(
+    backend: DatabaseBackend,
+    repo_id: i64,
+    scope_hash: &str,
+    version_hash: &str,
+    prefix: &str,
+    now: chrono::DateTime<Utc>,
+    empty_archive_bytes: i64,
+) -> Select<ci_cache_entry::Entity> {
     let bound = FarDate::bound(backend, now);
 
     let mut query = ci_cache_entry::Entity::find()
@@ -459,19 +571,10 @@ pub async fn find_latest_cache_by_prefix(
         }
     }
 
-    let found = query
+    query
         .order_by_desc(ci_cache_entry::Column::CreatedAt)
         .order_by_desc(ci_cache_entry::Column::Id)
-        .one(db)
-        .await
-        .context("db: find latest CI cache entry by prefix")?;
-
-    Ok(found.filter(|entry| {
-        entry
-            .cache_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with(prefix))
-    }))
+        .limit(1)
 }
 
 /// Check whether one repository's metadata still owns an exact cache archive.

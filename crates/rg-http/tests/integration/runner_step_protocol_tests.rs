@@ -3322,9 +3322,14 @@ impl Ran {
 
     /// Whether `main` has a cache under `key`.
     async fn cached(&self, key: &str) -> bool {
-        let hash =
-            rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/main", "main").save_hash(key);
-        rg_db::ops::ci_retention_ops::find_cache_entry(&self.db, self.pipeline.repo_id, &hash)
+        use rg_db::entities::ci_cache_entry::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let scope = rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/main", "main");
+        Entity::find()
+            .filter(Column::RepoId.eq(self.pipeline.repo_id))
+            .filter(Column::ScopeHash.eq(scope.own_scope_hash()))
+            .filter(Column::CacheKey.eq(key))
+            .one(&self.db)
             .await
             .unwrap()
             .is_some()
@@ -4127,6 +4132,16 @@ async fn the_server_takes_no_archive_past_its_limit() {
     let handed = poll(&base, &seeded, None).await;
     let handed: serde_json::Value = handed.json().await.unwrap();
     assert_eq!(handed["archive_max_bytes"], limit, "{handed}");
+    let started = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
 
     let limit = usize::try_from(limit).unwrap();
     for (route, taken) in [
@@ -6953,245 +6968,253 @@ async fn an_old_runner_gives_the_address_of_a_job_that_succeeded() {
     }
 }
 
-/// Review 301 (#6): expanded composite and JS `pre` + `continue-on-error` steps
-/// respect runner protocol gates: a JS `Outputs of ...` step forwarding
-/// `${{ steps.<main>.outputs.<name> }}` in `env:` requires `TEXT_OUTPUTS_PROTOCOL`
-/// (8), while composite status-scoped conditions (`always() && steps.__step1...`)
-/// stay readable on protocol 9 and execute end-to-end through the real external
-/// runner (`rg-runner`).
+/// Review 301 (#6) + Review 309 (#8.1): real `rg_ci::CiEngine` expansion
+/// (`expand_actions` + `to_ci_config`) of composite and JS `pre` +
+/// `continue-on-error` workflows respects runner protocol gates (`protocol 7`
+/// -> 426, `protocol 8` -> 200 for JS output forwarding, `protocol 9` -> 200
+/// for composite status-scoped conditions) and executes end-to-end through the
+/// real external runner (`rg-runner`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
-    let (base, db) = spawn_test_app_with_db().await;
-    let seeded = seed(&base, &db, "coe-proto").await;
+    use rg_db::entities::pipeline_job;
+    use sea_orm::EntityTrait;
 
-    // Job 1: JS action with `pre` + `continue-on-error: true` forwarding an output
-    // through `Outputs of ...` in `env:`.
-    let js_job_id = job(&db, seeded.stage_id, "js-coe", &[]).await;
-    let js_steps = serde_json::json!([
-        {
-            "name": "Set up acme/js@v1",
-            "id": "__step1",
-            "run": "echo ok",
-            "shell": "sh",
-        },
-        {
-            "name": "Pre acme/js@v1",
-            "id": "__step2",
-            "run": "",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (always())",
-            "action": {
-                "files": { "kind": "workspace", "path": ".github/actions/js" },
-                "repository": "",
-                "git_ref": "",
-                "using": "node20",
-                "entry": "pre.js",
-                "state": "js",
-            },
-        },
-        {
-            "name": "acme/js@v1",
-            "id": "__step3",
-            "run": "",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && steps.__step2.outcome != 'failure' && !cancelled()",
-            "action": {
-                "files": { "kind": "workspace", "path": ".github/actions/js" },
-                "repository": "",
-                "git_ref": "",
-                "using": "node20",
-                "entry": "main.js",
-                "state": "js",
-            },
-        },
-        {
-            "name": "Outputs of acme/js@v1",
-            "id": "js",
-            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0|$PLOMBIR_GIT_ACTION_OUTCOME_1\" in *failure*) exit 1 ;; esac",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success'",
-            "env": {
-                "PLOMBIR_GIT_ACTION_MAIN_OUTCOME": "${{ steps.__step3.outcome }}",
-                "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.__step3.outputs.val }}",
-                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
-                "PLOMBIR_GIT_ACTION_OUTCOME_1": "${{ steps.__step3.outcome }}",
-            },
-        },
-    ]);
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        js_job_id,
-        &js_steps.to_string(),
-        &[
-            "Set up acme/js@v1".to_string(),
-            "Pre acme/js@v1".to_string(),
-            "acme/js@v1".to_string(),
-            "Outputs of acme/js@v1".to_string(),
-        ],
-    )
+    let (db, dir) = crate::common::setup_test_db().await;
+    // Give the external runner its own workspace ids, as in run_within.
+    db.execute_unprepared(&format!(
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('pipeline_jobs', {})",
+        3_000_000 + i64::from(std::process::id()) * 10
+    ))
     .await
     .unwrap();
-
-    // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 because `Outputs` puts
-    // `steps.__step3.outputs.val` in `env:`.
-    let old = poll(
-        &base,
-        &seeded,
-        Some(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()),
-    )
-    .await;
-    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
-
-    // Protocol 8+ can claim the job.
-    let ok = poll(
-        &base,
-        &seeded,
-        Some(&rg_core::ci::TEXT_OUTPUTS_PROTOCOL.to_string()),
-    )
-    .await;
-    assert_eq!(ok.status(), StatusCode::OK);
-    let body = ok.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(body["job_id"].as_i64(), Some(js_job_id));
-
-    // Job 2: composite action with action-scoped status conditions and outcome check.
-    let comp_steps = serde_json::json!([
-        {
-            "name": "Set up ./comp",
-            "id": "__step1",
-            "run": "echo setup",
-            "shell": "sh",
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
         },
-        {
-            "name": "./comp / fail",
-            "id": "__step2",
-            "run": "exit 1",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (!cancelled())",
-        },
-        {
-            "name": "./comp / on-fail",
-            "id": "__step3",
-            "run": "echo caught",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success' && (((steps.__step2.outcome == 'failure') && !cancelled()))",
-        },
-        {
-            "name": "Outputs of ./comp",
-            "id": "comp",
-            "run": "case \"$PLOMBIR_GIT_ACTION_OUTCOME_0\" in *failure*) exit 1 ;; esac",
-            "shell": "sh",
-            "continue_on_error": true,
-            "condition": "always() && steps.__step1.outcome == 'success'",
-            "env": {
-                "PLOMBIR_GIT_ACTION_OUTCOME_0": "${{ steps.__step2.outcome }}",
-            },
-        },
-        {
-            "name": "Check",
-            "run": "echo \"out=${{ steps.comp.outcome }}/${{ steps.comp.conclusion }}\"",
-            "shell": "sh",
-        },
-    ]);
-    let comp_names = [
-        "Set up ./comp".to_string(),
-        "./comp / fail".to_string(),
-        "./comp / on-fail".to_string(),
-        "Outputs of ./comp".to_string(),
-        "Check".to_string(),
-    ];
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    // Protocol 9 runner accepts the composite job without 426.
-    let proto9_job_id = job(&db, seeded.stage_id, "comp-coe-p9", &[]).await;
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        proto9_job_id,
-        &comp_steps.to_string(),
-        &comp_names,
-    )
-    .await
-    .unwrap();
-    let claimed = poll(&base, &seeded, Some("9")).await;
-    assert_eq!(claimed.status(), StatusCode::OK);
-    let body = claimed.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(body["job_id"].as_i64(), Some(proto9_job_id));
-
-    // Job 3: real external runner executes the expanded composite steps end-to-end
-    // on a real initialized repository and reports per-step outcomes/conclusions
-    // and logs back to the server.
+    let (owner_token, _) = register_full(&base, "coe-proto", "coe-proto@example.test").await;
     let client = reqwest::Client::new();
     let created = client
         .post(format!("{base}/api/v1/repos"))
-        .bearer_auth(&seeded.owner_token)
-        .json(&serde_json::json!({"name": "coe-run", "auto_init": true, "readme": "default"}))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "name": "coe", "is_private": true }))
         .send()
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
-    let run_repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
-    let sha = client
-        .get(format!("{base}/api/v1/repos/{}/coe-run/log", seeded.owner))
-        .bearer_auth(&seeded.owner_token)
-        .send()
-        .await
-        .unwrap()
-        .json::<serde_json::Value>()
-        .await
-        .unwrap()["commits"][0]["sha"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let run_pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+
+    // Commit real local JS + composite actions and one workflow so `CiEngine`
+    // itself runs `expand_actions` + `to_ci_config` and writes the jobs.
+    let js_action = "\
+outputs:
+  val:
+    description: result
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+";
+    let comp_action = "\
+runs:
+  using: composite
+  steps:
+    - name: fail
+      shell: sh
+      run: exit 1
+    - name: on-fail
+      shell: sh
+      if: failure()
+      run: echo caught
+";
+    let workflow = "\
+on: workflow_dispatch
+jobs:
+  js-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo \"val=${{ steps.js.outputs.val }}\"
+  comp-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - id: comp
+        uses: ./.github/actions/comp
+        continue-on-error: true
+      - name: Check
+        run: echo \"out=${{ steps.comp.outcome }}/${{ steps.comp.conclusion }}\"
+  builtin-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/upload
+        continue-on-error: true
+";
+    let upload = "runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pkg
+        path: out.txt
+";
+    for (path, content) in [
+        (".github/actions/upload/action.yml", upload),
+        (".github/actions/js/action.yml", js_action),
+        (".github/actions/js/pre.js", "console.log('pre');\n"),
+        (".github/actions/js/main.js", "console.log('main');\n"),
+        (".github/actions/comp/action.yml", comp_action),
+        (".gitea/workflows/ci.yml", workflow),
+    ] {
+        let res = client
+            .post(format!("{base}/api/v1/repos/coe-proto/coe/contents/{path}"))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({
+                "branch": "main",
+                "content": content,
+                "message": format!("add {path}"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{path}: {}", res.status());
+    }
+
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
-        run_repo_id,
-        &sha,
-        "refs/heads/main",
-        "push",
+        None,
+        repo_id,
+        "coe-proto-runner",
+        r#"["ubuntu-latest"]"#,
+        None,
+        None,
         None,
     )
     .await
     .unwrap();
-    let run_stage = rg_db::ops::pipeline_ops::create_stage(&db, run_pipeline.id, "build", 0)
+    let poll_proto = |protocol: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = runner_token.clone();
+        let runner_id = runner.id;
+        let proto = protocol.to_string();
+        async move {
+            client
+                .get(format!(
+                    "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=10"
+                ))
+                .bearer_auth(token)
+                .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, proto)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Put the three calls in the same stage so none waits on another workflow.
+    let dispatched = client
+        .post(format!("{base}/api/v1/repos/coe-proto/coe/pipelines"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "ref": "main" }))
+        .send()
         .await
         .unwrap();
-    let created_comp_id = job(&db, run_stage.id, "comp-coe-run", &[]).await;
-    let comp_job_id = 3_000_000 + i64::from(std::process::id());
+    assert_eq!(dispatched.status(), StatusCode::CREATED);
+    let jobs = pipeline_job::Entity::find().all(&db).await.unwrap();
+    let js_job = jobs
+        .iter()
+        .find(|j| j.name.ends_with("js-coe"))
+        .expect("expanded js-coe job");
+    let comp_job = jobs
+        .iter()
+        .find(|j| j.name.ends_with("comp-coe"))
+        .expect("expanded comp-coe job");
+
+    let builtin = jobs
+        .iter()
+        .find(|j| j.name.ends_with("builtin-coe"))
+        .unwrap();
+    assert_eq!(js_job.stage_id, builtin.stage_id);
+    assert_eq!(comp_job.stage_id, builtin.stage_id);
+    assert_eq!(builtin.status, "pending", "{:?}", builtin.log);
+    // Poll each job separately to check its minimum protocol.
     db.execute_unprepared(&format!(
-        "UPDATE pipeline_jobs SET id = {comp_job_id} WHERE id = {created_comp_id}"
+        "UPDATE pipeline_jobs SET status = 'manual' WHERE id IN ({}, {})",
+        comp_job.id, js_job.id
     ))
     .await
     .unwrap();
-    rg_db::ops::pipeline_step_ops::create_job_steps(
-        &db,
-        comp_job_id,
-        &comp_steps.to_string(),
-        &comp_names,
-    )
+
+    for protocol in ["9", "10", "11", "12"] {
+        let response = poll_proto(protocol).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "{protocol}"
+        );
+        assert!(response.text().await.unwrap().contains("13"));
+    }
+    let response = poll_proto("13").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], builtin.id);
+    assert_eq!(body["actions"][0]["continue_on_error"], true);
+    serde_json::from_value::<rg_runner::api::PollJobResponse>(body).unwrap();
+
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        js_job.id
+    ))
     .await
     .unwrap();
-    let (run_runner, run_runner_token) = rg_db::ops::runner_ops::register_runner(
-        &db,
-        None,
-        run_repo_id,
-        "coe-run-runner",
-        "[]",
-        None,
-        None,
-        None,
-    )
+    // Protocol 7 (< TEXT_OUTPUTS_PROTOCOL = 8) must get 426 on real expanded JS job.
+    let old = poll_proto(&(rg_core::ci::TEXT_OUTPUTS_PROTOCOL - 1).to_string()).await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+
+    // Protocol 8+ can claim the real expanded JS job.
+    let ok = poll_proto(&rg_core::ci::TEXT_OUTPUTS_PROTOCOL.to_string()).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = ok.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(js_job.id));
+
+    // Restore `comp-coe` to pending: protocol 9 accepts it without 426.
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        comp_job.id
+    ))
     .await
     .unwrap();
+    let claimed_p9 = poll_proto("9").await;
+    assert_eq!(claimed_p9.status(), StatusCode::OK);
+    let body_p9 = claimed_p9.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body_p9["job_id"].as_i64(), Some(comp_job.id));
+
+    // Run the same composite end-to-end through the external runner.
+    let run_job_id = comp_job.id;
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending', runner_id = NULL, started_at = NULL WHERE id = {run_job_id}"
+    )).await.unwrap();
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
         reqwest::Client::new(),
         base.clone(),
-        run_runner.id,
-        run_runner_token,
+        runner.id,
+        runner_token,
         rg_runner::JobLimits::default(),
         async {
             drop(stopped.await);
@@ -7201,7 +7224,7 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let finished_job = loop {
-        let current = rg_db::ops::pipeline_ops::get_job(&db, comp_job_id)
+        let current = rg_db::ops::pipeline_ops::get_job(&db, run_job_id)
             .await
             .unwrap()
             .unwrap();
@@ -7224,7 +7247,7 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
     assert_eq!(finished_job.status, "success", "{:?}", finished_job.log);
     let mut rows = Vec::new();
     for number in 1..=5 {
-        let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, comp_job_id, number)
+        let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, run_job_id, number)
             .await
             .unwrap()
             .unwrap();
@@ -10005,6 +10028,35 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     };
 
     // Main uploads a non-ASCII key.
+    let mut read_only = p12_ctx.clone();
+    read_only["actions"][0]["does"]["cache_restore"]["save_on_success"] = false.into();
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &read_only.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        put_versioned(p12_job, "readonly", b"ignored".to_vec())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    read_only["actions"][0]["does"]["cache_restore"]["save_on_success"] = true.into();
+    read_only["actions"][0]["does"]["cache_restore"]["paths"] = serde_json::json!(["elsewhere"]);
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &read_only.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        put_versioned(p12_job, "wrong-version", b"ignored".to_vec())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &p12_ctx.to_string())
+        .await
+        .unwrap();
+    let stale=client.post(format!("{base}/api/v1/runners/{}/jobs/{p12_job}/cache/restore",seeded.runner_id))
+        .bearer_auth(&seeded.runner_token).header(rg_core::ci::JOB_ATTEMPT_HEADER,(attempt+1).to_string())
+        .json(&serde_json::json!({"key":"old","restore_keys":[],"version":version,"lookup_only":true})).send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::NOT_FOUND);
     let up_main = put_versioned(p12_job, "Linux-ключ-1", b"main-bytes".to_vec()).await;
     assert_eq!(up_main.status(), StatusCode::NO_CONTENT);
 
@@ -10077,6 +10129,35 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     }
 
     // 2b. Renamed default branch (`main` -> `trunk`) switches fallback scope immediately.
+    let preferred = post_restore(pr_job, "other", vec!["Linux-ключ-1", "Linux-ключ-9"]).await;
+    assert_eq!(preferred.bytes().await.unwrap().as_ref(), b"main-bytes");
+    let other_mg = make_ref_job("refs/merge-queue/9", "other-mg").await;
+    let (one, two) = tokio::join!(
+        put_versioned(mg_job, "race", b"one".to_vec()),
+        put_versioned(other_mg, "race", b"two".to_vec())
+    );
+    assert_eq!(one.status(), StatusCode::NO_CONTENT);
+    assert_eq!(two.status(), StatusCode::NO_CONTENT);
+    let winner = post_restore(mg_job, "race", vec![])
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    assert!(matches!(winner.as_ref(), b"one" | b"two"));
+    assert_eq!(
+        put_versioned(mg_job, "race", b"new".to_vec())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post_restore(mg_job, "race", vec![])
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        winner
+    );
     let repo_row = rg_db::entities::repository::Entity::find_by_id(repo_id)
         .one(&db)
         .await
@@ -10113,10 +10194,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     let (entry_count, total_bytes) = rg_db::ops::ci_retention_ops::repo_cache_usage(&db, repo_id)
         .await
         .unwrap();
-    assert_eq!(entry_count, 3);
+    assert_eq!(entry_count, 4);
     assert_eq!(
         total_bytes,
-        (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len()) as i64
+        (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len() + winner.len()) as i64
     );
 
     // 4. Canceled / settled job upload is refused with 409 and never becomes visible.
@@ -10131,6 +10212,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        post_restore(tag_job, &long_utf8_key, vec![]).await.status(),
+        StatusCode::CONFLICT
+    );
     let canceled_up = put_versioned(tag_job, "Linux-canceled-1", b"half-data".to_vec()).await;
     assert_eq!(canceled_up.status(), StatusCode::CONFLICT);
     let canceled_check = post_restore(p12_job, "Linux-canceled-1", vec!["Linux-canceled-"]).await;
@@ -10290,8 +10375,14 @@ jobs:
       - run: echo "consumer art=$(cat dl/out.txt) cache=$(cat comp-cache/val.txt)"
 "#;
     let files = [
-        (".gitea/actions/cleanup/action.yml", comp_cleanup),
-        (".gitea/actions/hashcache/action.yml", comp_hash),
+        (
+            "/ran/ci/contents/.gitea/actions/cleanup/action.yml",
+            comp_cleanup,
+        ),
+        (
+            "/ran/ci/contents/.gitea/actions/hashcache/action.yml",
+            comp_hash,
+        ),
     ];
     for runner in RUNNERS {
         let ran = run_within(Default::default(), runner, &files, workflow, Started::Push).await;
@@ -10314,11 +10405,11 @@ jobs:
     }
 }
 
-/// H1: protocol 13 (`EVENT_PROTOCOL`) refuses jobs whose runner-evaluated step
-/// or built-in action condition references a new `github.event.*` field to
-/// runners below protocol 13 (`426 Upgrade Required`), while jobs that only
-/// read `${{ github.event.* }}` in `run:` or `env:` continue to dispatch to
-/// older runners via server-supplied `CI_EVENT_*` variables.
+/// H1: protocol 13 refuses jobs whose runner-evaluated step or built-in action
+/// condition references a new `github.event.*` field to runners below protocol
+/// 13 (`426 Upgrade Required`), while jobs that only read
+/// `${{ github.event.* }}` in `run:` or `env:` continue to dispatch to older
+/// runners via server-supplied `CI_EVENT_*` variables.
 #[tokio::test]
 async fn protocol_13_event_conditions_refuse_old_runners_while_run_and_env_keep_working() {
     use sea_orm::Set;
@@ -10430,4 +10521,703 @@ async fn protocol_13_event_conditions_refuse_old_runners_while_run_and_env_keep_
         claimed_action.json::<serde_json::Value>().await.unwrap()["job_id"],
         action_cond_job
     );
+}
+
+/// Round 3 H2 + M4:
+/// - H2: `publish_from_file_for_running_job` on a canceled/requeued or
+///   superseded-attempt job returns `JobNotRunning`, inserts no row, and
+///   deletes the just-written blob from blob storage (zero orphan blobs).
+/// - M4: after a job is handed back (`after_hand_back` / `start_job`), its
+///   expired artifacts are purged immediately so `[limits].repo_quota_mb` is
+///   freed for the next attempt to publish a full-sized artifact without 413;
+///   and a cleanup failure never prevents the next attempt from starting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blob() {
+    use rg_core::blob_storage::BlobStorage as _;
+
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let quota = rg_core::storage_quota::StorageLimits {
+        repo_quota_bytes: Some(1024 * 1024), // 1 MiB
+        ..Default::default()
+    };
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root.clone(),
+        StateOverrides {
+            storage_limits: Some(quota),
+            ..StateOverrides::default()
+        },
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let seeded = seed(&base, &db, "r3-h2-m4").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+    let job_id = job(&db, seeded.stage_id, "build", &["echo ok"]).await;
+    let client = reqwest::Client::new();
+
+    // Attempt 1 polls, starts, and publishes a 700 KiB artifact (fits 1 MiB quota).
+    let polled1 = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled1.status(), StatusCode::OK);
+    let attempt1 = polled1.json::<serde_json::Value>().await.unwrap()["attempt"]
+        .as_i64()
+        .unwrap();
+    let start1 = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt1.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start1.status(), StatusCode::OK);
+
+    let big_file = dir.path().join("big1.tar");
+    std::fs::write(&big_file, vec![b'A'; 700 * 1024]).unwrap();
+    let staged1 = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt1),
+        },
+        &seeded.runner_token,
+        &big_file,
+    )
+    .await
+    .unwrap();
+    rg_runner::api::publish_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt1),
+        },
+        &seeded.runner_token,
+        "heavy",
+        &staged1,
+    )
+    .await
+    .unwrap();
+    let (_, used_after_1) = rg_db::ops::artifact_ops::repo_usage(&db, repo_id)
+        .await
+        .unwrap();
+    assert!(used_after_1 >= 700 * 1024, "used={used_after_1}");
+
+    // Hand job back to the queue via deregister holding attempt 1 (triggers M4
+    // immediate purge of attempt 1's expired artifacts).
+    let dereg = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/deregister",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(
+            rg_core::ci::HELD_JOBS_HEADER,
+            format!("{job_id}/{attempt1}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dereg.status(), StatusCode::OK);
+    let (_, used_after_requeue) = rg_db::ops::artifact_ops::repo_usage(&db, repo_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        used_after_requeue, 0,
+        "M4: requeue must purge expired attempt-1 artifact and free quota immediately"
+    );
+
+    // H2: a late publication from attempt 1 after requeue/attempt 2 must fail
+    // with JobNotRunning AND clean up its just-written blob.
+    let stale_file = dir.path().join("stale.tar");
+    std::fs::write(&stale_file, b"stale-attempt-bytes").unwrap();
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let err = rg_core::artifact::publish_from_file_for_running_job(
+        &db,
+        &storage,
+        repo_id,
+        job_id,
+        attempt1,
+        "late-attempt-1",
+        &stale_file,
+        19,
+        None,
+        None,
+        &quota,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<rg_core::artifact::JobNotRunning>()
+            .is_some(),
+        "expected JobNotRunning, got {err:#}"
+    );
+    let prefix =
+        rg_core::blob_storage::BlobKey::from_segments(["artifacts", "jobs", &job_id.to_string()])
+            .unwrap();
+    let remaining_blobs = storage.list(Some(&prefix)).await.unwrap_or_default();
+    assert!(
+        remaining_blobs.is_empty(),
+        "H2: uncommitted blob from stale attempt must be deleted: {remaining_blobs:?}"
+    );
+
+    // Attempt 2 polls, starts, and uploads a fresh 700 KiB artifact — MUST succeed
+    // under the 1 MiB quota because attempt 1's space was freed!
+    let polled2 = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled2.status(), StatusCode::OK);
+    let attempt2 = polled2.json::<serde_json::Value>().await.unwrap()["attempt"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(attempt2, attempt1 + 1);
+    let start2 = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt2.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start2.status(), StatusCode::OK);
+
+    let cache_dir = rg_core::ci_cache::archive_dir(&repo_root, repo_id);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache_hash = "a".repeat(64);
+    let version = "b".repeat(64);
+    let scope = "c".repeat(64);
+    let meta = || rg_db::ops::ci_retention_ops::CacheKeyMeta {
+        scope_hash: &scope,
+        version_hash: &version,
+        cache_key: "late",
+    };
+    let spool = || {
+        let spool = rg_core::ci_cache::spool_in(&cache_dir).unwrap();
+        std::fs::write(spool.path(), b"data").unwrap();
+        spool.into_temp_path()
+    };
+    let publish = |attempt| {
+        rg_core::ci_cache::publish_cache_for_job(
+            &db,
+            &repo_root,
+            repo_id,
+            &cache_hash,
+            spool(),
+            4,
+            "digest",
+            &quota,
+            Some(meta()),
+            Some((job_id, attempt)),
+        )
+    };
+    let late = publish(attempt1).await.unwrap_err();
+    assert!(
+        late.is::<rg_db::ops::ci_retention_ops::StaleCacheAttempt>(),
+        "{late:#}"
+    );
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0);
+    let (entry, saved) = publish(attempt2).await.unwrap();
+    assert!(saved);
+    assert!(!publish(attempt2).await.unwrap().1);
+    std::fs::remove_file(entry.file_path).unwrap();
+    assert!(publish(attempt2).await.unwrap().1);
+    rg_db::ops::ci_retention_ops::expire_cache_scope(&db, repo_id, &scope)
+        .await
+        .unwrap();
+    assert!(publish(attempt2).await.unwrap().1);
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1);
+    let big_file2 = dir.path().join("big2.tar");
+    std::fs::write(&big_file2, vec![b'B'; 700 * 1024]).unwrap();
+    let staged2 = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt2),
+        },
+        &seeded.runner_token,
+        &big_file2,
+    )
+    .await
+    .unwrap();
+    rg_runner::api::publish_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt2),
+        },
+        &seeded.runner_token,
+        "heavy",
+        &staged2,
+    )
+    .await
+    .unwrap();
+}
+
+/// Round 3 H3:
+/// - explicit `include-hidden-files: false` OR `true` requires protocol 11
+///   (protocol-10 runner gets 426; protocol-11 runner gets 200).
+/// - omitted `include-hidden-files` on a simple trailing upload still runs on
+///   a protocol-10 runner, and the job log explicitly notes that runners below
+///   protocol 11 still include hidden files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn include_hidden_files_explicit_requires_protocol_11_and_omitted_warns_runner_10() {
+    let client = reqwest::Client::new();
+
+    for explicit_val in ["false", "true"] {
+        let wf = format!(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p dist && echo ok > dist/a.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: dist\n          path: dist/\n          include-hidden-files: {explicit_val}\n"
+        );
+        let (base, _db, runner_id, runner_token, _dir) = push_workflow_for_poll(&wf).await;
+        let poll_url = format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1");
+        let refused = client
+            .get(&poll_url)
+            .bearer_auth(&runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "H3: explicit include-hidden-files: {explicit_val} must require protocol 11"
+        );
+        let accepted = client
+            .get(&poll_url)
+            .bearer_auth(&runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "protocol-11 runner must accept explicit include-hidden-files: {explicit_val}"
+        );
+    }
+
+    // Omitted `include-hidden-files`: protocol-10 runner takes the job, and
+    // uploading its log appends the notice that hidden files are still included.
+    let wf_omitted = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p dist && echo ok > dist/a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+"#;
+    let (base, db, runner_id, runner_token, _dir) = push_workflow_for_poll(wf_omitted).await;
+    let polled = client
+        .get(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        polled.status(),
+        StatusCode::OK,
+        "omitted include-hidden-files must stay runnable on protocol-10 runner"
+    );
+    let body = polled.json::<serde_json::Value>().await.unwrap();
+    let job_id = body["job_id"].as_i64().unwrap();
+    let attempt = body["attempt"].as_i64().unwrap();
+    let started = client
+        .post(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/{job_id}/start"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let sent = client
+        .post(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/{job_id}/log"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .header("x-job-log-mode", "replace")
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .body("built ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK);
+    let log = log_of(&db, job_id).await;
+    assert!(
+        log.contains("actions/upload-artifact ran on a runner below protocol 11")
+            && log.contains("hidden files"),
+        "H3: job log for protocol-10 runner must mention hidden files:\n{log}"
+    );
+}
+
+/// Round 3 H4 + M2:
+/// - H4: matrix promotion with a non-legacy name (`SARIF file`) takes
+///   `include-hidden-files` from the step (default `false`), never hardcoded `true`.
+/// - M2: when ONLY hidden files match, the warning/error explicitly mentions
+///   hidden files and hints `include-hidden-files: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matrix_promoted_upload_excludes_hidden_files_and_hidden_only_warns_clearly() {
+    let workflow = r#"
+on: push
+jobs:
+  matrix_up:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        label: ["SARIF file"]
+    steps:
+      - run: |
+          mkdir -p dist
+          echo visible > dist/app.txt
+          echo secret > dist/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/
+
+  only_hidden:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p secret_dir
+          echo hidden-only > secret_dir/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hidden-only
+          path: secret_dir/
+          if-no-files-found: warn
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let sarif = rows
+            .iter()
+            .find(|r| r.name == "SARIF file")
+            .expect("SARIF file row");
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "{}/api/v1/artifacts/{}/download",
+                ran.base, sarif.id
+            ))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{runner}");
+        let bytes = resp.bytes().await.unwrap();
+        let mut ar = tar::Archive::new(std::io::Cursor::new(bytes));
+        let paths: Vec<String> = ar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "dist/app.txt"),
+            "{runner}: missing dist/app.txt: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with(".env")),
+            "{runner}: H4: matrix-promoted upload must NOT include .env by default: {paths:?}"
+        );
+
+        let hidden_log = ran.log("only_hidden");
+        assert!(
+            hidden_log.contains("only hidden files")
+                && hidden_log.contains("include-hidden-files: true"),
+            "{runner}: M2: hidden-only upload must tell the user about hidden files:\n{hidden_log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_round_trip_between_legacy_and_versioned_actions() {
+    let workflow = r#"on: push
+jobs:
+  prime:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir out && echo simple > out/value
+      - uses: actions/cache@v4
+        with: {path: out, key: simple}
+  move:
+    needs: prime
+    runs-on: ubuntu-latest
+    steps:
+      - run: rm -rf out
+      - uses: actions/cache/restore@v4
+        with: {path: out, key: simple, fail-on-cache-miss: true}
+      - run: test "$(cat out/value)" = simple && echo versioned > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: second}
+  read:
+    needs: move
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: second}
+      - run: test "$(cat out/value)" = versioned && rm -rf out
+  unicode:
+    needs: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: ключ}
+      - run: mkdir -p out && echo utf8 > out/value
+  verify:
+    needs: unicode
+    runs-on: ubuntu-latest
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with: {path: out, key: ключ}
+      - run: test "$(cat out/value)" = utf8 && test '${{ steps.c.outputs.cache-hit }}' = true
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+    }
+}
+
+#[tokio::test]
+async fn cache_runtime_conditions_outputs_and_dispatch_inputs_on_both_runners() {
+    let workflow = r#"on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        type: string
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo lock > Cargo.lock
+      - id: checked
+        uses: actions/checkout@v4
+        if: hashFiles('Cargo.lock') != ''
+      - run: test '${{ steps.checked.outcome }}' = success
+      - uses: actions/cache@v4
+        if: hashFiles('Cargo.lock') != '' && runner.os != ''
+        with: {path: out, key: test}
+      - run: mkdir out && echo data > out/value
+      - uses: actions/cache/save@v4
+        with:
+          path: out
+          key: ${{ format('{0}-{1}', runner.os, inputs.flavor) }}
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: ${{ format('{0}-{1}', runner.os, github.event.inputs.flavor) }}
+          fail-on-cache-miss: true
+      - run: test '${{ steps.restore.outputs.cache-hit }}' = true
+  read:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        if: runner.os == 'Linux'
+        with: {path: out, key: test}
+      - run: test "$(cat out/value)" = data
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('out/value') != ''
+        with: {name: result, path: out}
+"#;
+    for runner in RUNNERS {
+        let ran = run_started_by(runner, workflow, Started::Dispatch(&[("flavor", "debug")])).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        assert!(
+            ran.artifacts().await.contains("result"),
+            "{runner}: {}",
+            ran.log("read")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_first_save_wins_and_post_job_does_not_replace_it() {
+    let workflow = r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: frozen}
+      - run: mkdir out && echo first > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: frozen}
+      - run: echo second > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: frozen}
+  read:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with: {path: out, key: frozen, fail-on-cache-miss: true}
+      - run: test "$(cat out/value)" = first
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        assert!(ran.log("build").contains("already"), "{}", ran.log("build"));
+    }
+}
+
+#[tokio::test]
+async fn cache_protocol_checks_step_text_and_action_conditions_before_claim() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "runtime-cache").await;
+    for (n,(field,ctx)) in [
+        (serde_json::json!({"run":"echo ${RUNNER_OS}"}),serde_json::json!({})),
+        (serde_json::json!({"env":{"HERE":"${RUNNER_OS}"}}),serde_json::json!({})),
+        (serde_json::json!({"working_directory":"${RUNNER_OS}"}),serde_json::json!({})),
+        (serde_json::json!({}),serde_json::json!({"actions":[{"uses":"actions/checkout@v4","condition":"hashFiles('x') != ''"}]})),
+    ].into_iter().enumerate(){
+        let id=job(&db,seeded.stage_id,&format!("field{n}"),&["echo hi"]).await;
+        change(&db,id,|row|{
+            row.steps=Set(Some(serde_json::json!([field]).to_string()));
+            row.job_context=Set(Some(ctx.to_string()));
+        }).await;
+        let old=poll(&base,&seeded,Some("11")).await;
+        assert_eq!(old.status(),StatusCode::UPGRADE_REQUIRED,"field {n}");
+        assert!(old.text().await.unwrap().contains("protocol 12"));
+        change(&db,id,|row|row.status=Set("success".into())).await;
+    }
+}
+
+#[tokio::test]
+async fn cache_quota_refuses_step_and_post_job_publication_on_both_runners() {
+    use rg_core::storage_quota::StorageLimits;
+    let workflow = r#"on: push
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {key: post, path: out}
+      - run: mkdir -p out && head -c 1000000 /dev/zero > out/data
+  explicit:
+    runs-on: ubuntu-latest
+    needs: post
+    steps:
+      - run: mkdir -p out && head -c 1000000 /dev/zero > out/data
+      - uses: actions/cache/save@v4
+        with: {key: explicit, path: out}
+"#;
+    for limits in [
+        StorageLimits {
+            ci_cache_max_entries_per_repo: Some(0),
+            ..Default::default()
+        },
+        StorageLimits {
+            repo_quota_bytes: Some(512 * 1024),
+            ..Default::default()
+        },
+    ] {
+        for runner in RUNNERS {
+            let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+            for (name, expected) in [("post", "success"), ("explicit", "failed")] {
+                assert_eq!(
+                    ran.jobs[name].status,
+                    expected,
+                    "{runner}: {}",
+                    ran.log(name)
+                );
+                assert!(!ran.cached(name).await);
+                assert!(
+                    ran.log(name).contains("not saved"),
+                    "{runner}: {}",
+                    ran.log(name)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cache_old_wire_format_maps_only_actions_to_versioned_keys() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "legacy-wire").await;
+    let id = job(&db, seeded.stage_id, "legacy", &["echo hi"]).await;
+    change(&db, id, |row| {
+        row.steps = Set(Some(r#"[{"run":"echo hi"}]"#.into()));
+        row.cache_key = Set(Some("ключ".into()));
+        row.cache_paths = Set(Some(r#"["out"]"#.into()));
+    })
+    .await;
+    let old = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+    change(&db, id, |row| row.cache_key = Set(Some("plain".into()))).await;
+    let claimed = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    let client = reqwest::Client::new();
+    let token = &seeded.runner_token;
+    let url = format!("{base}/api/v1/runners/{}/jobs/{id}", seeded.runner_id);
+    let put = || {
+        client
+            .put(format!("{url}/cache"))
+            .bearer_auth(token)
+            .header("x-cache-key", "plain")
+            .body("tar")
+    };
+    assert_eq!(put().send().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        client
+            .post(format!("{url}/start"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(put().send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let version = rg_core::ci::cache_paths_version(&["out".into()]);
+    let read=client.post(format!("{url}/cache/restore")).bearer_auth(token)
+        .json(&serde_json::json!({"key":"plain","version":version,"lookup_only":false,"restore_keys":[]})).send().await.unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(read.bytes().await.unwrap().as_ref(), b"tar");
+    let get = || {
+        client
+            .get(format!("{url}/cache"))
+            .bearer_auth(token)
+            .header("x-cache-key", "plain")
+    };
+    assert_eq!(
+        get().send().await.unwrap().bytes().await.unwrap().as_ref(),
+        b"tar"
+    );
+    change(&db, id, |row| row.steps = Set(None)).await;
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
 }
