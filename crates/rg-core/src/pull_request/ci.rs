@@ -54,6 +54,8 @@ pub const PR_ACTION_OPENED: &str = "opened";
 pub const PR_ACTION_SYNCHRONIZE: &str = "synchronize";
 /// `pull_request` activity type when a closed pull request is reopened.
 pub const PR_ACTION_REOPENED: &str = "reopened";
+/// `pull_request` activity type when a draft pull request is marked ready for review.
+pub const PR_ACTION_READY_FOR_REVIEW: &str = "ready_for_review";
 
 /// The ref a pull-request pipeline is recorded against.
 ///

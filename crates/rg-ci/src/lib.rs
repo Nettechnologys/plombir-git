@@ -1850,9 +1850,17 @@ impl PipelineGraph<'_> {
             // A matrix that reads a needed job's outputs has no variants yet:
             // the job is one placeholder until its stage is reached.
             if let Some(spec) = waiting_matrix(job_config) {
-                create_deferred_matrix_job(tx, stage_id, job_name, job_config, spec, &budget)
-                    .await
-                    .map_err(|error| in_workflow_of(job_config, error))?;
+                create_deferred_matrix_job(
+                    tx,
+                    stage_id,
+                    job_name,
+                    job_config,
+                    spec,
+                    event_payload,
+                    &budget,
+                )
+                .await
+                .map_err(|error| in_workflow_of(job_config, error))?;
                 continue;
             }
             let (head_ref, base_ref) =
@@ -2078,6 +2086,19 @@ async fn create_variant_jobs(
     job_config: &config::JobConfig,
     variants: Vec<MatrixVariant>,
 ) -> Result<()> {
+    // Prefer the per-workflow event payload stored on `job_config.job_context`
+    // (which carries the `action` matched by that workflow's `types:`), falling
+    // back to the pipeline-wide event payload.
+    let per_job_event = job_config
+        .job_context
+        .as_ref()
+        .and_then(|ctx| ctx.event.as_ref())
+        .or(rows.event_payload);
+    let job_rows = JobRowContext {
+        event_payload: per_job_event,
+        ..*rows
+    };
+    let rows = &job_rows;
     let JobRowContext {
         repo_id,
         repository,
@@ -2931,10 +2952,16 @@ struct DeferredMatrixJob {
     typed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency: Option<config::JobGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_payload: Option<serde_json::Value>,
 }
 
 impl DeferredMatrixJob {
-    fn of(job_config: &config::JobConfig, spec: &matrix::MatrixSpec) -> Self {
+    fn of(
+        job_config: &config::JobConfig,
+        spec: &matrix::MatrixSpec,
+        event_payload: Option<&serde_json::Value>,
+    ) -> Self {
         Self {
             config: job_config.clone(),
             action_templates: job_config.action_templates.clone(),
@@ -2948,6 +2975,11 @@ impl DeferredMatrixJob {
             strategy: job_config.matrix_strategy,
             typed: true,
             concurrency: job_config.concurrency.clone(),
+            event_payload: job_config
+                .job_context
+                .as_ref()
+                .and_then(|ctx| ctx.event.clone())
+                .or_else(|| event_payload.cloned()),
         }
     }
 
@@ -2977,6 +3009,7 @@ async fn create_deferred_matrix_job(
     job_name: &str,
     job_config: &config::JobConfig,
     spec: &matrix::MatrixSpec,
+    event_payload: Option<&serde_json::Value>,
     budget: &Budget,
 ) -> Result<()> {
     let paid = |text: String| {
@@ -2984,7 +3017,7 @@ async fn create_deferred_matrix_job(
             rg_core::error::invalid_request(format!("job '{job_name}': {reason}"))
         })
     };
-    let stored = serde_json::to_string(&DeferredMatrixJob::of(job_config, spec))
+    let stored = serde_json::to_string(&DeferredMatrixJob::of(job_config, spec, event_payload))
         .context("serialize a deferred matrix job")?;
     JobRow {
         stage_id,
@@ -3053,6 +3086,7 @@ pub async fn expand_deferred_matrix(
     let job_name = placeholder.name.clone();
     let spec = stored.matrix.clone();
     let typed = stored.typed;
+    let stored_event_payload = stored.event_payload.clone();
     let job_config = stored.job_config();
     let needs = job_config
         .job_context
@@ -3160,11 +3194,20 @@ pub async fn expand_deferred_matrix(
         pipeline.head_branch.as_deref(),
         pipeline.base_branch.as_deref(),
     );
-    let placeholder_event = placeholder
+    let placeholder_event = job_config
         .job_context
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<rg_process::ci_steps::JobContext>(json).ok())
-        .and_then(|ctx| ctx.event);
+        .as_ref()
+        .and_then(|ctx| ctx.event.clone())
+        .or(stored_event_payload)
+        .or_else(|| {
+            placeholder
+                .job_context
+                .as_deref()
+                .and_then(|json| {
+                    serde_json::from_str::<rg_process::ci_steps::JobContext>(json).ok()
+                })
+                .and_then(|ctx| ctx.event)
+        });
     let rows = JobRowContext {
         repo_id: pipeline.repo_id,
         repository: RepositoryName {
@@ -6807,9 +6850,28 @@ fn try_read_gitea_workflows(
         }
         let half = budget.half();
         workflow.budget = budget.clone();
-        let read = jobs_of_workflow(&sources, &name, workflow, &ctx, &invocation, &config);
+        let workflow_action =
+            workflow.matched_event_action(invocation.event, invocation.event_action);
+        let workflow_ctx = ctx.with_event_action(workflow_action.as_deref());
+        let read = jobs_of_workflow(
+            &sources,
+            &name,
+            workflow,
+            &workflow_ctx,
+            &invocation,
+            &config,
+        );
         match read {
-            Ok(part) => config.add_workflow(part),
+            Ok(mut part) => {
+                if let Some(raw_action) = invocation.event_action {
+                    for job in part.jobs.values_mut() {
+                        if let Some(job_context) = job.job_context.as_mut() {
+                            job_context.event_action = Some(raw_action.to_owned());
+                        }
+                    }
+                }
+                config.add_workflow(part);
+            }
             Err(error) => {
                 refused.push(config::RefusedWorkflow {
                     reason: refusal_of(error)?,
@@ -24939,6 +25001,131 @@ jobs:
         );
     }
 
+    /// Deferred matrix variants inherit the pipeline's `event_payload` so
+    /// `JobContext.event` and `if: github.event.*` evaluate against the real
+    /// event rather than an empty object.
+    #[tokio::test]
+    async fn deferred_matrix_variants_receive_event_payload() {
+        let (db, pipeline_id, repo_id, _temp) = publish_pipeline(
+            "on: push\n\
+jobs:\n\
+  setup:\n\
+    outputs:\n\
+      os: ${{ steps.list.outputs.os }}\n\
+    steps:\n\
+      - id: list\n\
+        run: echo 'os=[\"linux\",\"mac\"]' >> \"$GITHUB_OUTPUT\"\n\
+  matched:\n\
+    needs: setup\n\
+    if: github.event.head_commit.message == 'workflow'\n\
+    strategy:\n\
+      matrix:\n\
+        os: ${{ fromJSON(needs.setup.outputs.os) }}\n\
+    steps:\n\
+      - run: echo \"msg=${{ github.event.head_commit.message }} os=${{ matrix.os }}\"\n\
+  mismatched:\n\
+    needs: setup\n\
+    if: github.event.head_commit.message == 'other'\n\
+    strategy:\n\
+      matrix:\n\
+        os: ${{ fromJSON(needs.setup.outputs.os) }}\n\
+    steps:\n\
+      - run: echo never\n",
+        )
+        .await;
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let setup = jobs.iter().find(|job| job.name == "build/setup").unwrap();
+        assert!(
+            rg_db::ops::pipeline_ops::start_job_if_active(&db, setup.id, None)
+                .await
+                .unwrap()
+        );
+        assert!(rg_db::ops::pipeline_step_ops::record_job_outputs(
+            &db,
+            setup.id,
+            r#"{"os":"[\"linux\",\"mac\"]"}"#,
+        )
+        .await
+        .unwrap());
+        rg_db::ops::pipeline_ops::finish_embedded_job(
+            &db,
+            pipeline_id,
+            setup.stage_id,
+            setup.id,
+            "success",
+            Some(0),
+            None,
+            Some(chrono::Utc::now().naive_utc()),
+        )
+        .await
+        .unwrap();
+
+        let ready = rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&db, repo_id)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 2);
+        for placeholder in &ready {
+            rg_core::ci::CiTrigger::expand_deferred_matrix(&CiEngine::new(), &db, placeholder)
+                .await
+                .unwrap();
+        }
+        for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+            .await
+            .unwrap()
+        {
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
+        }
+
+        let all_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let matched: Vec<_> = all_jobs
+            .iter()
+            .filter(|job| job.name.starts_with("build/matched ["))
+            .collect();
+        assert_eq!(matched.len(), 2, "{all_jobs:?}");
+        for variant in &matched {
+            assert_eq!(
+                variant.status, "pending",
+                "{} should stay runnable when github.event.head_commit.message matches",
+                variant.name
+            );
+            let ctx: rg_process::ci_steps::JobContext =
+                serde_json::from_str(variant.job_context.as_deref().unwrap()).unwrap();
+            let event = ctx
+                .event
+                .as_ref()
+                .expect("expanded deferred matrix variant must carry JobContext.event");
+            assert_eq!(
+                event
+                    .pointer("/head_commit/message")
+                    .and_then(|v| v.as_str()),
+                Some("workflow")
+            );
+        }
+        let mismatched: Vec<_> = all_jobs
+            .iter()
+            .filter(|job| job.name.starts_with("build/mismatched ["))
+            .collect();
+        assert_eq!(mismatched.len(), 2, "{all_jobs:?}");
+        for variant in &mismatched {
+            assert_eq!(
+                variant.status, "skipped",
+                "{} should be skipped when github.event.head_commit.message does not match",
+                variant.name
+            );
+        }
+    }
+
     /// What the needed job left has to be a matrix; when it is not, the job
     /// fails saying why, and so does the pipeline.
     #[tokio::test]
@@ -26778,6 +26965,158 @@ runs:
             run3.log
         );
         assert!(!run3.log.contains("Argument list too long"), "{}", run3.log);
+    }
+
+    /// Non-shell interpreters (`python`, `pwsh`) refuse untrusted `github.event.*`
+    /// text while accepting safe values, and a composite action receiving
+    /// `github.event.*` through `with:` keeps metacharacters as data rather than
+    /// executing them.
+    #[tokio::test]
+    async fn non_shell_interpreters_refuse_unsafe_event_text_and_composite_with_stays_data() {
+        fn bare_with_msg(bare: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+            let work = tempfile::tempdir().unwrap();
+            for (path, content) in files {
+                let path = work.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            for args in [
+                vec!["init", "-q", "-b", "main"],
+                vec!["config", "user.name", "CI"],
+                vec!["config", "user.email", "ci@example.com"],
+                vec!["add", "-A"],
+                vec!["commit", "-q", "-m", message],
+            ] {
+                git(&args, work.path());
+            }
+            std::fs::create_dir_all(bare).unwrap();
+            git(&["init", "-q", "--bare"], bare);
+            let bare_arg = bare.to_string_lossy();
+            git(&["push", "-q", &bare_arg, "main"], work.path());
+            git(&["rev-parse", "HEAD"], work.path())
+        }
+
+        // 1. Unsafe event text in `shell: python` and `shell: pwsh` is refused.
+        for shell in ["python", "pwsh"] {
+            let workflow = format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - shell: {shell}\n        run: echo \"${{{{ github.event.head_commit.message }}}}\"\n"
+            );
+            let fixture = fixture(&workflow).await;
+            std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+            let sha = bare_with_msg(
+                &fixture.repo_path,
+                &[(".gitea/workflows/build.yml", &workflow)],
+                "fix: it's $(echo PWNED)",
+            );
+            let fixture = Fixture { sha, ..fixture };
+            let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(
+                &fixture.db,
+                fixture.repo_id,
+            )
+            .await
+            .unwrap()
+            {
+                rg_core::ci::CiTrigger::decide_deferred_condition(
+                    &CiEngine::new(),
+                    &fixture.db,
+                    std::path::Path::new(""),
+                    &held,
+                )
+                .await
+                .unwrap();
+            }
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                jobs[0].status, "failed",
+                "shell: {shell} must refuse unsafe event text: {:?}",
+                jobs[0].log
+            );
+            assert!(
+                jobs[0]
+                    .log
+                    .as_deref()
+                    .is_some_and(|log| log.contains("github.event.head_commit.message")),
+                "shell: {shell} refusal should name the expression: {:?}",
+                jobs[0].log
+            );
+        }
+
+        // 2. Safe event text in `shell: python` and `shell: pwsh` is accepted.
+        for shell in ["python", "pwsh"] {
+            let workflow = format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - shell: {shell}\n        run: echo \"${{{{ github.event.head_commit.message }}}}\"\n"
+            );
+            let fixture = fixture(&workflow).await;
+            std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+            let sha = bare_with_msg(
+                &fixture.repo_path,
+                &[(".gitea/workflows/build.yml", &workflow)],
+                "safe_msg_123",
+            );
+            let fixture = Fixture { sha, ..fixture };
+            let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                jobs[0].status, "pending",
+                "shell: {shell}: {:?}",
+                jobs[0].log
+            );
+            assert!(
+                jobs[0]
+                    .steps
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("safe_msg_123"),
+                "shell: {shell} should substitute safe event text: {:?}",
+                jobs[0].steps
+            );
+        }
+
+        // 3. Composite action receiving untrusted `github.event.*` via `with:`
+        // keeps shell metacharacters as data and never executes them.
+        let workflow = "\
+on: push
+jobs:
+  build:
+    steps:
+      - uses: tools/greet@v1
+        with:
+          who: ${{ github.event.head_commit.message }}
+";
+        let fixture = fixture(workflow).await;
+        std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+        let marker = fixture.temp.path().join("pwned-marker");
+        let payload = format!("a\"; touch \"{}\"; echo \"b", marker.display());
+        let sha = bare_with_msg(
+            &fixture.repo_path,
+            &[(".gitea/workflows/build.yml", workflow)],
+            &payload,
+        );
+        let fixture = Fixture { sha, ..fixture };
+        let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(
+            !marker.exists(),
+            "shell metacharacters in event text passed via composite with: must not execute: {log}"
+        );
+        assert!(
+            log.contains(&format!("composite says Hello, {payload}")),
+            "composite action should print event text verbatim as data: {log}"
+        );
     }
 }
 

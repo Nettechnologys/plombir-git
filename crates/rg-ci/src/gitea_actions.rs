@@ -3702,6 +3702,26 @@ impl WorkflowContext {
     pub fn repository(&self) -> String {
         format!("{}/{}", self.repo_owner, self.repo_name)
     }
+
+    /// Clone this context with `event_payload["action"]` set to `action` (when
+    /// both `action` and an object `event_payload` are present), so each
+    /// matched workflow observes the `github.event.action` that matched its
+    /// own `types:` filter.
+    pub fn with_event_action(&self, action: Option<&str>) -> Self {
+        let mut next = self.clone();
+        if let (Some(action), Some(serde_json::Value::Object(map))) =
+            (action, next.event_payload.as_mut())
+        {
+            map.insert(
+                "action".to_owned(),
+                serde_json::Value::String(rg_process::event_context::truncate_utf8(
+                    action,
+                    rg_process::event_context::MAX_EVENT_SHORT_BYTES,
+                )),
+            );
+        }
+        next
+    }
 }
 
 /// Validate `jobs.<name>.environment` while the job-map key is still visible.
@@ -4831,6 +4851,26 @@ impl GiteaWorkflow {
 
     /// Check if this workflow should be triggered for the given event, activity
     /// type (`action`, e.g. `opened` / `synchronize` / `reopened`), and ref.
+    /// The `github.event.action` value this workflow observes for `event` and
+    /// `action`: the first declared entry in `on.<event>.types` that matched,
+    /// or [`rg_process::event_context::primary_action`] when `types:` is
+    /// omitted (so bare `on: release` sees `"published"`).
+    pub fn matched_event_action(&self, event: &str, action: Option<&str>) -> Option<String> {
+        let filter = match &self.on {
+            WorkflowTriggers::Single(trigger) => {
+                if event == PULL_REQUEST_TRIGGER {
+                    trigger.pull_request.as_ref()
+                } else if event == RELEASE_TRIGGER {
+                    trigger.release.as_ref()
+                } else {
+                    None
+                }
+            }
+            WorkflowTriggers::Simple(_) | WorkflowTriggers::Array(_) => None,
+        };
+        crate::trigger_rules::matched_event_action(event, filter, action)
+    }
+
     pub fn matches_event_action(
         &self,
         event: &str,
@@ -5060,6 +5100,7 @@ impl GiteaWorkflow {
                 actions: Vec::new(),
                 settled_actions: None,
                 event: ctx.event_payload.clone(),
+                event_action: None,
             };
             // Both forms are filled in for each variant (`fill_outputs`).
             if let Some(url) = job.environment_url() {

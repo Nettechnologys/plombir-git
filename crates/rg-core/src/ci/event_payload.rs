@@ -232,11 +232,13 @@ async fn build_pull_request_object(
         .unwrap_or_default();
 
     let base_sha = read_branch_sha(params.repo_path, &pr.base_branch).await;
-    let head_sha = pr
-        .head_sha
-        .as_deref()
-        .filter(|sha| !sha.is_empty())
-        .unwrap_or(params.commit_sha);
+    // Always bind `pull_request.head.sha` to the pipeline's commit SHA so
+    // retries of an older commit do not disagree with `github.sha`.
+    let head_sha = if !params.commit_sha.is_empty() {
+        params.commit_sha
+    } else {
+        pr.head_sha.as_deref().unwrap_or("")
+    };
 
     Some(serde_json::json!({
         "number": pr.number,

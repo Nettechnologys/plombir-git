@@ -4010,6 +4010,11 @@ pub struct JobContext {
     /// and projected into `CI_EVENT_*` runner-owned variables by both runners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<serde_json::Value>,
+    /// Raw trigger action string (e.g. `"opened"` or
+    /// `"published,created,released"`) kept for pipeline retries so a rerun
+    /// selects the same workflows and exposes the same `github.event.action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_action: Option<String>,
 }
 
 /// The name the job's `environment.url` has among its outputs: a runner of any

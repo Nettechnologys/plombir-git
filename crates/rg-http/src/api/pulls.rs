@@ -805,6 +805,16 @@ pub async fn update_pr(
                     Some(actor_id),
                 );
             }
+            // Marking a draft pull request ready for review fires the
+            // `ready_for_review` activity type (matched only by workflows that
+            // opt into it via `pull_request.types:`, matching GitHub).
+            if existing.is_draft && !pr.is_draft && pr.state == "open" {
+                state.spawn_pull_request_ci_for_action(
+                    pr.clone(),
+                    Some(rg_core::pull_request::ci::PR_ACTION_READY_FOR_REVIEW),
+                    Some(actor_id),
+                );
+            }
             // It may stand in the merge queue, which takes neither.
             if pr.state != "open" || pr.is_draft {
                 state.wake_merge_queue(repo_model).await;
