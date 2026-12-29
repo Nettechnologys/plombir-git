@@ -325,19 +325,20 @@ pub async fn resolve_and_lock_label_ids_not_found(
     repo_id: i64,
     names: &[String],
 ) -> Result<Vec<i64>> {
-    resolve_and_lock_label_ids_not_found_gated(txn, repo_id, names, || std::future::ready(())).await
+    resolve_and_lock_label_ids_not_found_gated(txn, repo_id, names, |_| std::future::ready(()))
+        .await
 }
 
 /// Testable seam between candidate lookup and ascending-id row locking in
 /// [`resolve_and_lock_label_ids_not_found`].
-pub(crate) async fn resolve_and_lock_label_ids_not_found_gated<F, Fut>(
-    txn: &DatabaseTransaction,
+pub(crate) async fn resolve_and_lock_label_ids_not_found_gated<'a, F, Fut>(
+    txn: &'a DatabaseTransaction,
     repo_id: i64,
     names: &[String],
     after_candidate_read: F,
 ) -> Result<Vec<i64>>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(&'a DatabaseTransaction) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     if names.is_empty() {
@@ -357,7 +358,7 @@ where
         }
     }
 
-    after_candidate_read().await;
+    after_candidate_read(txn).await;
 
     // Lock label rows strictly in ascending primary-key order to prevent
     // deadlocks when two transactions request overlapping sets in opposite
@@ -664,24 +665,19 @@ mod update_delete_tests {
         txn.commit().await.unwrap();
         assert_eq!(ids, vec![second.id, label_id]);
 
-        // If a label is renamed between candidate read and lock verification,
-        // `NotFound("label")` (404) is returned.
+        // If a label is renamed or deleted between candidate read and lock
+        // verification, `NotFound("label")` (404) is returned.
         let txn = db.begin().await.unwrap();
         let err = resolve_and_lock_label_ids_not_found_gated(
             &txn,
             repo_id,
             &["bug".to_string()],
-            || async {
-                let _ = label_ops::update(
-                    &db,
-                    label_id,
-                    Some("renamed-bug".to_string()),
-                    None,
-                    None,
-                    Utc::now(),
-                )
+            |tx| async move {
+                tx.execute_unprepared(&format!(
+                    "UPDATE labels SET name = 'renamed-bug' WHERE id = {label_id}"
+                ))
                 .await
-                .expect("rename label");
+                .expect("rename label before lock verification");
             },
         )
         .await
@@ -689,7 +685,26 @@ mod update_delete_tests {
         txn.rollback().await.unwrap();
         assert!(
             err.downcast_ref::<crate::error::NotFound>().is_some(),
-            "expected NotFound (404), got {err:#}"
+            "expected NotFound (404) on rename, got {err:#}"
+        );
+
+        let txn = db.begin().await.unwrap();
+        let err = resolve_and_lock_label_ids_not_found_gated(
+            &txn,
+            repo_id,
+            &["bug".to_string()],
+            |tx| async move {
+                assert!(label_ops::delete_by_id_in_repo(tx, repo_id, label_id)
+                    .await
+                    .expect("delete label before lock verification"));
+            },
+        )
+        .await
+        .expect_err("deleted label must fail under lock verification");
+        txn.rollback().await.unwrap();
+        assert!(
+            err.downcast_ref::<crate::error::NotFound>().is_some(),
+            "expected NotFound (404) on delete, got {err:#}"
         );
     }
 }

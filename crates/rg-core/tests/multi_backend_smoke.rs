@@ -10566,6 +10566,93 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
         );
         r1.unwrap().expect("opposite-order update 1 succeeds");
         r2.unwrap().expect("opposite-order update 2 succeeds");
+
+        // Finding 2: revoking write permission on a real server database blocks
+        // an in-flight `PATCH {"labels": []}` and `POST` with labels under the
+        // repository lock, returning `Forbidden` (403) and preserving labels.
+        let collab_user = rg_db::ops::user_ops::create_user(
+            &db,
+            &format!("planwriter{}", &suffix[..8]),
+            &format!("planwriter{}@example.invalid", &suffix[..8]),
+            "unused",
+            "Plan Writer",
+        )
+        .await
+        .expect("create collaborator user");
+        let collab = rg_db::ops::repo_collaborator_ops::create(
+            &db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(repo),
+                user_id: Set(collab_user.id),
+                permission: Set("write".to_string()),
+                created_at: Set(now),
+            },
+        )
+        .await
+        .expect("grant write permission");
+        rg_db::ops::pr_label_ops::set_labels(&db, pr_row.id, vec![bug_id])
+            .await
+            .expect("attach bug before revocation");
+
+        // Hold the repository lock and downgrade collaborator to `read`
+        // (matching `left_access::lower_permission`'s lock on `repositories`).
+        let revoke_tx = db.begin().await.expect("begin revoke tx");
+        rg_db::ops::administration_ops::lock_repository(&revoke_tx, repo)
+            .await
+            .expect("lock repo in revoke_tx");
+        rg_db::ops::repo_collaborator_ops::update_permission_in(
+            &revoke_tx,
+            collab.id,
+            "read".to_string(),
+        )
+        .await
+        .expect("downgrade collaborator");
+
+        let (db_rev, root_rev) = (db.clone(), root.clone());
+        let collab_uid = collab_user.id;
+        let clear_race = tokio::spawn(async move {
+            rg_core::pull_request::update_pr(
+                &db_rev,
+                &root_rev,
+                repo,
+                first,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(vec![]),
+                collab_uid,
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !clear_race.is_finished(),
+            "label clear must wait on repository lock held by permission revocation"
+        );
+        revoke_tx.commit().await.expect("commit revocation");
+        let revoke_err = clear_race
+            .await
+            .unwrap()
+            .expect_err("revoked collaborator must fail with Forbidden");
+        assert!(
+            revoke_err
+                .downcast_ref::<rg_core::error::Forbidden>()
+                .is_some(),
+            "expected Forbidden (403), got {revoke_err:#}"
+        );
+        assert_eq!(
+            rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&db, &[pr_row.id])
+                .await
+                .unwrap()
+                .remove(&pr_row.id)
+                .unwrap_or_default(),
+            vec!["bug".to_string()],
+            "label attached by owner must survive revoked collaborator's clear attempt"
+        );
     }
 }
 

@@ -2343,7 +2343,7 @@ async fn gitlab_unknown_mr_and_issue_labels_refresh_catalog_once_and_continue_im
         );
         let stage = stats.completion_stage();
         assert!(
-            stage.contains("1 issue(s)") && stage.contains("1 PR(s)"),
+            stage.contains("1 issue(s)") && stage.contains("1 pull request(s)"),
             "completion stage must report both refused objects: {stage}"
         );
 
