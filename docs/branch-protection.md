@@ -44,8 +44,9 @@ A name in `required_status_checks` is compared to the letter, case included; onl
 invisible characters, spaces at either end and the way an accent is composed make
 no difference. It is the name of
 
-- a **job** of the pull request's pipeline, or of the branch's own when the pull
-  request's has no such job; or
+- a **job** of the pull request's pipeline, or of the branch's own at the same commit
+  when the pull request's has no such job or skipped it. A job that the pull request's
+  pipeline ran and that did not pass is not made good by the branch's; or
 - a **commit status** reported on the head commit by somebody with write access
   to the repository the pull request is in, through
   `POST /api/v1/repos/{owner}/{name}/statuses/{sha}` or the
@@ -77,7 +78,9 @@ checked nothing. The usual cause is an `if:` that is false for the event, such a
   pending. The message says that every job was skipped. Let at least one job run for
   the pull request, or name the checks the rule requires.
 - A rule that names its checks is judged by them alone. A job that was skipped has
-  not passed, whatever the rest of the pipeline did.
+  not passed, whatever the rest of the pipeline did. One that the pull request's
+  pipeline skipped may still pass in the branch's own pipeline at the same commit. The
+  head of a fork has no pipeline of a branch here.
 
 One job that ran is enough for a pipeline to be `success`, also one that failed and
 [was allowed to](ci.md#jobs). A pipeline that an earlier version stored as a `success`

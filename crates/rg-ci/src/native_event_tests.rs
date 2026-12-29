@@ -27,6 +27,10 @@ fn jobs_of(files: &[(&str, &str)], event: &str) -> anyhow::Result<Vec<String>> {
         match &config {
             Ok(_) => assert!(matches.unwrap()),
             Err(error) if error.is::<NoMatchingCiJobs>() => assert!(!matches.unwrap()),
+            // The trigger tells of a file without a job.
+            Err(error) if error.to_string().contains("declares no jobs") => {
+                assert!(matches.unwrap())
+            }
             Err(_) => drop(matches.unwrap_err()),
         }
     }
@@ -127,6 +131,25 @@ fn an_on_of_a_native_file_that_says_nothing_known_is_refused() {
             let said = error.to_string();
             assert!(said.contains(reason) && said.contains(FILE), "{on}{said}");
         }
+    }
+}
+
+/// W27N-N1: a pull request is told of such a file, as a push is.
+#[test]
+fn a_native_file_without_a_job_is_refused_whatever_starts_it() {
+    for event in EVENTS {
+        let yaml = format!("on: {event}\nstages: [test]\n");
+        let error = jobs_of(&[(FILE, &yaml)], event).unwrap_err();
+        assert!(error.is::<InvalidRequest>(), "{event}: {error:#}");
+        assert!(error.to_string().contains("declares no jobs"), "{error:#}");
+        // For another event it is no pipeline.
+        let other = if event == "push" {
+            "merge_group"
+        } else {
+            "push"
+        };
+        let error = jobs_of(&[(FILE, &yaml)], other).unwrap_err();
+        assert!(error.is::<NoMatchingCiJobs>(), "{event}: {error:#}");
     }
 }
 
