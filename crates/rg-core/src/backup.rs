@@ -359,7 +359,7 @@ where
     // exists on a complete snapshot, so a run killed halfway cannot leave a
     // truncated file that looks like a backup.
     if let Err(error) = db
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "VACUUM INTO ?",
             [temp_str.into()],
@@ -690,7 +690,7 @@ mod tests {
         let restored =
             connect_test_db(&format!("sqlite://{}?mode=rw", result.path.display())).await;
         let rows = restored
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT v FROM marker",
             ))

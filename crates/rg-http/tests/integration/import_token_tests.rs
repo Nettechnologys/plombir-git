@@ -105,7 +105,7 @@ async fn an_import_never_returns_the_source_token_to_its_owner() {
 
     // At rest: the column exists (rollback safety) but nothing writes it.
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) AS n FROM import_tasks WHERE auth_token_encrypted IS NOT NULL"
                 .to_string(),

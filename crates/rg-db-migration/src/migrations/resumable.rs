@@ -59,7 +59,7 @@ pub(super) async fn has_this_table(
     manager: &SchemaManager<'_>,
     table: &TableCreateStatement,
 ) -> Result<bool, DbErr> {
-    let Some(TableRef::Table(name)) = table.get_table_name() else {
+    let Some(TableRef::Table(TableName(None, name), None)) = table.get_table_name() else {
         return Err(DbErr::Migration("a table without a name".to_owned()));
     };
     let name = name.to_string();
@@ -69,10 +69,7 @@ pub(super) async fn has_this_table(
     for column in table.get_columns() {
         let column_name = column.get_column_name();
         // Every database has a way of its own to write a number it counts up.
-        let counted = column
-            .get_column_spec()
-            .iter()
-            .any(|spec| matches!(spec, ColumnSpec::AutoIncrement));
+        let counted = column.get_column_spec().auto_increment;
         let found = if counted {
             manager.has_column(&name, &column_name).await?
         } else {
@@ -97,7 +94,7 @@ fn reference_in(table: &TableCreateStatement, column: &str) -> Option<String> {
         .iter()
         .map(ForeignKeyCreateStatement::get_foreign_key)
         .find(|key| key.get_columns() == [column])?;
-    let Some(TableRef::Table(parent)) = key.get_ref_table() else {
+    let Some(TableRef::Table(TableName(None, parent), None)) = key.get_ref_table() else {
         return None;
     };
     let action = match key.get_on_delete() {
@@ -106,10 +103,10 @@ fn reference_in(table: &TableCreateStatement, column: &str) -> Option<String> {
         Some(ForeignKeyAction::SetDefault) => "SET DEFAULT",
         Some(ForeignKeyAction::Restrict) => "RESTRICT",
         Some(ForeignKeyAction::NoAction) | None => "NO ACTION",
+        Some(_) => unreachable!("SQL has no other action"),
     };
     Some(format!(
-        "{}({}) ON DELETE {action}",
-        parent.to_string(),
+        "{parent}({}) ON DELETE {action}",
         key.get_ref_columns().join(", ")
     ))
 }
@@ -253,27 +250,27 @@ fn shape(data_type: &str, required: bool, default: Option<String>) -> String {
 fn wanted_column_shape(backend: DatabaseBackend, column: &ColumnDef) -> String {
     let mut data_type = String::new();
     if let Some(column_type) = column.get_column_type() {
-        let builder: &dyn TableBuilder = match backend {
-            DatabaseBackend::Sqlite => &SqliteQueryBuilder,
-            DatabaseBackend::Postgres => &PostgresQueryBuilder,
-            DatabaseBackend::MySql => &MysqlQueryBuilder,
-        };
-        builder.prepare_column_type(column_type, &mut data_type);
-    }
-    let mut required = false;
-    let mut default = None;
-    for spec in column.get_column_spec() {
-        match spec {
-            ColumnSpec::NotNull => required = true,
-            ColumnSpec::Default(value) => {
-                let select = Query::select()
-                    .expr(value.clone())
-                    .to_string(SqliteQueryBuilder);
-                default = default_in_sql(select.trim_start_matches("SELECT "));
+        match backend {
+            DatabaseBackend::Sqlite => {
+                SqliteQueryBuilder.prepare_column_type(column_type, &mut data_type)
             }
-            _ => {}
-        }
+            DatabaseBackend::Postgres => {
+                PostgresQueryBuilder.prepare_column_type(column_type, &mut data_type)
+            }
+            DatabaseBackend::MySql => {
+                MysqlQueryBuilder.prepare_column_type(column_type, &mut data_type)
+            }
+            _ => unreachable!("no other database is supported"),
+        };
     }
+    let spec = column.get_column_spec();
+    let required = spec.nullable == Some(false);
+    let default = spec.default.as_ref().and_then(|value| {
+        let select = Query::select()
+            .expr(value.clone())
+            .to_string(SqliteQueryBuilder);
+        default_in_sql(select.trim_start_matches("SELECT "))
+    });
     shape(&same_type(backend, &data_type), required, default)
 }
 
@@ -312,6 +309,7 @@ async fn column_shape_of(
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table}' \
                AND COLUMN_NAME = '{column}'"
         ),
+        _ => unreachable!("no other database is supported"),
     };
     let Some(row) = read(manager, query).await?.into_iter().next() else {
         return Ok(None);
@@ -368,6 +366,7 @@ async fn references_of(
              WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = '{table}' \
                AND k.COLUMN_NAME = '{column}'"
         ),
+        _ => unreachable!("no other database is supported"),
     };
     let mut references = Vec::new();
     for row in read(manager, query).await? {
@@ -378,7 +377,13 @@ async fn references_of(
 
 /// One spelling for each type a database can report in several.
 fn same_type(backend: DatabaseBackend, data_type: &str) -> String {
-    let data_type = data_type.trim().to_ascii_lowercase();
+    let mut data_type = data_type.trim().to_ascii_lowercase();
+    if backend == DatabaseBackend::MySql {
+        // `information_schema` has the character set in columns of its own.
+        if let Some(end) = data_type.find(" character set ") {
+            data_type.truncate(end);
+        }
+    }
     match backend {
         // https://www.sqlite.org/datatype3.html#determination_of_column_affinity
         DatabaseBackend::Sqlite => {
@@ -409,6 +414,7 @@ fn same_type(backend: DatabaseBackend, data_type: &str) -> String {
             _ if data_type == "bool" || data_type == "boolean" => "tinyint".to_owned(),
             _ => data_type,
         },
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -518,6 +524,7 @@ pub(super) async fn index_definition(
                AND INDEX_NAME = '{name}' \
              HAVING COUNT(*) > 0"
         ),
+        _ => unreachable!("no other database is supported"),
     };
     match read(manager, query).await?.first() {
         Some(row) => text(row, 0),
@@ -567,7 +574,7 @@ pub(super) async fn read(
 ) -> Result<Vec<sea_orm::QueryResult>, DbErr> {
     manager
         .get_connection()
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             manager.get_database_backend(),
             query,
         ))
@@ -601,6 +608,11 @@ mod tests {
             (MySql, "bigint", "bigint(20)"),
             (MySql, "int", "int"),
             (MySql, "varchar(255)", "varchar(255)"),
+            (
+                MySql,
+                "varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs",
+                "varchar(255)",
+            ),
             (Sqlite, "bigint", "INTEGER"),
             (Sqlite, "timestamp_with_timezone_text", "TEXT"),
         ] {
@@ -611,6 +623,11 @@ mod tests {
             (Postgres, "bigint", "integer"),
             (MySql, "bigint", "bigint(20) unsigned"),
             (MySql, "varchar(20)", "varchar(255)"),
+            (
+                MySql,
+                "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs",
+                "varchar(255)",
+            ),
             (Sqlite, "bigint", "varchar"),
         ] {
             assert_ne!(same_type(backend, one), same_type(backend, other));

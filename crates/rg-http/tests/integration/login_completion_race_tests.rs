@@ -40,7 +40,7 @@ async fn install_lifecycle_loss_on_login_finalizer(
         }
         LifecycleLoss::Delete => "DELETE FROM users WHERE id = OLD.id;",
     };
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF last_login_at ON users \
@@ -416,7 +416,7 @@ async fn login_finalizer_failure_is_a_server_error_not_a_credential_verdict() {
     .await;
     let audit_before = audit_count(&db).await;
     let log_before = successful_login_count(&db).await;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER fail_login_finalizer BEFORE UPDATE OF last_login_at ON users \

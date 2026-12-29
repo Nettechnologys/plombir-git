@@ -47,7 +47,8 @@ package_upload_max_mb = 512
 hsts_preload = false
 # Seconds the requests in flight have to finish after SIGTERM / ctrl-c. The
 # server is gone at most 5 seconds later: they are for the CI log, the webhook
-# deliveries and the CI jobs handed back. Raise it if a slow clone is being cut
+# deliveries and the CI jobs handed back. A database still in use after that is
+# waited for, up to 5 seconds more. Raise it if a slow clone is being cut
 # off by restarts, and with it the time your supervisor waits before it kills:
 # `stop_grace_period` in the compose files, 45s there, and only 10s without it.
 # An import or a mirror pass is not waited for: it ends with the signal. The next

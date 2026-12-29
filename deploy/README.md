@@ -96,7 +96,8 @@ your log driver work as usual; set `[logging].file` if you want them in
 `data/logs/` instead.
 
 On `docker compose stop` the server lets the requests under way finish for
-`[server].shutdown_grace_secs` (30) and is gone within 5 seconds after that.
+`[server].shutdown_grace_secs` (30) and is gone within 5 seconds after that, or
+within 10 if a statement still runs in the database.
 The compose files set `stop_grace_period: 45s` for it; without the line, and
 under plain `docker stop`, Docker kills the server after 10 seconds. Raise the
 two together.

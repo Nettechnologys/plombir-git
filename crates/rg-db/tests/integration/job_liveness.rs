@@ -112,7 +112,7 @@ async fn fixture(db: &DatabaseConnection, label: &str) -> (i64, i64) {
 }
 
 async fn age_job(db: &DatabaseConnection, job_id: i64) {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE pipeline_jobs SET updated_at = ? WHERE id = ?",
         ["2024-01-01 00:00:00".into(), job_id.into()],

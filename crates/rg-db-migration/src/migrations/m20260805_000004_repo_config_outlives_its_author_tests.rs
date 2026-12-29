@@ -135,7 +135,7 @@ async fn fixture(label: &str) -> (DatabaseConnection, TempDb) {
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -146,7 +146,7 @@ async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
 }
 
 async fn table_sql(db: &DatabaseConnection, table: &str) -> String {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
     ))

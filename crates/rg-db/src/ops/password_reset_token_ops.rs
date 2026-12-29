@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use chrono::Utc;
+use sea_orm::ExprTrait;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection,
     EntityTrait, QueryFilter, TransactionTrait,
@@ -71,7 +72,7 @@ pub async fn replace_for_current_account(
         user::Entity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                Expr::col(user::Column::SessionVersion).into(),
+                Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(expected.id))
             .exec(&txn)
@@ -179,7 +180,7 @@ pub async fn complete_password_reset(
             user::Entity::update_many()
                 .col_expr(
                     user::Column::SessionVersion,
-                    Expr::col(user::Column::SessionVersion).into(),
+                    Expr::col(user::Column::SessionVersion),
                 )
                 .filter(user::Column::Id.eq(user_id))
                 .exec(&transaction)

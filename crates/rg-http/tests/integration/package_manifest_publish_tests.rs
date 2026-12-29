@@ -22,7 +22,7 @@ use crate::common::{create_repo, register_full, spawn_test_app_with_db};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use reqwest::StatusCode;
-use sea_orm::{ConnectionTrait, FromQueryResult};
+use sea_orm::FromQueryResult;
 
 const OWNER: &str = "manifest-owner";
 const REPO: &str = "manifest-repo";

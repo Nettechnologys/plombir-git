@@ -68,7 +68,7 @@ pub async fn refuse_a_foreign_database(db: &DatabaseConnection) -> Result<()> {
 
 /// The first column of every row `sql` returns.
 async fn column(db: &DatabaseConnection, sql: &str) -> Result<HashSet<String>> {
-    db.query_all(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_all_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await?
         .iter()
         .map(|row| Ok(row.try_get_by_index::<String>(0)?))

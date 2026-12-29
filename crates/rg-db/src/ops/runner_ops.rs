@@ -374,6 +374,7 @@ pub(crate) async fn begin_reading_committed(
     let isolation = match db.get_database_backend() {
         DatabaseBackend::Sqlite => None,
         DatabaseBackend::Postgres | DatabaseBackend::MySql => Some(IsolationLevel::ReadCommitted),
+        _ => unreachable!("no other database is supported"),
     };
     db.begin_with_config(isolation, None)
         .await

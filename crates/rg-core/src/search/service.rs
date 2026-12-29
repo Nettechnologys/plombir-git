@@ -651,7 +651,7 @@ async fn fetch_repos(
     let sql = rg_db::prepare_sql(backend, &sql);
 
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, parts.params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, parts.params))
         .await
         .context("fts: search repos")?;
 
@@ -702,7 +702,7 @@ async fn count_repos(
     );
     let count_sql = rg_db::prepare_sql(backend, &count_sql);
     let count_rows = db
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             &count_sql,
             parts.count_params,
@@ -776,7 +776,7 @@ async fn fetch_issues(
     let sql = rg_db::prepare_sql(backend, &sql);
 
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("fts: search issues")?;
 
@@ -834,7 +834,7 @@ async fn count_issues(
     );
     let count_sql = rg_db::prepare_sql(backend, &count_sql);
     let count_rows = db
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             &count_sql,
             parts.count_params,
@@ -907,7 +907,7 @@ async fn fetch_wiki(
     let sql = rg_db::prepare_sql(backend, &sql);
 
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("fts: search wiki")?;
 
@@ -962,7 +962,7 @@ async fn count_wiki(
     );
     let count_sql = rg_db::prepare_sql(backend, &count_sql);
     let count_rows = db
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             &count_sql,
             parts.count_params,
@@ -1043,7 +1043,7 @@ async fn fetch_pulls(
     );
     let sql = rg_db::prepare_sql(backend, &sql);
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("search pull requests")?;
     rows.into_iter()
@@ -1080,7 +1080,7 @@ async fn count_pulls(
     );
     let sql = rg_db::prepare_sql(backend, &sql);
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("count pull requests")?;
     decode_total(&rows, "count pulls")
@@ -1122,7 +1122,7 @@ async fn fetch_users(
     let sql = format!("SELECT u.id, u.username, u.display_name FROM users u WHERE {predicate} ORDER BY u.id DESC LIMIT {limit} OFFSET {offset}");
     let sql = rg_db::prepare_sql(backend, &sql);
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("search users")?;
     rows.into_iter()
@@ -1151,7 +1151,7 @@ async fn count_users(db: &DatabaseConnection, text: &str, filters: &SearchFilter
         &format!("SELECT COUNT(*) FROM users u WHERE {predicate}"),
     );
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("count users")?;
     decode_total(&rows, "count users")
@@ -1247,7 +1247,7 @@ async fn fetch_code(
     );
     let sql = rg_db::prepare_sql(backend, &sql);
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("search indexed code")?;
     // The files themselves are read one at a time: a page of them is a hundred
@@ -1265,7 +1265,7 @@ async fn fetch_code(
         } else {
             // Gone when the repository was indexed anew in between.
             let file = db
-                .query_one(Statement::from_sql_and_values(
+                .query_one_raw(Statement::from_sql_and_values(
                     backend,
                     &content_sql,
                     [id.into()],
@@ -1307,7 +1307,7 @@ async fn count_code(
         &format!("SELECT COUNT(*) {} WHERE {predicate}", code_from()),
     );
     let rows = db
-        .query_all(Statement::from_sql_and_values(backend, &sql, params))
+        .query_all_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("count indexed code")?;
     decode_total(&rows, "count code")
@@ -1554,7 +1554,7 @@ mod tests {
             "INSERT INTO wiki_pages VALUES (1, 1, 'Guide', 'needle wiki')",
             "INSERT INTO wiki_pages_fts(rowid, title, content) VALUES (1, 'Guide', 'needle wiki')",
         ] {
-            db.execute(Statement::from_string(backend, sql.to_string())).await.expect(sql);
+            db.execute_raw(Statement::from_string(backend, sql.to_string())).await.expect(sql);
         }
 
         let (public_code, count) = search(&db, "needle", "code", None, 1, 20)
@@ -1683,7 +1683,7 @@ mod tests {
 
         for statement in sent {
             let plan: Vec<String> = db
-                .query_all(Statement::from_sql_and_values(
+                .query_all_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
                     format!("EXPLAIN QUERY PLAN {}", statement.sql),
                     statement.values.map(|values| values.0).unwrap_or_default(),
@@ -1714,7 +1714,7 @@ mod tests {
     }
 
     async fn one_row(db: &DatabaseConnection, sql: &str) -> QueryResult {
-        db.query_one(Statement::from_string(
+        db.query_one_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))
@@ -1724,7 +1724,7 @@ mod tests {
     }
 
     async fn all_rows(db: &DatabaseConnection, sql: &str) -> Vec<QueryResult> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))

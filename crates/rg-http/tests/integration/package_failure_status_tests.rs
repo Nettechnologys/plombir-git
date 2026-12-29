@@ -297,7 +297,7 @@ async fn package_yank_deleted_after_the_scoped_read_is_404_and_publishes_no_audi
 
     fixture
         .db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             fixture.db.get_database_backend(),
             format!(
                 "CREATE TRIGGER delete_package_version_before_yank \

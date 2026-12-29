@@ -149,7 +149,7 @@ async fn report_orphans<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
 
 async fn count<C: ConnectionTrait>(db: &C, sql: &str) -> Result<i64, DbErr> {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))

@@ -147,7 +147,7 @@ impl PushRecord {
     #[cfg(test)]
     pub(super) fn disconnected() -> Self {
         Self {
-            db: DatabaseConnection::Disconnected,
+            db: DatabaseConnection::default(),
             repo_id: 0,
             pusher_id: None,
             pusher_owner_id: None,

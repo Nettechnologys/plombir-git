@@ -85,7 +85,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT secret_encrypted FROM webhooks WHERE id = 1".to_string(),
             ))

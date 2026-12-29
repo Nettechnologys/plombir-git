@@ -208,7 +208,7 @@ async fn a_failed_hook_delete_keeps_the_hook_and_its_deliveries() {
     let hook_id = create_hook(&base, &token, &collection).await;
     let delivery = record_delivery(&db, hook_id, "kept").await.unwrap();
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "CREATE TRIGGER fail_hook_delete BEFORE DELETE ON webhooks \
@@ -318,7 +318,7 @@ async fn a_failed_repository_delete_keeps_its_hooks_for_the_retry() {
     let hook_id = create_hook(&base, &token, &format!("repos/{owner}/survivor/hooks")).await;
     let delivery = record_delivery(&db, hook_id, "survivor").await.unwrap();
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "CREATE TRIGGER fail_repo_hook_delete BEFORE DELETE ON webhooks \

@@ -14,7 +14,7 @@ const MARKED: &str = "[Asked by an earlier run of yours.";
 async fn isolated_connection(f: &Fixture) -> rg_db::DatabaseConnection {
     use sea_orm::{ConnectionTrait as _, Statement};
     let file: String =
-        f.db.query_one(Statement::from_string(
+        f.db.query_one_raw(Statement::from_string(
             f.db.get_database_backend(),
             "PRAGMA database_list",
         ))
@@ -1525,7 +1525,7 @@ async fn an_answer_and_what_ends_the_wait_take_the_repository_first() {
         f.db.execute_unprepared("DELETE FROM taken").await.unwrap();
         assert_eq!(f.save_issue(change.clone()).await, 200);
         let order =
-            f.db.query_all(sea_orm::Statement::from_string(
+            f.db.query_all_raw(sea_orm::Statement::from_string(
                 f.db.get_database_backend(),
                 "SELECT what FROM taken ORDER BY id LIMIT 2",
             ))

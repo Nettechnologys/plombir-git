@@ -98,7 +98,7 @@ async fn index_one_file(db: &rg_db::DatabaseConnection) {
         "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
          VALUES (?, ?, ?, ?, ?)",
     );
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         &sql,
         [

@@ -100,7 +100,7 @@ pub async fn replace_pending_email_change(
         user::Entity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
-                sea_query::Expr::col(user::Column::SessionVersion).into(),
+                sea_query::Expr::col(user::Column::SessionVersion),
             )
             .filter(user::Column::Id.eq(proved.id))
             .exec(&transaction)

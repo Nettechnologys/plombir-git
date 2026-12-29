@@ -87,7 +87,7 @@ where
 {
     let pool = match manager.get_connection() {
         SchemaManagerConnection::Connection(db) => db.get_mysql_connection_pool(),
-        SchemaManagerConnection::Transaction(_) => {
+        SchemaManagerConnection::Transaction(_) | SchemaManagerConnection::OwnedTransaction(_) => {
             return Err(DbErr::Custom(
                 "MySQL FTS maintenance requires a non-transactional migration connection"
                     .to_string(),
@@ -165,7 +165,7 @@ async fn mysql_execute(
     use sea_orm::sqlx::Executor as _;
 
     (&mut **connection)
-        .execute(statement)
+        .execute(sea_orm::sqlx::AssertSqlSafe(statement.to_owned()))
         .await
         .map(|_| ())
         .map_err(|error| mysql_error("execute maintenance SQL", error))
@@ -292,7 +292,7 @@ mod tests {
         sql: &str,
     ) -> Result<Vec<(i64, String, String)>, sea_orm::DbErr> {
         Ok(db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 sql.to_string(),
             ))
@@ -661,7 +661,7 @@ mod tests {
                 format!("DELETE FROM {writer_source} WHERE id = 3"),
             ] {
                 writer_db
-                    .execute(Statement::from_string(DatabaseBackend::MySql, statement))
+                    .execute_raw(Statement::from_string(DatabaseBackend::MySql, statement))
                     .await?;
             }
             Ok::<_, sea_orm::DbErr>(())
@@ -757,7 +757,7 @@ mod tests {
         sql: &str,
     ) -> Result<Vec<(i64, String, String)>, sea_orm::DbErr> {
         Ok(db
-            .query_all(Statement::from_string(backend, sql.to_string()))
+            .query_all_raw(Statement::from_string(backend, sql.to_string()))
             .await?
             .into_iter()
             .map(|row| {

@@ -762,7 +762,7 @@ async fn a_deletion_finished_by_the_next_start_clears_the_index_and_the_fork_cou
         "a deleted fork is still counted: {report:?}"
     );
     let indexed = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             format!("SELECT COUNT(*) AS files FROM code_fts WHERE repo_id = {repo_id}"),
         ))

@@ -1091,7 +1091,9 @@ impl PipelineRunner {
             self.fail_before_the_first_job(&log).await;
             return Err(error);
         }
-        let result = self.run_pipeline().await;
+        // On the heap, and so is every layer under it down to the job: a future holds
+        // those it awaits, and the thread that polls it has a frame for each of them.
+        let result = Box::pin(self.run_pipeline()).await;
         let left = match self.unless_stopping(self.stop_recorded_containers()).await {
             Some(Ok(_)) => None,
             Some(Err(error)) => Some(format!("{error:#}")),
@@ -1305,7 +1307,7 @@ impl PipelineRunner {
             &self.notification_pools(),
             self.pipeline_id,
         );
-        if let Err(error) = self.evaluate_waiting_merges().await {
+        if let Err(error) = Box::pin(self.evaluate_waiting_merges()).await {
             tracing::warn!(pipeline_id = self.pipeline_id, error = %format!("{error:#}"), "the merge queue was not told of a failed pipeline");
         }
     }
@@ -1535,8 +1537,8 @@ impl PipelineRunner {
                 return Ok(());
             }
 
-            match self.run_stage(stage, outcome != Outcome::Success).await? {
-                StageOutcome::Paused => return self.evaluate_waiting_merges().await,
+            match Box::pin(self.run_stage(stage, outcome != Outcome::Success)).await? {
+                StageOutcome::Paused => return Box::pin(self.evaluate_waiting_merges()).await,
                 StageOutcome::Settled | StageOutcome::Interrupted => return Ok(()),
                 StageOutcome::Completed(of_stage) => outcome = outcome.max(of_stage),
             }
@@ -1601,7 +1603,7 @@ impl PipelineRunner {
             );
         }
 
-        self.evaluate_waiting_merges().await?;
+        Box::pin(self.evaluate_waiting_merges()).await?;
 
         tracing::info!(
             pipeline_id = self.pipeline_id,
@@ -1701,10 +1703,11 @@ impl PipelineRunner {
 
         let mut turns = TurnsOfJobs::default();
         let outcome = loop {
-            let (outcome, gate) = match self.walk_stage(stage, after_failure, &mut turns).await? {
-                Walk::Stopped(stopped) => return Ok(stopped),
-                Walk::Through { outcome, gate } => (outcome, gate),
-            };
+            let (outcome, gate) =
+                match Box::pin(self.walk_stage(stage, after_failure, &mut turns)).await? {
+                    Walk::Stopped(stopped) => return Ok(stopped),
+                    Walk::Through { outcome, gate } => (outcome, gate),
+                };
             let Some(gate) = gate else {
                 break outcome;
             };
@@ -1873,7 +1876,7 @@ impl PipelineRunner {
                         // more. The merge queue then cancels the pipeline.
                         let failed = after_failure || outcome == Outcome::Failed;
                         if failed && gate == Some("waiting_approval") && !told_the_queue {
-                            told_the_queue = self.give_up_a_lost_group().await?;
+                            told_the_queue = Box::pin(self.give_up_a_lost_group()).await?;
                         }
                         tokio::select! {
                             () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
@@ -1914,7 +1917,7 @@ impl PipelineRunner {
                     self.hand_job_back(job).await;
                     return Ok(Walk::Stopped(StageOutcome::Interrupted));
                 }
-                of_job = self.run_and_record_job(job) => match of_job? {
+                of_job = Box::pin(self.run_and_record_job(job)) => match of_job? {
                     Some(of_job) => of_job,
                     // Canceled alone, or with the pipeline: the job is looked at
                     // again, and then the pipeline.
@@ -2046,22 +2049,21 @@ impl PipelineRunner {
             .await
             .with_context(|| format!("failed to keep the earlier log of CI job {}", job.id))?;
         let execution_started = std::time::Instant::now();
-        let job_result = self
-            .run_job(
-                job.id,
-                job.environment_id,
-                &job.script,
-                job.image.as_deref(),
-                job.variables.as_deref(),
-                job.cache_key.as_deref(),
-                job.cache_paths.as_deref(),
-                job.artifacts.as_deref(),
-                job.timeout_seconds,
-                job.tags.as_deref(),
-                job.steps.as_deref(),
-                job.job_context.as_deref(),
-            )
-            .await;
+        let job_result = Box::pin(self.run_job(
+            job.id,
+            job.environment_id,
+            &job.script,
+            job.image.as_deref(),
+            job.variables.as_deref(),
+            job.cache_key.as_deref(),
+            job.cache_paths.as_deref(),
+            job.artifacts.as_deref(),
+            job.timeout_seconds,
+            job.tags.as_deref(),
+            job.steps.as_deref(),
+            job.job_context.as_deref(),
+        ))
+        .await;
 
         let (status, exit_code, log) = match job_result {
             Ok(None) => {
@@ -2582,7 +2584,7 @@ impl PipelineRunner {
                 exec_future.await
             }
         };
-        let result = self.while_job_runs(job_id, execution).await;
+        let result = self.while_job_runs(job_id, Box::pin(execution)).await;
         let Some(result) = result else {
             // Dropping the execution killed a local job's process tree; a
             // container is daemon-owned and has to be removed by name.
@@ -2661,7 +2663,7 @@ impl PipelineRunner {
         match artifact {
             Some(Ok((name, paths))) => {
                 let packing = deadline.within(self.pack_artifact(job_id, &name, &paths));
-                let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                     return Ok(None);
                 };
                 let published = match packed {
@@ -2723,7 +2725,7 @@ impl PipelineRunner {
         // any other reason, is a line in the log.
         if let Some((key, paths)) = cache.filter(|_| publish && !refused) {
             let packing = deadline.within(self.pack_cache(&paths));
-            let Some(packed) = self.while_job_runs(job_id, packing).await else {
+            let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                 return Ok(None);
             };
             let saved = match packed {
@@ -2767,7 +2769,7 @@ impl PipelineRunner {
     async fn while_job_runs<T>(
         &self,
         job_id: i64,
-        work: impl std::future::Future<Output = T>,
+        work: std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
     ) -> Option<T> {
         with_job_heartbeat(work, self.job_heartbeat_interval, || async {
             match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
@@ -8578,7 +8580,7 @@ esac
         runner.run().await.unwrap();
 
         let writes: Vec<(i64, i64, i64)> = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT was, goes_on, length FROM written ORDER BY rowid",
             ))

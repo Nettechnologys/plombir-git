@@ -50,7 +50,7 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let backend = db.get_database_backend();
         let unexpected = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 UNEXPECTED_VALUES.to_string(),
             ))
@@ -144,7 +144,7 @@ mod tests {
 
         assert!(!manager.has_column("users", "mfa_type").await.unwrap());
         let survivors = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM users WHERE mfa_enabled AND totp_secret IS NOT NULL"
                     .to_string(),
@@ -207,7 +207,7 @@ mod tests {
 
         assert!(manager.has_column("users", "mfa_type").await.unwrap());
         let filled = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM users WHERE mfa_type IS NOT NULL".to_string(),
             ))

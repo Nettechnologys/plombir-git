@@ -136,7 +136,7 @@ async fn external_ci_repository_cascade_after_status_read_is_404() {
         .into_iter()
         .next()
         .expect("the initial status exists");
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_status_repo_before_external_update \

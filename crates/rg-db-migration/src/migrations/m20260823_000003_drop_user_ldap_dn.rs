@@ -110,7 +110,7 @@ mod tests {
 
         assert!(!manager.has_column("users", "ldap_dn").await.unwrap());
         let identity = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT ldap_uid, ldap_provider_id FROM users WHERE id = 1".to_string(),
             ))
@@ -129,7 +129,7 @@ mod tests {
         );
 
         let accounts = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM users".to_string(),
             ))
@@ -150,7 +150,7 @@ mod tests {
 
         assert!(manager.has_column("users", "ldap_dn").await.unwrap());
         let filled = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM users WHERE ldap_dn IS NOT NULL".to_string(),
             ))

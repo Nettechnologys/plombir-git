@@ -96,7 +96,7 @@ impl MigrationTrait for Migration {
         use sea_orm_migration::sea_orm::Statement;
         let db = manager.get_connection();
         let occupied = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT 1 FROM job_log_chunks LIMIT 1".to_owned(),
             ))
@@ -156,7 +156,7 @@ mod tests {
         Migration.up(&manager).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT log, log_length FROM pipeline_jobs WHERE id = 1".to_owned(),
             ))

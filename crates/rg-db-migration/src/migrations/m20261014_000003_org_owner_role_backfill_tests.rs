@@ -134,7 +134,7 @@ async fn backfill_audit(db: &DatabaseConnection, org_id: i64) -> Vec<serde_json:
 /// `T`, the offset, a `CURRENT_TIMESTAMP` text instead of either — survives.
 async fn created_at_shape(db: &DatabaseConnection, member_id: i64) -> String {
     let row = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             "SELECT CAST(created_at AS TEXT) AS created_at FROM organization_members WHERE id = $1",
             [member_id.into()],

@@ -169,7 +169,7 @@ mod tests {
         }
 
         let link = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT provider_user_id, user_id FROM oauth_accounts WHERE id = 1".to_string(),
             ))
@@ -197,7 +197,7 @@ mod tests {
         }
 
         let restored = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM oauth_accounts WHERE access_token IS NULL".to_string(),
             ))

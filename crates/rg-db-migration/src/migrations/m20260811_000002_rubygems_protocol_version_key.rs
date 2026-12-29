@@ -51,7 +51,7 @@ async fn rubygems_version_rows(
 ) -> Result<Vec<RubyGemsVersionRow>, DbErr> {
     let db = manager.get_connection();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT pv.id, pv.package_id, p.name AS package_name, pv.version, pv.metadata, \
                     (SELECT pf.filename FROM package_files pf \
@@ -140,7 +140,7 @@ async fn backfill_keys(
     let db = manager.get_connection();
     let backend = db.get_database_backend();
     for row in rows {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,
@@ -293,7 +293,7 @@ mod tests {
         Migration.up(&manager).await.unwrap();
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT id, protocol_version_key, protocol_variant_key \
                  FROM package_versions ORDER BY id"
@@ -405,7 +405,7 @@ mod tests {
             .unwrap());
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT protocol_version_key FROM package_versions".to_string(),
             ))

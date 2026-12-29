@@ -31,7 +31,7 @@ pub async fn is_held_in_any_case(db: &DatabaseConnection, name: &str) -> Result<
         .limit(1)
         .to_owned();
     let found = db
-        .query_one(db.get_database_backend().build(&query))
+        .query_one_raw(db.get_database_backend().build(&query))
         .await
         .context("db: look an owner name up in any case")?;
     Ok(found.is_some())
@@ -46,7 +46,7 @@ pub async fn list_names_held_only_in_another_case(
     db: &DatabaseConnection,
 ) -> Result<Vec<(String, String)>> {
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT l.name AS name, h.name AS holder FROM owner_names l \
              JOIN owner_names h ON h.name_key = LOWER(l.name) \
@@ -82,7 +82,7 @@ pub async fn find_holder_in_any_case(
         .limit(1)
         .to_owned();
     let Some(row) = db
-        .query_one(db.get_database_backend().build(&query))
+        .query_one_raw(db.get_database_backend().build(&query))
         .await
         .context("db: find an owner name's holder in any case")?
     else {
