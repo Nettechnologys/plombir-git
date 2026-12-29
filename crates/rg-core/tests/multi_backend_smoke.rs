@@ -2440,6 +2440,18 @@ async fn exercise_ci_cache_eviction_contract(db: &DatabaseConnection, repo_id: i
         .expect("the fresh portable cache entry survives");
     assert_eq!(current.file_path, "portable-fresh.tar");
 
+    // What has expired stays so: the caches of a deleted branch expire at once.
+    assert!(
+        !rg_db::ops::ci_retention_ops::refresh_cache_entry(db, &expired_fresh, 7)
+            .await
+            .expect("classify a refresh of an expired portable cache"),
+        "a reader brought an expired publication back",
+    );
+    let mut live: rg_db::entities::ci_cache_entry::ActiveModel = expired_fresh.clone().into();
+    live.expires_at = Set((chrono::Utc::now() + chrono::Duration::hours(1)).into());
+    live.update(db)
+        .await
+        .expect("let the portable cache entry live again");
     assert!(
         rg_db::ops::ci_retention_ops::refresh_cache_entry(db, &expired_fresh, 7)
             .await
