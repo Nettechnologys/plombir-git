@@ -3031,25 +3031,27 @@ mod update_delete_tests {
                     install_commit_outage(db_before_tx).await;
                     Ok(())
                 },
-                |expected| async move {
-                    clear_commit_outage(db_before_read.clone()).await;
+                |expected| {
                     let b_time = expected.updated_at + chrono::Duration::seconds(1);
-                    rg_db::ops::release_ops::update_guarded_checked(
-                        &db_before_read,
-                        repo_id,
-                        release_id,
-                        Some("Same title".to_string()),
-                        None,
-                        Some(false),
-                        None,
-                        b_time,
-                        true,
-                        |_| Box::pin(std::future::ready(Ok(()))),
-                        |_, _, _| Box::pin(std::future::ready(Ok(()))),
-                    )
-                    .await
-                    .unwrap();
-                    Ok(())
+                    async move {
+                        clear_commit_outage(db_before_read.clone()).await;
+                        rg_db::ops::release_ops::update_guarded_checked(
+                            &db_before_read,
+                            repo_id,
+                            release_id,
+                            Some("Same title".to_string()),
+                            None,
+                            Some(false),
+                            None,
+                            b_time,
+                            true,
+                            |_| Box::pin(std::future::ready(Ok(()))),
+                            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                        )
+                        .await
+                        .unwrap();
+                        Ok(())
+                    }
                 },
             )
             .await
