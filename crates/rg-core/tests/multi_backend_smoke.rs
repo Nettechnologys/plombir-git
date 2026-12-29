@@ -13129,16 +13129,24 @@ async fn agent_run_create_issue_limit_and_cancel_are_atomic_across_backends() {
         ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, QueryFilter as _, Set,
     };
 
-    let db = connect_server_db().await;
-    let suffix = unique_suffix();
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+        .await
+        .expect("connect server db");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
     let dir = tempfile::tempdir().expect("tempdir");
 
-    let owner = create_user(
+    let owner = rg_db::ops::user_ops::create_user(
         &db,
         &format!("issowner{suffix}"),
         &format!("issowner{suffix}@example.com"),
+        "unused",
+        "Issue Create Owner",
     )
-    .await;
+    .await
+    .expect("create owner");
     let repo = rg_core::repo::service::create_repo(
         &db,
         owner.id,
@@ -13297,7 +13305,7 @@ async fn agent_run_create_issue_limit_and_cancel_are_atomic_across_backends() {
         let run_id = run.id;
         let owner_id = owner.id;
         tokio::spawn(async move {
-            rg_core::agent::run::cancel(&db, run_id, owner_id)
+            rg_core::agent::run::cancel(&db, run_id, owner_id, true)
                 .await
                 .expect("cancel run")
         })
