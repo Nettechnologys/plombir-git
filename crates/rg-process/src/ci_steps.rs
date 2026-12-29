@@ -276,6 +276,11 @@ pub struct BuiltInAction {
     /// that knows of no such actions ([`JobContext::settled_actions`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered_before: bool,
+    /// When set (e.g. a built-in action inside a composite action under
+    /// `continue-on-error: true`), a runtime failure records `outcome = failure`
+    /// and `conclusion = success` without failing the outer job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
 }
 
 /// What a [`BuiltInAction`] has the runner do.
@@ -1986,8 +1991,10 @@ impl BuiltInRun {
             failure = failure.or(usable.err());
             if let Some(reason) = &failure {
                 self.say(action, &format!("failed: {reason}"));
-                self.failed = true;
-                status.failed = true;
+                if !action.continue_on_error {
+                    self.failed = true;
+                    status.failed = true;
+                }
             }
             let mut found = false;
             if let BuiltIn::Decided {
@@ -2035,11 +2042,16 @@ impl BuiltInRun {
             } else {
                 StepOutcome::Skipped
             };
+            let conclusion = if failure.is_some() && action.continue_on_error {
+                StepOutcome::Success
+            } else {
+                outcome
+            };
             states.insert(
                 id.clone(),
                 StepState {
                     outcome,
-                    conclusion: outcome,
+                    conclusion,
                     outputs,
                 },
             );
@@ -2267,10 +2279,14 @@ fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &S
     }
 }
 
-/// Release outputs of earlier steps whose `.outputs.*` this step forwarded in
-/// its `env:` and that no later step, job output, or built-in action reads, so
+/// Release outputs of earlier steps whose `.outputs.*` a synthetic
+/// `Outputs of ...` step forwarded via `PLOMBIR_GIT_ACTION_OUTPUT_*` in its
+/// `env:` and that no later step, job output, or built-in action reads, so
 /// forwarding an action's outputs through a summary step does not count them
 /// twice against [`MAX_JOB_OUTPUT_BYTES`].
+///
+/// Never runs after user steps; if any later expression might read outputs
+/// dynamically or via wildcard, leaves all outputs untouched.
 fn release_forwarded_outputs(
     run: &StepRun<'_>,
     index: usize,
@@ -2278,52 +2294,59 @@ fn release_forwarded_outputs(
     states: &mut HashMap<String, StepState>,
     output_bytes: &mut usize,
 ) {
+    if !declared.name.starts_with("Outputs of ")
+        || !declared.run.contains("PLOMBIR_GIT_ACTION_OUTPUT_")
+    {
+        return;
+    }
     let mut forwarded = BTreeSet::new();
-    for value in declared.env.values() {
-        referenced_output_steps(value, &mut forwarded);
+    for (key, value) in &declared.env {
+        if key.starts_with("PLOMBIR_GIT_ACTION_OUTPUT_") {
+            let _ = referenced_output_steps(value, &mut forwarded);
+        }
     }
     if forwarded.is_empty() {
         return;
     }
     let mut still_needed = BTreeSet::new();
-    let mut wildcard = false;
+    let mut uncertain = false;
     for later in &run.steps[index + 1..] {
-        wildcard |= referenced_output_steps(&later.run, &mut still_needed);
+        uncertain |= referenced_output_steps(&later.run, &mut still_needed);
         if let Some(dir) = &later.working_directory {
-            wildcard |= referenced_output_steps(dir, &mut still_needed);
+            uncertain |= referenced_output_steps(dir, &mut still_needed);
         }
         for value in later.env.values() {
-            wildcard |= referenced_output_steps(value, &mut still_needed);
+            uncertain |= referenced_output_steps(value, &mut still_needed);
         }
         if let Some(condition) = &later.condition {
-            wildcard |= condition_reads_step_outputs(condition, &mut still_needed);
+            uncertain |= condition_reads_step_outputs(condition, &mut still_needed);
         }
     }
     for template in run.outputs.values() {
-        wildcard |= referenced_output_steps(template, &mut still_needed);
+        uncertain |= referenced_output_steps(template, &mut still_needed);
     }
     for action in run.support.built_in.iter().filter(|a| a.after > index) {
-        wildcard |= condition_reads_step_outputs(&action.condition, &mut still_needed);
+        uncertain |= condition_reads_step_outputs(&action.condition, &mut still_needed);
         for value in action.env.values() {
-            wildcard |= referenced_output_steps(value, &mut still_needed);
+            uncertain |= referenced_output_steps(value, &mut still_needed);
         }
         match &action.does {
             BuiltIn::Cache { key, paths } => {
-                wildcard |= referenced_output_steps(key, &mut still_needed);
+                uncertain |= referenced_output_steps(key, &mut still_needed);
                 for path in paths {
-                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
                 }
             }
             BuiltIn::Artifact { name, paths } => {
-                wildcard |= referenced_output_steps(name, &mut still_needed);
+                uncertain |= referenced_output_steps(name, &mut still_needed);
                 for path in paths {
-                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
                 }
             }
             BuiltIn::Decided { .. } => {}
         }
     }
-    if wildcard {
+    if uncertain {
         return;
     }
     for src in forwarded {
@@ -2350,42 +2373,55 @@ fn release_forwarded_outputs(
     }
 }
 
-/// Collect lowercased step ids referenced as `${{ steps.<id>.outputs.<name> }}`
-/// in `text`. Returns `true` if `text` reads `steps.*.outputs` (wildcard).
+/// Collect lowercased step ids whose outputs `text` may read via `${{ ... }}`.
+/// Returns `true` when uncertain (unclosed expression, wildcard, or dynamic
+/// indexing), instructing the caller not to release any outputs.
 fn referenced_output_steps(text: &str, ids: &mut BTreeSet<String>) -> bool {
-    let mut wildcard = false;
+    let mut uncertain = false;
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
         let Some(close) = end_of_expression(after) else {
-            break;
+            return true;
         };
         let body = after[..close].trim();
-        let lower = body.to_ascii_lowercase();
-        if lower.contains("steps.*.outputs") {
-            wildcard = true;
-        }
-        if let Some(RuntimeKey::StepOutput { step, .. }) = RuntimeKey::parse(body) {
-            ids.insert(step.to_ascii_lowercase());
-        }
+        uncertain |= condition_reads_step_outputs(body, ids);
         rest = &after[close + 2..];
     }
-    wildcard
+    uncertain
 }
 
-/// Collect lowercased step ids referenced as `steps.<id>.outputs.<name>` in an
-/// `if:` condition. Returns `true` if the condition reads `steps.*.outputs`.
+/// Collect lowercased step ids whose outputs `condition` may read, including
+/// `steps.<id>.outputs.<name>`, `steps.<id>.outputs.*`, `steps.<id>.outputs`,
+/// and bracket notation (`steps['id']['outputs']['k']`). Returns `true` when
+/// uncertain (e.g. `steps.*`, `steps`, or dynamic `steps[expr]`).
 fn condition_reads_step_outputs(condition: &str, ids: &mut BTreeSet<String>) -> bool {
-    let mut wildcard = false;
+    let dotted = crate::ci_condition::dotted(condition);
+    let lowered = dotted.to_ascii_lowercase();
+    if lowered.contains("steps[") {
+        return true;
+    }
+    let mut uncertain = false;
     for name in crate::ci_condition::names(condition) {
-        if name.to_ascii_lowercase().starts_with("steps.*.outputs") {
-            wildcard = true;
+        let lower = name.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('.').collect();
+        if parts.first() != Some(&"steps") {
+            continue;
         }
-        if let Some(RuntimeKey::StepOutput { step, .. }) = RuntimeKey::parse(&name) {
-            ids.insert(step.to_ascii_lowercase());
+        match parts.as_slice() {
+            ["steps"] | ["steps", "*", ..] => uncertain = true,
+            ["steps", _, "outcome" | "conclusion"] => {}
+            ["steps", step] | ["steps", step, "outputs", ..] => {
+                if *step == "*" || step.is_empty() {
+                    uncertain = true;
+                } else {
+                    ids.insert((*step).to_string());
+                }
+            }
+            _ => uncertain = true,
         }
     }
-    wildcard
+    uncertain
 }
 
 /// Count a step's outputs against the job's budget, naming the key that
@@ -5839,7 +5875,10 @@ mod tests {
             read_parts.push(format!("${{{{ steps.caller.outputs.p{i} }}}}"));
         }
         let produce = with_id(step("Inner", &produce_lines.join("\n")), "__step_inner");
-        let mut forward = with_id(step("Outputs", &forward_lines.join("\n")), "caller");
+        let mut forward = with_id(
+            step("Outputs of ./act", &forward_lines.join("\n")),
+            "caller",
+        );
         forward.env = forward_env;
         let check = step(
             "Read",
@@ -5885,10 +5924,12 @@ mod tests {
         );
     }
 
-    /// Review 309 (#1, high): a user step reading `${{ steps.produce.outputs.k }}`
-    /// in `env:` must never release `produce`'s outputs — even when a later step
-    /// reads them via wildcard filter `steps.produce.outputs.*` or bracket notation
-    /// `steps['produce']['outputs']['k']`.
+    /// Review 309 (#1, high):
+    /// 1. A user step reading `${{ steps.produce.outputs.k }}` in `env:` must
+    ///    never release `produce`'s outputs for later `steps.produce.outputs.*`.
+    /// 2. Even after a synthetic `Outputs of ...` step, a later `steps.<id>.outputs.*`,
+    ///    `steps['<id>']['outputs']['k']`, or `steps.<id>.outputs` must keep
+    ///    those outputs alive.
     #[tokio::test]
     async fn user_step_reading_outputs_does_not_clear_outputs_for_wildcard_or_bracket_if() {
         let produce = with_id(
@@ -5899,13 +5940,12 @@ mod tests {
         use_env
             .env
             .insert("V".into(), "${{ steps.produce.outputs.k }}".into());
+
+        // 1. User step + standalone wildcard filter (failed before fix #1).
         let mut check_wild = with_id(step("CheckWild", "echo 'WILD_OK'"), "check_wild");
         check_wild.condition = Some("contains(steps.produce.outputs.*, 'match')".into());
-        let mut check_bracket = with_id(step("CheckBracket", "echo 'BRACKET_OK'"), "check_bracket");
-        check_bracket.condition = Some("steps['produce']['outputs']['k'] == 'match'".into());
-
         let (res, _root) = run_with(
-            &[produce, use_env, check_wild, check_bracket],
+            &[produce.clone(), use_env.clone(), check_wild.clone()],
             &BTreeMap::new(),
             &BTreeMap::new(),
             job_env(),
@@ -5914,8 +5954,43 @@ mod tests {
         assert_eq!(res.exit_code, 0, "{}", res.log);
         assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
         assert!(res.steps[2].log.contains("WILD_OK"), "{}", res.log);
-        assert_eq!(res.steps[3].outcome, StepOutcome::Success, "{}", res.log);
-        assert!(res.steps[3].log.contains("BRACKET_OK"), "{}", res.log);
+
+        // 2. Synthetic `Outputs of ...` step + standalone wildcard filter.
+        let mut synth = with_id(
+            step(
+                "Outputs of ./act",
+                "echo \"k=$PLOMBIR_GIT_ACTION_OUTPUT_0\" >> \"$GITHUB_OUTPUT\"",
+            ),
+            "caller",
+        );
+        synth.env.insert(
+            "PLOMBIR_GIT_ACTION_OUTPUT_0".into(),
+            "${{ steps.produce.outputs.k }}".into(),
+        );
+        let (res2, _root) = run_with(
+            &[produce.clone(), synth.clone(), check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res2.exit_code, 0, "{}", res2.log);
+        assert_eq!(res2.steps[2].outcome, StepOutcome::Success, "{}", res2.log);
+        assert!(res2.steps[2].log.contains("WILD_OK"), "{}", res2.log);
+
+        // 3. Synthetic `Outputs of ...` step + bracket notation `steps['produce']['outputs']['k']`.
+        let mut check_bracket = with_id(step("CheckBracket", "echo 'BRACKET_OK'"), "check_bracket");
+        check_bracket.condition = Some("steps['produce']['outputs']['k'] == 'match'".into());
+        let (res3, _root) = run_with(
+            &[produce, synth, check_bracket],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res3.exit_code, 0, "{}", res3.log);
+        assert_eq!(res3.steps[2].outcome, StepOutcome::Success, "{}", res3.log);
+        assert!(res3.steps[2].log.contains("BRACKET_OK"), "{}", res3.log);
     }
 
     /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,

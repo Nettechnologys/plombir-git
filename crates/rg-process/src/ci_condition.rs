@@ -875,15 +875,31 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
 }
 
 /// What the filter `name` matches, in the order of the names.
+///
+/// Synthetic step ids beginning with `__` (such as `Set up`, `Pre`, `Check
+/// status`, or anonymous action ids) are excluded from `steps.*` wildcard
+/// filters, matching `actions/runner` (`ExecutionContext.cs`), while remaining
+/// directly addressable by their explicit `steps.__...` name.
 fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
+    let is_steps = name
+        .split('.')
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case("steps"));
     let matches = |key: &str| {
         let (mut parts, mut wanted) = (key.split('.'), name.split('.'));
+        let mut idx = 0usize;
         loop {
             match (parts.next(), wanted.next()) {
                 (None, None) => return true,
-                (Some(part), Some(wanted)) if wanted == "*" || same_name(part, wanted) => {}
+                (Some(part), Some(wanted)) if wanted == "*" => {
+                    if is_steps && idx == 1 && part.starts_with("__") {
+                        return false;
+                    }
+                }
+                (Some(part), Some(wanted)) if same_name(part, wanted) => {}
                 _ => return false,
             }
+            idx += 1;
         }
     };
     let found = context
@@ -1058,13 +1074,35 @@ fn unwrap_expression(input: &str) -> Result<&str> {
 }
 
 /// Where the `}}` stands that ends an expression, in the text `after` its `${{`: the
-/// first that is not in a `'…'`, as on GitHub.
+/// first that is not inside `'…'` or `"…"` (with doubled quote escapes).
 pub fn end_of_expression(after: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    after.as_bytes().windows(2).position(|pair| {
-        in_quotes ^= pair[0] == b'\'';
-        !in_quotes && pair == b"}}"
-    })
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(open) = quote {
+            if b == open {
+                if bytes.get(i + 1) == Some(&open) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The inside of the expression `text` is, when there is nothing beside it.

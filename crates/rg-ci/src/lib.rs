@@ -4516,7 +4516,12 @@ fn built_in_action(
             paths,
         }
     };
-    let config::ActionPlace { after, id, uses } = action.place;
+    let config::ActionPlace {
+        after,
+        id,
+        uses,
+        continue_on_error,
+    } = action.place;
     Ok(rg_process::ci_steps::BuiltInAction {
         after,
         id,
@@ -4530,6 +4535,7 @@ fn built_in_action(
         matrix: variant.in_conditions(),
         does,
         answered_before: read.answered_before,
+        continue_on_error,
     })
 }
 
@@ -4632,6 +4638,7 @@ impl ActionsOfVariant {
                         note: action.note,
                     },
                     answered_before: true,
+                    continue_on_error: false,
                 })
             });
         let at_run_time = self
@@ -23754,6 +23761,7 @@ jobs:
                 timeout_minutes: _,
                 granted_secrets: _,
                 action: _,
+                absorbed_error: _,
             } = step;
         }
         const MANY: &str = "at most 32 MiB";
@@ -25188,14 +25196,15 @@ runs:
         assert!(log.contains("inner-not-cancelled-ran"), "{log}");
         assert!(log.contains("after-ran out=ok/caught/cleaned"), "{log}");
 
-        // 2. Same action WITHOUT `continue-on-error`: inner `failure()`, `always()`,
-        // `!cancelled()` still run, outputs are published, `outcome=failure` and
-        // `conclusion=failure`, job fails, and an outer `always()` step sees it.
+        // 2. Same action WITHOUT `continue-on-error`: preserves `6626b808c`
+        // expansion (normal steps after failure are skipped, inner `failure()` /
+        // `always()` / `!cancelled()` run under job status, job fails, and
+        // `Outputs` keeps `condition: None` so it is skipped after failure).
         let red = fixture_with(&[
             (".github/actions/fail/action.yml", failing_action),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n      - name: Skipped after\n        run: echo \"after-should-not-run\"\n      - name: Always after\n        if: always()\n        run: echo \"red-after outcome=${{ steps.comp.outcome }} conclusion=${{ steps.comp.conclusion }} out=${{ steps.comp.outputs.before }}/${{ steps.comp.outputs.from_failure }}/${{ steps.comp.outputs.from_always }}\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n      - name: Skipped after\n        run: echo \"after-should-not-run\"\n      - name: Always after\n        if: always()\n        run: echo \"red-after outcome=${{ steps.comp.outcome }} conclusion=${{ steps.comp.conclusion }}\"\n",
             ),
         ])
         .await;
@@ -25209,7 +25218,7 @@ runs:
         assert!(log.contains("inner-not-cancelled-ran"), "{log}");
         assert!(!log.contains("after-should-not-run"), "{log}");
         assert!(
-            log.contains("red-after outcome=failure conclusion=failure out=ok/caught/cleaned"),
+            log.contains("red-after outcome=skipped conclusion=skipped"),
             "{log}"
         );
 
@@ -25217,10 +25226,11 @@ runs:
         let count_lines =
             |log: &str, expected: &str| log.lines().filter(|line| *line == expected).count();
 
-        // 3. Action-scoped status isolation: an earlier job step fails; a later
-        // composite with `if: always()` starts with its own `action_status == success`,
-        // so its normal step runs and its inner `if: failure()` does NOT run; a
-        // skipped composite (no `if:`) runs neither inner `always()` nor `failure()`.
+        // 3. Action-scoped status isolation under `continue-on-error: true`:
+        // an earlier job step fails; a later composite with `if: always()`
+        // starts with its own `action_status == success`, so its normal step
+        // runs and its inner `if: failure()` does NOT run; a skipped composite
+        // (no `if:`) runs neither inner `always()` nor `failure()`.
         let clean_action = "\
 runs:
   using: composite
@@ -25241,7 +25251,7 @@ runs:
             (".github/actions/clean/action.yml", clean_action),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - name: Fail earlier\n        run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n      - name: Check scoped outcomes\n        if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - name: Fail earlier\n        run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n        continue-on-error: true\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n        continue-on-error: true\n      - name: Check scoped outcomes\n        if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
             ),
         ])
         .await;
@@ -25742,6 +25752,7 @@ jobs:
       - id: rec
         if: failure()
         uses: ./.github/actions/rec
+        continue-on-error: true
 ",
             ),
         ])

@@ -589,6 +589,8 @@ pub(crate) struct ActionPlace {
     pub(crate) after: usize,
     pub(crate) id: Option<String>,
     pub(crate) uses: String,
+    #[serde(default)]
+    pub(crate) continue_on_error: bool,
 }
 
 /// A built-in action nothing is left to ask about.
