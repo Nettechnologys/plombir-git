@@ -1633,6 +1633,7 @@
       "access": "RepoAdmin",
       "handler": "api::issues::delete_issue",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -1825,6 +1826,7 @@
       "access": "RepoAdmin",
       "handler": "api::pulls::delete_pr",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -11601,6 +11603,7 @@
               "handler": "api::issues::delete_issue",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -19713,6 +19716,7 @@
               "handler": "api::pulls::delete_pr",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
