@@ -11170,6 +11170,8 @@ async fn cache_protocol_covers_runner_os_outside_steps() {
         json!({"actions":[{"does":{"artifact":{"name":os,"paths":["out"]}}}]}),
         json!({"settled_actions":{"cache":["key",[os]]}}),
         json!({"settled_actions":{"artifact":[os,["out"]]}}),
+        json!({"services":[{"key":"database","image":"db","env":{"OS":os}}]}),
+        json!({}),
     ]
     .into_iter()
     .enumerate()
@@ -11183,6 +11185,7 @@ async fn cache_protocol_covers_runner_os_outside_steps() {
                 1 => row.artifacts = Set(Some(json!({"name":"result","paths":[os]}).to_string())),
                 2 => row.cache_key = Set(Some(os.into())),
                 3 => row.cache_paths = Set(Some(json!([os]).to_string())),
+                13 => row.steps = Set(Some(json!([{"name":os,"run":"true"}]).to_string())),
                 _ => {}
             }
         })
@@ -11195,6 +11198,14 @@ async fn cache_protocol_covers_runner_os_outside_steps() {
         }
         change(&db, id, |row| row.status = Set("success".into())).await;
     }
+    let id = job(&db, seeded.stage_id, "payload", &["echo hi"]).await;
+    change(&db, id, |row| {
+        row.job_context = Set(Some(json!({"event":{"title":os}}).to_string()));
+    })
+    .await;
+    let old = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(old.status(), StatusCode::OK);
+    assert_eq!(old.json::<serde_json::Value>().await.unwrap()["job_id"], id);
     assert!(missed.is_empty(), "fields missed: {missed:?}");
 }
 

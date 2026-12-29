@@ -2822,10 +2822,12 @@ mod cache_tests {
             let workspace = tempfile::tempdir().unwrap();
             let git = workspace.path().join(".git");
             std::fs::create_dir(&git).unwrap();
+            std::os::unix::fs::symlink(".git", workspace.path().join("inner")).unwrap();
             for target in [
                 Path::new(".git"),
                 Path::new("dir/../.git/config"),
                 Path::new("/workspace/.git/config"),
+                Path::new("inner/config"),
                 git.as_path(),
             ] {
                 assert!(
