@@ -1684,7 +1684,7 @@ name.
   never collide on exact or prefix restores. Positive-only lists are sorted and
   deduplicated. With exclusions, order matters and a space after `!` is literal.
   The root `.git` directory is excluded from saves and restores. The job log
-  warns about this. Links to the root `.git` are refused on restore. Cache
+  warns about this. Restoring a cache cannot write through links into `.git`. Cache
   archives can preserve links to tools outside the workspace, but extraction
   cannot write through them. Packing skips FIFOs and logs one warning per
   affected archive. Cache extraction uses the same entry and unpacked-byte
@@ -1813,12 +1813,14 @@ merge-multiple
   artifacts whose names differ only in letter case (for example `dist` and
   `Dist`) map to the same `path/<artifact-name>` directory when
   `merge-multiple: false`, and later downloads overwrite colliding files.
-- Unpacking treats archives as untrusted: SHA-256 digests are verified, symlinks
-  pointing to absolute paths, climbing above the destination directory, or using
-  `..` after a normal path segment (`dir/../..`) fail the step naming the symlink
-  (leading relative `..` stays within the destination, so `node_modules/.bin`,
-  `libfoo.so -> libfoo.so.1`, and macOS frameworks `Versions/Current/X` pass),
-  hard links may target only regular files from the same archive, special files
+- Downloads verify SHA-256 digests and require entry paths to match the
+  declared archive root, including letter case. Directory headers for its
+  ancestors are ignored. Symlink targets are checked within the archive.
+  Absolute targets, leading `..` components that climb above its root and
+  `..` after a normal component fail the step. Relative links such as
+  `node_modules/.bin` entries and `libfoo.so -> libfoo.so.1` are supported.
+  The destination (`into`) does not isolate files from existing workspace links.
+  Hard links may target only regular files from the same archive, special files
   are refused, and hard limits apply (128 artifacts and 200 000 entries per step,
   100 000 entries per archive, unpacked bytes capped by `[ci].archive_max_mb` or
   4 GiB when unlimited).
