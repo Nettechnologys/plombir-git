@@ -19,6 +19,7 @@ use super::resumable::{
 };
 
 const RUN_INDEX: &str = "idx_agent_run_created_issues_run";
+const ATTEMPT_INDEX: &str = "idx_agent_run_created_issues_attempt";
 const ISSUE_INDEX: &str = "idx_agent_run_created_issues_issue";
 
 #[derive(DeriveMigrationName)]
@@ -94,11 +95,18 @@ impl MigrationTrait for Migration {
             .col(AgentRunCreatedIssues::RunId)
             .col(AgentRunCreatedIssues::Id)
             .to_owned();
+        let attempt_index = Index::create()
+            .col(AgentRunCreatedIssues::AttemptId)
+            .to_owned();
         let issue_index = Index::create()
             .col(AgentRunCreatedIssues::IssueId)
             .unique()
             .to_owned();
-        let indexes = [(RUN_INDEX, run_index), (ISSUE_INDEX, issue_index)];
+        let indexes = [
+            (RUN_INDEX, run_index),
+            (ATTEMPT_INDEX, attempt_index),
+            (ISSUE_INDEX, issue_index),
+        ];
 
         // Check every target name before the first DDL statement so a refusal
         // leaves the database untouched even on MySQL.
