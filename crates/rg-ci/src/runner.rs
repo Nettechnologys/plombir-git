@@ -2901,7 +2901,7 @@ impl PipelineRunner {
                     continue;
                 }
                 let packing = deadline.within(self.pack_cache(&paths));
-                let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                     return Ok(None);
                 };
                 let saved = match packed {

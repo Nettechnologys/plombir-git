@@ -460,7 +460,7 @@ fn native_pull_request_file_ignores_ready_for_review_in_both_checks() {
                 files.len()
             );
 
-            let loaded = crate::read_ci_config(
+            let loaded = crate::read_ci_config_with_inputs(
                 repo.path(),
                 crate::RepositoryName {
                     owner: "acme",
@@ -468,7 +468,7 @@ fn native_pull_request_file_ignores_ready_for_review_in_both_checks() {
                 },
                 &sha,
                 "refs/pull/1/head",
-                crate::TriggerInvocation {
+                crate::WorkflowInvocation {
                     event: "pull_request",
                     event_action: action,
                     base_branch: Some("main"),
@@ -476,6 +476,8 @@ fn native_pull_request_file_ignores_ready_for_review_in_both_checks() {
                     previous_sha: None,
                     inputs: None,
                     schedule: None,
+                    actions: None,
+                    vars: None,
                     event_payload: None,
                 },
             );

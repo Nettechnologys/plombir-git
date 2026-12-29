@@ -977,10 +977,11 @@ impl Fixture {
             external_url: None,
             storage_limits: Default::default(),
         };
-        rg_core::pull_request::trigger_pull_request_ci(
+        rg_core::pull_request::trigger_pull_request_ci_for_action(
             &self.db,
             &self.repo_root,
             pr,
+            None,
             None,
             &ci,
             None,

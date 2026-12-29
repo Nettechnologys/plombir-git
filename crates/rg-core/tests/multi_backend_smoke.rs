@@ -8180,18 +8180,44 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     )
     .await
     .expect("create smoke-test release");
-    let (release, published) = rg_db::ops::release_ops::update(
-        &db,
+    let update_release_guarded_unchecked =
+        |db: sea_orm::DatabaseConnection,
+         id: i64,
+         title: Option<String>,
+         body: Option<String>,
+         is_draft: Option<bool>,
+         is_prerelease: Option<bool>,
+         allow_publish: bool| async move {
+            rg_db::ops::release_ops::update_guarded_checked(
+                &db,
+                id,
+                title,
+                body,
+                is_draft,
+                is_prerelease,
+                chrono::Utc::now(),
+                allow_publish,
+                |_, _| Box::pin(std::future::ready(Ok(()))),
+            )
+            .await
+        };
+    let (release, published) = match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         Some("Smoke release updated".to_string()),
         Some("cross-backend release update".to_string()),
         Some(true),
         Some(true),
-        chrono::Utc::now(),
+        true,
     )
     .await
     .expect("update smoke-test release")
-    .expect("smoke-test release still exists");
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => {
+            (*rec.release, rec.published)
+        }
+        other => panic!("smoke-test release still exists: {other:?}"),
+    };
     assert_eq!(release.title, "Smoke release updated");
     assert_eq!(
         release.body.as_deref(),
@@ -8202,31 +8228,35 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(!published);
     // card_dc822f3f0575: the call that makes the draft public knows it did.
     for made_public in [true, false] {
-        let (release, published) = rg_db::ops::release_ops::update(
-            &db,
+        let (release, published) = match update_release_guarded_unchecked(
+            db.clone(),
             release.id,
             None,
             None,
             Some(false),
             None,
-            chrono::Utc::now(),
+            true,
         )
         .await
         .expect("publish smoke-test release")
-        .expect("smoke-test release still exists");
+        {
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => {
+                (*rec.release, rec.published)
+            }
+            other => panic!("smoke-test release still exists: {other:?}"),
+        };
         assert!(!release.is_draft);
         assert_eq!(published, made_public);
     }
     // Guarded update (H2): editing an already-published release with
     // `allow_publish = false` succeeds without flipping draft status.
-    match rg_db::ops::release_ops::update_guarded(
-        &db,
+    match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         Some("Published edit without tag check".to_string()),
         None,
         Some(false),
         None,
-        chrono::Utc::now(),
         false,
     )
     .await
@@ -8244,27 +8274,29 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     // Unpublish back to draft, then attempt `is_draft = Some(false)` with
     // `allow_publish = false`: must abort with NeedsPublishCheck and keep the
     // row as a draft across SQLite, PostgreSQL, MySQL, and MariaDB.
-    let (draft_again, _) = rg_db::ops::release_ops::update(
-        &db,
+    let draft_again = match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         None,
         None,
         Some(true),
         None,
-        chrono::Utc::now(),
+        true,
     )
     .await
     .expect("unpublish smoke-test release")
-    .expect("smoke-test release still exists");
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => *rec.release,
+        other => panic!("smoke-test release still exists: {other:?}"),
+    };
     assert!(draft_again.is_draft);
-    match rg_db::ops::release_ops::update_guarded(
-        &db,
+    match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         Some("Should not commit".to_string()),
         None,
         Some(false),
         None,
-        chrono::Utc::now(),
         false,
     )
     .await
@@ -8280,14 +8312,13 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(still_draft.is_draft);
     assert_eq!(still_draft.title, "Published edit without tag check");
     // Once tag checks have passed (`allow_publish = true`), publishing succeeds.
-    match rg_db::ops::release_ops::update_guarded(
-        &db,
+    match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         Some("Republished after check".to_string()),
         None,
         Some(false),
         None,
-        chrono::Utc::now(),
         true,
     )
     .await
@@ -8306,18 +8337,21 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     // under the row lock (across PostgreSQL READ COMMITTED, MySQL, MariaDB,
     // and SQLite) so exactly one reports `published == true` and
     // `draft_changed == Some(false)` while the other sees `published == false`.
-    let (draft_for_race, _) = rg_db::ops::release_ops::update(
-        &db,
+    let draft_for_race = match update_release_guarded_unchecked(
+        db.clone(),
         release.id,
         None,
         None,
         Some(true),
         None,
-        chrono::Utc::now(),
+        true,
     )
     .await
     .expect("unpublish for concurrent lock race")
-    .expect("smoke-test release still exists");
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => *rec.release,
+        other => panic!("smoke-test release still exists: {other:?}"),
+    };
     assert!(draft_for_race.is_draft);
 
     let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
@@ -8346,7 +8380,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     });
     locked_rx.await.expect("task A acquired lock");
     let task_b = tokio::spawn(async move {
-        rg_db::ops::release_ops::update_guarded(
+        rg_db::ops::release_ops::update_guarded_checked(
             &db_b,
             rel_id,
             Some("Race follower".to_string()),
@@ -8355,6 +8389,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             None,
             chrono::Utc::now(),
             true,
+            |_, _| Box::pin(std::future::ready(Ok(()))),
         )
         .await
     });
@@ -8379,20 +8414,20 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(rg_db::ops::release_ops::delete_by_id(&db, release.id)
         .await
         .expect("delete smoke-test release"));
-    assert_eq!(
-        rg_db::ops::release_ops::update(
-            &db,
+    assert!(matches!(
+        update_release_guarded_unchecked(
+            db.clone(),
             release.id,
             Some("gone".to_string()),
             None,
             None,
             None,
-            chrono::Utc::now(),
+            true,
         )
         .await
         .expect("an absent release update is an outcome, not a database error"),
-        None
-    );
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::NotFound
+    ));
 
     let mirror = rg_db::ops::mirror_ops::create(
         &db,
@@ -10335,6 +10370,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
             )
             .await
+            .map(|updated| updated.pull_request)
         })
     };
     let delete = |milestone: i64| {

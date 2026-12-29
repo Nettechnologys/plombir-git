@@ -487,48 +487,13 @@ async fn check_release_tag_publish_policy_in_tx(
     Ok(())
 }
 
-/// Update a release, and announce it if this makes a draft public.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_release(
-    db: &impl crate::db::DbPools,
-    id: i64,
-    title: Option<&str>,
-    body: Option<&str>,
-    is_draft: Option<bool>,
-    is_prerelease: Option<bool>,
-    actor_id: i64,
-) -> Result<Release> {
-    update_release_with_published(db, id, title, body, is_draft, is_prerelease, actor_id)
-        .await
-        .map(|(release, _)| release)
-}
-
-/// [`update_release`], also returning whether this call atomically transitioned
-/// the release from draft to published (for exact-once `on: release` CI).
-#[allow(clippy::too_many_arguments)]
-pub async fn update_release_with_published(
-    db: &impl crate::db::DbPools,
-    id: i64,
-    title: Option<&str>,
-    body: Option<&str>,
-    is_draft: Option<bool>,
-    is_prerelease: Option<bool>,
-    actor_id: i64,
-) -> Result<(Release, bool)> {
-    match update_release_guarded(db, id, title, body, is_draft, is_prerelease, actor_id, true)
-        .await?
-    {
-        ReleaseUpdate::Updated(changes) => Ok((*changes.release, changes.published)),
-        ReleaseUpdate::NeedsPublishCheck => {
-            unreachable!("update_release_guarded with allow_publish=true cannot need publish check")
-        }
-    }
-}
-
-/// [`update_release_with_published`], refusing to publish a draft unless
-/// `allow_publish` is `true` (meaning tag existence was verified in Git before
-/// entering the transaction) AND re-verifying tag-protection/mirror/token
-/// rules inside the same locked transaction (via the write pool on SQLite).
+/// Update a release and announce it if this call atomically transitioned a
+/// draft to published.
+///
+/// Refuses to publish a draft unless `allow_publish` is `true` (meaning tag
+/// existence was verified in Git before entering the transaction) AND
+/// re-verifies tag-protection/mirror/token rules inside the same locked
+/// transaction (via the write pool on SQLite).
 #[allow(clippy::too_many_arguments)]
 pub async fn update_release_guarded(
     db: &impl crate::db::DbPools,
@@ -1862,6 +1827,35 @@ mod update_delete_tests {
         assert_eq!(typed.resource, "release");
     }
 
+    /// Test helper: update a release row directly via `update_guarded_checked`
+    /// without an in-transaction publish-policy callback.
+    async fn release_row_update(
+        db: &DatabaseConnection,
+        id: i64,
+        is_draft: Option<bool>,
+        is_prerelease: Option<bool>,
+    ) -> (Release, bool) {
+        match rg_db::ops::release_ops::update_guarded_checked(
+            db,
+            id,
+            None,
+            None,
+            is_draft,
+            is_prerelease,
+            Utc::now(),
+            true,
+            |_, _| Box::pin(std::future::ready(Ok(()))),
+        )
+        .await
+        .unwrap()
+        {
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => {
+                (*rec.release, rec.published)
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+    }
+
     /// A request that publishes nothing announces nothing, also when the answer
     /// to its `COMMIT` is lost and the row says that somebody else has published
     /// the draft meanwhile.
@@ -1871,21 +1865,8 @@ mod update_delete_tests {
 
         for (is_draft, announces) in [(None, false), (Some(true), false), (Some(false), true)] {
             let (_dir, db, release_id) = fixture().await;
-            let write = async |is_draft| {
-                let now = Utc::now();
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(is_draft),
-                    None,
-                    now,
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            };
+            let write =
+                async |is_draft| release_row_update(&db, release_id, Some(is_draft), None).await;
             write(true).await;
             let (title, body) = (Some("Two"), None);
             let answer = update_release_after_read(
@@ -1959,18 +1940,8 @@ mod update_delete_tests {
             false, // caller saw is_draft == false and did NOT run ensure_release_tag
             || async {
                 // Competing request unpublishes the release between read and write.
-                let (unpublished, published) = rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(true),
-                    None,
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let (unpublished, published) =
+                    release_row_update(&db, release_id, Some(true), None).await;
                 assert!(unpublished.is_draft);
                 assert!(!published);
                 Ok(())
@@ -2020,10 +1991,7 @@ mod update_delete_tests {
         .unwrap();
 
         // Start from a draft release and a protected-tag rule initially allowing both owner and A.
-        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(true), None, Utc::now())
-            .await
-            .unwrap()
-            .unwrap();
+        release_row_update(&db, release_id, Some(true), None).await;
         let now = Utc::now();
         let rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
             &db,
@@ -2053,18 +2021,7 @@ mod update_delete_tests {
             actor_a.id,
             true,
             || async {
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(false),
-                    None,
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                release_row_update(&db, release_id, Some(false), None).await;
                 let updated_rule = rg_db::entities::protected_tag::Model {
                     updated_at: Utc::now(),
                     ..rule.clone()
@@ -2078,18 +2035,7 @@ mod update_delete_tests {
                 .await
                 .unwrap()
                 .unwrap();
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(true),
-                    None,
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                release_row_update(&db, release_id, Some(true), None).await;
                 Ok(())
             },
         )
@@ -2113,10 +2059,7 @@ mod update_delete_tests {
         assert_ne!(still_draft.title, "Published by revoked A");
 
         // Once B publishes again, A (still without tag rights) can edit the published text.
-        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(false), None, Utc::now())
-            .await
-            .unwrap()
-            .unwrap();
+        release_row_update(&db, release_id, Some(false), None).await;
         let edit = update_release_after_read(
             &db,
             release_id,
@@ -2152,10 +2095,7 @@ mod update_delete_tests {
     async fn republish_and_title_edit_report_exact_per_request_transitions() {
         let (_dir, db, release_id) = fixture().await;
         // Start from a draft.
-        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(true), None, Utc::now())
-            .await
-            .unwrap()
-            .unwrap();
+        release_row_update(&db, release_id, Some(true), None).await;
 
         let mut publish_count = 0usize;
         let outcome = update_release_after_read(
@@ -2168,31 +2108,9 @@ mod update_delete_tests {
             1,
             true,
             || async {
-                let (_, b_published) = rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(false),
-                    None,
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let (_, b_published) = release_row_update(&db, release_id, Some(false), None).await;
                 assert!(b_published, "B's first transition must count as published");
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(true),
-                    None,
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                release_row_update(&db, release_id, Some(true), None).await;
                 Ok(())
             },
         )
@@ -2217,18 +2135,7 @@ mod update_delete_tests {
         );
 
         // Now reset to draft and test title-only edit racing with B's publish + prerelease toggle.
-        rg_db::ops::release_ops::update(
-            &db,
-            release_id,
-            None,
-            None,
-            Some(true),
-            Some(false),
-            Utc::now(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        release_row_update(&db, release_id, Some(true), Some(false)).await;
 
         let title_edit = update_release_after_read(
             &db,
@@ -2240,18 +2147,7 @@ mod update_delete_tests {
             1,
             false,
             || async {
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(false),
-                    Some(true),
-                    Utc::now(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                release_row_update(&db, release_id, Some(false), Some(true)).await;
                 Ok(())
             },
         )
