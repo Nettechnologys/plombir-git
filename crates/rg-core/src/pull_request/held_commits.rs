@@ -1249,7 +1249,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_head_is_not_brought_from_whoever_has_the_name_of_the_fork() {
-        use crate::test_support::{AwaitedHead, TwoRepositories};
+        use crate::test_support::{AwaitedFile, TwoRepositories};
 
         let repos = TwoRepositories::new().await;
         let (db, root) = (repos.db.clone(), repos.root.path().to_path_buf());
@@ -1281,7 +1281,8 @@ mod tests {
         let pr = pr.update(&db).await.unwrap();
         let base = repos.at("base");
 
-        let (of_base, of_other) = (AwaitedHead::of(&base), AwaitedHead::of(&repos.at("other")));
+        let of_base = AwaitedFile::head(&base);
+        let of_other = AwaitedFile::packed_refs(&repos.at("other"));
         let (pr_id, sha) = (pr.id, forks.clone());
         let mut following =
             tokio::spawn(async move { follow_with(&db, &root, &pr, &sha).await.map(drop) });

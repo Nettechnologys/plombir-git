@@ -4758,7 +4758,7 @@ mod tests {
             refname: "refs/heads/main".to_string(),
             ..branch_move(&lag.recorded, &lag.tip)
         };
-        let head = crate::test_support::AwaitedHead::of(bare);
+        let head = crate::test_support::AwaitedFile::head(bare);
         refresh_code_index_for_push(&lag.params(&server), &lag.target, &update);
         let pipe = head.opened(bare).await;
         lag.is_renamed().await;

@@ -141,26 +141,39 @@ impl TwoRepositories {
     }
 }
 
-/// The `HEAD` of a repository, which whoever opens it has to wait for.
+/// A file of a repository, which whoever opens it has to wait for.
 #[cfg(target_os = "linux")]
-pub(crate) struct AwaitedHead(Vec<u8>);
+pub(crate) struct AwaitedFile {
+    name: &'static str,
+    content: Vec<u8>,
+}
 
 #[cfg(target_os = "linux")]
-impl AwaitedHead {
-    pub(crate) fn of(bare: &std::path::Path) -> Self {
-        let head = std::fs::read(bare.join("HEAD")).unwrap();
+impl AwaitedFile {
+    pub(crate) fn head(bare: &std::path::Path) -> Self {
+        let content = std::fs::read(bare.join("HEAD")).unwrap();
         std::fs::remove_file(bare.join("HEAD")).unwrap();
+        Self::made(bare, "HEAD", content)
+    }
+
+    /// The `packed-refs` of a repository that has none. The git that serves a fetch opens
+    /// `HEAD` while it still looks for the repository, and this once it is in there.
+    pub(crate) fn packed_refs(bare: &std::path::Path) -> Self {
+        Self::made(bare, "packed-refs", Vec::new())
+    }
+
+    fn made(bare: &std::path::Path, name: &'static str, content: Vec<u8>) -> Self {
         let made = std::process::Command::new("mkfifo")
-            .arg(bare.join("HEAD"))
+            .arg(bare.join(name))
             .status();
         assert!(made.expect("run mkfifo").success());
-        Self(head)
+        Self { name, content }
     }
 
     /// Wait until somebody has opened it at `bare`.
     pub(crate) async fn opened(&self, bare: &std::path::Path) -> tokio::net::unix::pipe::Sender {
         for _ in 0..1000 {
-            let pipe = tokio::net::unix::pipe::OpenOptions::new().open_sender(bare.join("HEAD"));
+            let pipe = tokio::net::unix::pipe::OpenOptions::new().open_sender(bare.join(self.name));
             if let Ok(pipe) = pipe {
                 return pipe;
             }
@@ -177,9 +190,9 @@ impl AwaitedHead {
     ) {
         use tokio::io::AsyncWriteExt as _;
 
-        std::fs::write(bare.join("head"), &self.0).unwrap();
-        std::fs::rename(bare.join("head"), bare.join("HEAD")).unwrap();
-        pipe.write_all(&self.0).await.unwrap();
+        std::fs::write(bare.join("given"), &self.content).unwrap();
+        std::fs::rename(bare.join("given"), bare.join(self.name)).unwrap();
+        pipe.write_all(&self.content).await.unwrap();
     }
 }
 
