@@ -9,6 +9,314 @@ const QUESTION: &str = "Which format do you want, the old one or the new one?";
 /// How the note begins that an agent reads before a question.
 const MARKED: &str = "[Asked by an earlier run of yours.";
 
+/// Use a single private connection to the same file so TEMP objects affect
+/// just the pool whose work the test is checking.
+async fn isolated_connection(f: &Fixture) -> rg_db::DatabaseConnection {
+    use sea_orm::{ConnectionTrait as _, Statement};
+    let file: String =
+        f.db.query_one(Statement::from_string(
+            f.db.get_database_backend(),
+            "PRAGMA database_list",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "file")
+        .unwrap();
+    assert!(!file.is_empty());
+    rg_db::connect_with_pool(
+        &format!("sqlite://{file}"),
+        rg_db::TEST_CONNECT_TIMEOUT_SECS,
+        60,
+        1,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_takes_the_run_on_the_writer() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    f.ask(QUESTION).await;
+    let id = f.attempts(f.last_run().await.id).await[0]
+        .pipeline_id
+        .unwrap();
+    f.end_pipeline(id, "success").await;
+    let reader = isolated_connection(&f).await;
+    reader
+        .execute_unprepared(
+            "CREATE TEMP TRIGGER no_run_lock BEFORE UPDATE ON main.agent_runs
+         BEGIN SELECT RAISE(ABORT, 'reader took the run'); END;",
+        )
+        .await
+        .unwrap();
+    let pools = rg_core::db::Db::new(reader, isolated_connection(&f).await);
+    assert!(
+        rg_core::agent::run::pipeline_settled(&pools, &f.state.repo_root, id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.last_run().await.status, "asked");
+}
+
+async fn comment_through(
+    f: &Fixture,
+    writer: &rg_db::DatabaseConnection,
+    body: &str,
+) -> anyhow::Result<()> {
+    use rg_db::entities::issue_comment;
+    let pools = rg_core::db::Db::new(f.db.clone(), writer.clone());
+    let comment = rg_core::issue::service::add_comment_with_agent(
+        &pools,
+        f.repo_id,
+        1,
+        f.alice_id,
+        body.to_owned(),
+        &f.state.agent_run_launcher(),
+    )
+    .await?;
+    let saved = issue_comment::Entity::find()
+        .filter(issue_comment::Column::Body.eq(body))
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, comment.id);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_mentions_skip_the_answer_transaction() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    let writer = isolated_connection(&f).await;
+    writer
+        .execute_unprepared(
+            "CREATE TEMP TRIGGER unexpected_answer BEFORE INSERT ON main.issue_comments
+         BEGIN SELECT RAISE(ABORT, 'ordinary comment took the writer'); END;",
+        )
+        .await
+        .unwrap();
+    comment_through(&f, &writer, "@alice-agent unassigned")
+        .await
+        .unwrap();
+    f.asked(QUESTION).await;
+    comment_through(&f, &writer, "bob@example.test and @bob")
+        .await
+        .unwrap();
+    assert_eq!(
+        f.save_issue(serde_json::json!({"state":"closed"})).await,
+        200
+    );
+    comment_through(&f, &writer, "@alice-agent closed")
+        .await
+        .unwrap();
+    assert_eq!(f.runs_here().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_answer_check_keeps_one_comment_and_starts_nothing() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    for table in ["issues", "users", "agent_run_questions"] {
+        let writer = isolated_connection(&f).await;
+        writer
+            .execute_unprepared(&format!("CREATE TEMP VIEW {table} AS SELECT * FROM broken"))
+            .await
+            .unwrap();
+        comment_through(&f, &writer, &format!("@alice-agent missing {table}"))
+            .await
+            .unwrap();
+        assert_eq!(f.runs_here().await.len(), 1);
+    }
+    f.answer_with("a later answer").await;
+    assert_eq!(f.runs_here().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_error_never_resubmits_the_comment() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    let writer = isolated_connection(&f).await;
+    writer.execute_unprepared(
+        "CREATE TEMP TABLE parents(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE children(parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TEMP TRIGGER fail_commit AFTER INSERT ON main.issue_comments
+         BEGIN INSERT INTO children VALUES (1); END;"
+    ).await.unwrap();
+    let body = "@alice-agent no second write";
+    assert!(comment_through(&f, &writer, body).await.is_err());
+    use rg_db::entities::issue_comment;
+    assert!(issue_comment::Entity::find()
+        .filter(issue_comment::Column::Body.eq(body))
+        .one(&f.db)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(f.runs_here().await.len(), 1);
+}
+
+async fn assign(f: &Fixture, create: bool, actor: i64) {
+    if create {
+        let issue = rg_core::issue::service::create_issue(
+            &f.state.db_pools(),
+            f.repo_id,
+            actor,
+            "New task".into(),
+            None,
+            None,
+            None,
+            Some(f.bot.id),
+            Some(&f.state.agent_run_launcher()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(issue.assignee_id, Some(f.bot.id));
+    } else {
+        f.assign_in_core(actor).await;
+        assert_eq!(f.issue_model("app", 1).await.assignee_id, Some(f.bot.id));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_uses_the_timeout_at_reservation() {
+    use sea_orm::ConnectionTrait as _;
+    for create in [false, true] {
+        let f = fixture().await;
+        f.db.execute_unprepared(
+            "CREATE TRIGGER assignment_timeout AFTER UPDATE ON repositories
+             BEGIN UPDATE agent_profiles SET timeout_secs=300; END;",
+        )
+        .await
+        .unwrap();
+        assign(&f, create, f.alice_id).await;
+        let jobs = f.ci.take();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].timeout_secs, 300, "create={create}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_rechecks_access_and_daily_limit_before_reserving() {
+    use sea_orm::ConnectionTrait as _;
+    for create in [true, false] {
+        for change in [
+            "UPDATE repo_collaborators SET permission='read' WHERE user_id=WRITER",
+            "UPDATE repo_collaborators SET permission='read' WHERE user_id=BOT",
+            "DELETE FROM agent_profile_repositories",
+            "UPDATE agent_profiles SET max_runs_per_day=1",
+        ] {
+            let f = fixture().await;
+            let (_, writer) = f.collaborator("dave", "write").await;
+            f.asked(QUESTION).await;
+            f.assign_issue("app", 1, None).await;
+            f.ci.take();
+            let change = change
+                .replace("WRITER", &writer.to_string())
+                .replace("BOT", &f.bot.id.to_string());
+            f.db.execute_unprepared(&format!(
+                "CREATE TRIGGER assignment_limit AFTER UPDATE ON repositories BEGIN {change}; END;"
+            ))
+            .await
+            .unwrap();
+            assign(&f, create, writer).await;
+            assert_eq!(f.runs_here().await.len(), 1, "{create} {change}");
+            assert!(f.ci.take().is_empty());
+        }
+    }
+}
+
+async fn check_handout(f: &Fixture, subject: &str) {
+    use rg_core::agent::job;
+    use rg_db::ops::{pipeline_ops, runner_ops};
+    use sea_orm::ConnectionTrait as _;
+    let starter = if subject == "starter" {
+        f.collaborator("dave", "write").await.1
+    } else {
+        f.alice_id
+    };
+    assign(f, subject == "owner", starter).await;
+    let run = f.last_run().await;
+    let pipeline = f
+        .pipeline(f.attempts(run.id).await[0].pipeline_id.unwrap())
+        .await;
+    let offer = || async {
+        job::job_credentials(
+            &f.db,
+            true,
+            &f.state.encryption_key,
+            Some(&f.base),
+            &pipeline,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let token = offer().await.unwrap().token;
+    let job = f.agent_job(pipeline.id).await;
+    let (runner, _) =
+        runner_ops::register_runner(&f.db, None, f.repo_id, "handoff", "[]", None, None, None)
+            .await
+            .unwrap();
+    runner_ops::mark_polling_runner_online(&f.db, runner.id)
+        .await
+        .unwrap();
+    match subject {
+        "owner" => f.disable(f.alice_id).await,
+        "disabled" => f.disable(f.bot.id).await,
+        _ => {
+            let id = if subject == "starter" {
+                starter
+            } else {
+                f.bot.id
+            };
+            f.db.execute_unprepared(&format!(
+                "UPDATE repo_collaborators SET permission='read' WHERE repo_id={} AND user_id={id}",
+                f.repo_id
+            ))
+            .await
+            .unwrap();
+        }
+    }
+    assert!(offer().await.is_err(), "credentials for {subject}");
+    assert!(
+        job::store_token(&f.db, &token).await.is_err(),
+        "embedded: {subject}"
+    );
+    let hand_out = job::hand_out(token);
+    assert!(
+        pipeline_ops::assign_job_with_mask_snapshot(
+            &f.db,
+            &job,
+            runner.id,
+            "mask",
+            Some(&*hand_out)
+        )
+        .await
+        .is_err(),
+        "external: {subject}"
+    );
+    assert_eq!(f.last_run().await.status, run.status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handout_rechecks_both_writers() {
+    for subject in ["starter", "bot"] {
+        check_handout(&fixture().await, subject).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handout_rechecks_the_bot_and_owner_after_preparation() {
+    for subject in ["owner", "disabled"] {
+        check_handout(&fixture().await, subject).await;
+    }
+}
+
 /// A fake agent that asks [`QUESTION`] over MCP with the run's own token.
 fn asking_agent() -> String {
     format!(
@@ -1239,6 +1547,15 @@ mod server_dialect_tests {
     use sea_orm::TransactionTrait as _;
 
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+    async fn assignments_recheck_the_grant_at_handout() {
+        let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+        for subject in ["bot", "owner"] {
+            check_handout(&server_fixture().await, subject).await;
+        }
+    }
 
     /// [`fixture`] on the disposable server database.
     async fn server_fixture() -> Fixture {
