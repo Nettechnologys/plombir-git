@@ -186,14 +186,17 @@ async fn pr_label_pairs(db: &DatabaseConnection, pr_id: i64) -> Vec<(String, Str
         ))
         .await
         .expect("query migrated pr_labels");
-    rows.into_iter()
+    let mut pairs: Vec<(String, String)> = rows
+        .into_iter()
         .map(|row| {
             (
                 row.try_get_by_index::<String>(0).expect("label name"),
                 row.try_get_by_index::<String>(1).expect("label color"),
             )
         })
-        .collect()
+        .collect();
+    pairs.sort();
+    pairs
 }
 
 async fn assert_backfilled_state(db: &DatabaseConnection) {
