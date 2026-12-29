@@ -374,3 +374,39 @@ fn a_push_that_starts_nothing_takes_no_place_among_its_pipelines() {
         assert_eq!(runtime.block_on(asked).unwrap(), starts, "{on}");
     }
 }
+
+/// A native file without `on:` preserves the legacy rule for historical/internal
+/// events outside `EVENTS` (`manual`, `retry`), while excluding `release`
+/// (which is Actions-only and also rejected in explicit `on:`).
+#[test]
+fn unsaid_native_file_runs_for_legacy_manual_and_retry_but_not_release() {
+    for legacy_event in ["manual", "retry"] {
+        let jobs = jobs_of(&[(FILE, JOB)], legacy_event).unwrap_or_else(|e| {
+            panic!("native file without on: should run for {legacy_event}: {e:#}")
+        });
+        assert_eq!(jobs, ["check"], "{legacy_event}");
+    }
+
+    let release_err = jobs_of(&[(FILE, JOB)], "release").unwrap_err();
+    assert!(
+        release_err.is::<NoMatchingCiJobs>(),
+        "release must not start a native file without on:: {release_err:#}"
+    );
+    let msg = release_err.to_string();
+    assert!(
+        msg.contains("release") && !msg.contains("on: [push, release]"),
+        "release refusal should not suggest invalid native syntax: {msg}"
+    );
+
+    let explicit_release = jobs_of(&[(FILE, &native("on: release\n"))], "push").unwrap_err();
+    assert!(
+        explicit_release.is::<InvalidRequest>(),
+        "{explicit_release:#}"
+    );
+    assert!(
+        explicit_release
+            .to_string()
+            .contains("release in `on:` is only for Actions"),
+        "{explicit_release:#}"
+    );
+}

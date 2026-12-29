@@ -10,7 +10,7 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Vis
 
 use crate::config::JobConfig;
 use crate::gitea_actions::is_without_a_source;
-use rg_core::ci::{PIPELINE_EVENTS, WORKFLOW_DISPATCH_EVENT};
+use rg_core::ci::{PIPELINE_EVENTS, RELEASE_EVENT, WORKFLOW_DISPATCH_EVENT};
 use rg_core::pull_request::ci::PULL_REQUEST_EVENT;
 
 pub(crate) const KEY: &str = "on";
@@ -26,8 +26,8 @@ pub(crate) const EVENTS: [&str; 4] = [
 /// Which events start the pipeline of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartedBy {
-    /// The file does not say: every one but a pull request, whose head had the same
-    /// pipeline when it was pushed.
+    /// The file does not say: every event except pull requests (whose head had
+    /// the same pipeline when pushed) and releases (Actions-only).
     Unsaid,
     Named {
         events: Vec<String>,
@@ -87,7 +87,7 @@ impl StartedBy {
 
     pub(crate) fn is(&self, event: &str) -> bool {
         match self {
-            Self::Unsaid => EVENTS.contains(&event) && event != PULL_REQUEST_EVENT,
+            Self::Unsaid => event != PULL_REQUEST_EVENT && event != RELEASE_EVENT,
             Self::Named { events, .. } => events.iter().any(|name| name == event),
         }
     }
@@ -95,6 +95,9 @@ impl StartedBy {
     /// Why `event` does not start `file`.
     pub(crate) fn why_not(&self, file: &str, event: &str) -> String {
         match self {
+            Self::Unsaid if event == RELEASE_EVENT => {
+                format!("{file} has no `on:`, and {event} is only for Actions workflows")
+            }
             Self::Unsaid => format!(
                 "{file} has no `on:`, and {event} does not start such a file; `on: [push, \
                  {event}]` names both"
