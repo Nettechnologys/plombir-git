@@ -3,6 +3,43 @@ import { formatHeadRef } from '../pullHeadRef';
 import { repoPath } from './repoPath';
 import { NO_TIMEOUT } from './timeouts';
 
+function parsePullLabels(labels: string | string[] | undefined | null): string[] {
+  if (Array.isArray(labels)) {
+    return labels.filter((value): value is string => typeof value === 'string');
+  }
+  if (!labels || typeof labels !== 'string') {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(labels);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((value): value is string => typeof value === 'string');
+    }
+  } catch {
+    // Fallback for any legacy comma-separated label strings.
+  }
+  return labels
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function normalizePull<T>(pr: T): T {
+  if (!pr || typeof pr !== 'object') return pr;
+  const record = pr as Record<string, unknown>;
+  return {
+    ...record,
+    labels: parsePullLabels(record.labels as string | string[] | null | undefined),
+  } as T;
+}
+
+function labelFilterQuery(labels: string | string[] | undefined): string[] {
+  if (!Array.isArray(labels)) return [];
+  return labels
+    .filter((name) => name !== '')
+    .map((name) => `label=${encodeURIComponent(name)}`);
+}
+
 export type DiffLine = {
   kind: 'meta' | 'context' | 'addition' | 'deletion';
   content: string;
@@ -101,13 +138,33 @@ export type MergeQueueEntry = {
 export const pulls = {
   template: (owner: string, repo: string) =>
     request<{ content: string; file_name: string } | undefined>(`${repoPath(owner, repo)}/pull_request_template`),
-  list: (owner: string, repo: string, state?: string, page?: number, perPage?: number, milestoneId?: number) => {
+  list: (
+    owner: string,
+    repo: string,
+    state?: string,
+    page?: number,
+    perPage?: number,
+    milestoneId?: number,
+    labels?: string | string[],
+  ) => {
+    const scalar = qs({
+      state,
+      page,
+      per_page: perPage,
+      milestone_id: milestoneId,
+      labels: typeof labels === 'string' ? labels : undefined,
+    });
+    const repeated = labelFilterQuery(labels);
+    const query = [scalar ? scalar.slice(1) : '', ...repeated].filter(Boolean).join('&');
     return request<PaginatedResponse<any>>(
-      `${repoPath(owner, repo)}/pulls${qs({ state, page, per_page: perPage, milestone_id: milestoneId })}`,
-    );
+      `${repoPath(owner, repo)}/pulls${query ? `?${query}` : ''}`,
+    ).then((response) => ({
+      ...response,
+      data: Array.isArray(response?.data) ? response.data.map(normalizePull) : [],
+    }));
   },
   get: (owner: string, repo: string, number: number) =>
-    request<any>(`${repoPath(owner, repo)}/pulls/${number}`),
+    request<any>(`${repoPath(owner, repo)}/pulls/${number}`).then(normalizePull),
   /**
    * Open a pull request. `head_owner` names the fork holding `head_branch`
    * (card_87f9b1c97489); it is sent as `head: "<owner>:<branch>"`, the form
@@ -117,19 +174,31 @@ export const pulls = {
   create: (
     owner: string,
     repo: string,
-    data: { title: string; body?: string; head_branch: string; head_owner?: string | null; base_branch: string; draft?: boolean; milestone_id?: number },
-  ) =>
-    request<any>(`${repoPath(owner, repo)}/pulls`, {
+    data: {
+      title: string;
+      body?: string;
+      head_branch: string;
+      head_owner?: string | null;
+      base_branch: string;
+      draft?: boolean;
+      milestone_id?: number;
+      labels?: string[];
+    },
+  ) => {
+    const payload: Record<string, unknown> = {
+      title: data.title,
+      body: data.body,
+      head: formatHeadRef({ owner: data.head_owner ?? null, branch: data.head_branch }, owner),
+      base: data.base_branch,
+      draft: data.draft ?? false,
+    };
+    if (data.milestone_id !== undefined) payload.milestone_id = data.milestone_id;
+    if (data.labels !== undefined) payload.labels = data.labels;
+    return request<any>(`${repoPath(owner, repo)}/pulls`, {
       method: 'POST',
-      body: JSON.stringify({
-        title: data.title,
-        body: data.body,
-        head: formatHeadRef({ owner: data.head_owner ?? null, branch: data.head_branch }, owner),
-        base: data.base_branch,
-        draft: data.draft ?? false,
-        milestone_id: data.milestone_id,
-      }),
-    }),
+      body: JSON.stringify(payload),
+    }).then(normalizePull);
+  },
   /**
    * What a pull request from `head` into `base` would contain, before it exists.
    *
@@ -141,11 +210,23 @@ export const pulls = {
     request<CompareResult>(
       `${repoPath(owner, repo)}/compare${qs({ base, head })}`,
     ),
-  update: (owner: string, repo: string, number: number, data: { title?: string; body?: string; state?: string; draft?: boolean; milestone_id?: number | null }) =>
+  update: (
+    owner: string,
+    repo: string,
+    number: number,
+    data: {
+      title?: string;
+      body?: string;
+      state?: string;
+      draft?: boolean;
+      milestone_id?: number | null;
+      labels?: string[];
+    },
+  ) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
-    }),
+    }).then(normalizePull),
   diff: (owner: string, repo: string, number: number) =>
     request<PrDiff>(`${repoPath(owner, repo)}/pulls/${number}/diff`),
   /**

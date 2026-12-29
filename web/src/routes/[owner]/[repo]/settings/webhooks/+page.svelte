@@ -28,6 +28,7 @@
     'pull_request.opened',
     'pull_request.closed',
     'pull_request.merged',
+    'pull_request.labeled',
     'pull_request.synchronize',
     'pull_request.review_submitted',
     'pull_request.review_requested',

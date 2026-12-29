@@ -1013,6 +1013,17 @@
     "mark_ready": "标记为可审查",
     "branch_of_a_fork": "{branch}（来自复刻）",
     "milestones_unavailable": "无法加载里程碑。",
+    "filter_label": "按标签筛选拉取请求",
+    "all_labels": "全部标签",
+    "filtered_by_label": "标签：{label}",
+    "labels": {
+      "title": "标签",
+      "edit": "编辑",
+      "empty": "暂无标签。",
+      "none_in_repo": "此仓库中没有标签。",
+      "choose": "选择标签",
+      "unavailable": "无法加载标签。"
+    },
     "convert_draft": "转为草稿",
     "state": {
       "open": "⑂ 开放",

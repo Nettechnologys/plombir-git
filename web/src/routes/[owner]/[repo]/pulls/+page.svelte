@@ -5,9 +5,12 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
-  import { milestones, pulls, repos } from '#lib/api/client.svelte';
+  import LabelChip from '#lib/components/LabelChip.svelte';
+  import { labels, milestones, pulls, repos } from '#lib/api/client.svelte';
   import type { RepositoryFork } from '#lib/api/repos';
   import { getUser } from '#lib/stores/auth.svelte';
+  import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import { safeHexColor } from '#lib/utils/color';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import { filterValue, leftForLastPage, listHref, pageNumber, positiveIntParam } from '#lib/utils/listAddress';
@@ -31,11 +34,12 @@
   let error = $state('');
   let filterState = $derived(filterValue(page.url, 'state', FILTERS));
   let filterMilestoneId = $derived(positiveIntParam(page.url, 'milestone_id'));
+  let filterLabel = $derived(page.url.searchParams.get('label') || undefined);
   let filterMilestoneTitle = $state<string | null>(null);
   let currentPage = $derived(pageNumber(page.url));
   let totalPages = $state<number | null>(null);
   // What the list shows: an answer for another filter or page is a late one.
-  let shown = $derived(`${filterState}:${filterMilestoneId ?? ''}:${currentPage}`);
+  let shown = $derived(`${filterState}:${filterMilestoneId ?? ''}:${filterLabel ?? ''}:${currentPage}`);
   let showCreate = $state(false);
   let newTitle = $state('');
   let newBody = $state('');
@@ -45,6 +49,12 @@
   // repository without such a branch and was sent as the base.
   let newBase = $state('');
   let newDraft = $state(false);
+  let newLabels = $state<string[]>([]);
+  let labelOptions = $state<Array<{ id: number; name: string; color: string }>>([]);
+  let labelColors = $derived(new Map(labelOptions.map((label) => [label.name, label.color])));
+  let labelsLoading = $state(true);
+  let labelsError = $state('');
+  const permission = viewerPermission(() => owner, () => repo);
   let branches = $state<any[]>([]);
   let branchesLoading = $state(false);
   let branchesError = $state('');
@@ -52,6 +62,7 @@
   let creating = $state(false);
   const pullListRequests = new LatestRepositoryResourceRequestFence<string>();
   const branchRequests = new LatestRepositoryRequestFence();
+  const labelListRequests = new LatestRepositoryRequestFence();
   const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
 
@@ -111,6 +122,10 @@
     newHead = '';
     newBase = '';
     newDraft = false;
+    newLabels = [];
+    labelOptions = [];
+    labelsLoading = true;
+    labelsError = '';
     templateLoaded = false;
     creating = false;
     error = '';
@@ -124,6 +139,7 @@
     headBranchRequests.begin(expectedOwner, expectedRepo, '');
     void loadBranches(expectedOwner, expectedRepo, routeGeneration);
     void loadForks(expectedOwner, expectedRepo, routeGeneration);
+    void loadLabelOptions(expectedOwner, expectedRepo);
     // `?new=1&base=…&head=…` — the compare page's "Create pull request" lands
     // here with the form to open. Read once per route, not tracked: the query
     // is an instruction, not state this page mirrors.
@@ -131,7 +147,7 @@
   });
 
   $effect(() => {
-    const expected = [owner, repo, filterState, filterMilestoneId, currentPage] as const;
+    const expected = [owner, repo, filterState, filterMilestoneId, filterLabel, currentPage] as const;
     untrack(() => void loadPRs(...expected));
   });
 
@@ -250,14 +266,43 @@
     return routeGeneration === expectedRoute && owner === expectedOwner && repo === expectedRepo;
   }
 
+  async function loadLabelOptions(expectedOwner: string, expectedRepo: string) {
+    const claim = labelListRequests.begin(expectedOwner, expectedRepo);
+    try {
+      labelsLoading = true;
+      labelsError = '';
+      const nextLabels = await labels.list(expectedOwner, expectedRepo);
+      if (labelListRequests.owns(claim, owner, repo)) {
+        labelOptions = Array.isArray(nextLabels) ? nextLabels : [];
+      }
+    } catch (e: any) {
+      if (labelListRequests.owns(claim, owner, repo)) {
+        labelOptions = [];
+        labelsError = e.message;
+      }
+    } finally {
+      if (labelListRequests.owns(claim, owner, repo)) labelsLoading = false;
+    }
+  }
+
+  function toggleNewLabel(name: string, selected: boolean) {
+    if (selected) {
+      if (!newLabels.includes(name)) newLabels = [...newLabels, name];
+      return;
+    }
+    newLabels = newLabels.filter((label) => label !== name);
+  }
+
   function pageHref(
     number: number,
     filter = filterState,
     milestoneId: number | undefined = filterMilestoneId,
+    label: string | undefined = filterLabel,
   ): string {
     return listHref(`/${owner}/${repo}/pulls`, number, {
       state: filter === FILTERS[0] ? undefined : filter,
       milestone_id: milestoneId !== undefined ? String(milestoneId) : undefined,
+      label,
     });
   }
 
@@ -266,21 +311,28 @@
     void goto(pageHref(1, nextFilter), { reset: false });
   }
 
+  function selectLabelFilter(nextLabel: string) {
+    const normalized = nextLabel || undefined;
+    if (filterLabel === normalized) return;
+    void goto(pageHref(1, filterState, filterMilestoneId, normalized), { reset: false });
+  }
+
   async function loadPRs(
     expectedOwner = owner,
     expectedRepo = repo,
     expectedFilter = filterState,
     expectedMilestoneId = filterMilestoneId,
+    expectedLabel = filterLabel,
     expectedPage = currentPage,
     expectedRoute = routeGeneration,
   ) {
     if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-    const key = `${expectedFilter}:${expectedMilestoneId ?? ''}:${expectedPage}`;
+    const key = `${expectedFilter}:${expectedMilestoneId ?? ''}:${expectedLabel ?? ''}:${expectedPage}`;
     const claim = pullListRequests.begin(expectedOwner, expectedRepo, key);
     try {
       loading = true;
       error = '';
-      const nextPulls = expectedMilestoneId !== undefined
+      const nextPulls = expectedLabel !== undefined
         ? await pulls.list(
             expectedOwner,
             expectedRepo,
@@ -288,8 +340,18 @@
             expectedPage,
             undefined,
             expectedMilestoneId,
+            [expectedLabel],
           )
-        : await pulls.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
+        : expectedMilestoneId !== undefined
+          ? await pulls.list(
+              expectedOwner,
+              expectedRepo,
+              expectedFilter,
+              expectedPage,
+              undefined,
+              expectedMilestoneId,
+            )
+          : await pulls.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
       if (
         pullListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
@@ -368,6 +430,8 @@
     try {
       creating = true;
       error = '';
+      const labelsShown = permission.canWrite && !labelsLoading && !labelsError;
+      const picked = labelsShown ? newLabels.filter((name) => labelColors.has(name)) : [];
       await pulls.create(expectedOwner, expectedRepo, {
         title: newTitle,
         body: newBody || undefined,
@@ -375,15 +439,17 @@
         head_owner: headIsFork ? headRepoOwner : null,
         base_branch: newBase,
         draft: newDraft,
+        ...(picked.length > 0 ? { labels: picked } : {}),
       });
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       showCreate = false;
       newTitle = '';
       newBody = '';
       newDraft = false;
+      newLabels = [];
       // The new one is at the top of the first page.
       if (currentPage > 1) await goto(pageHref(1), { reset: false });
-      else await loadPRs(expectedOwner, expectedRepo, filterState, filterMilestoneId, 1, expectedRoute);
+      else await loadPRs(expectedOwner, expectedRepo, filterState, filterMilestoneId, filterLabel, 1, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
     } finally {
@@ -444,9 +510,27 @@
         {t('pulls.tabs.merged')}
       </button>
     </div>
-    <button class="btn-primary" onclick={openCreate}>
-      {t('pulls.new')}
-    </button>
+    <div class="toolbar-controls">
+      {#if labelOptions.length > 0 || filterLabel !== undefined}
+        <select
+          class="label-filter-select"
+          aria-label={t('pulls.filter_label')}
+          value={filterLabel ?? ''}
+          onchange={(event) => selectLabelFilter(event.currentTarget.value)}
+        >
+          <option value="">{t('pulls.all_labels')}</option>
+          {#if filterLabel !== undefined && !labelOptions.some((label) => label.name === filterLabel)}
+            <option value={filterLabel}>{filterLabel}</option>
+          {/if}
+          {#each labelOptions as label (label.id)}
+            <option value={label.name}>{label.name}</option>
+          {/each}
+        </select>
+      {/if}
+      <button class="btn-primary" onclick={openCreate}>
+        {t('pulls.new')}
+      </button>
+    </div>
   </div>
 
   {#if filterMilestoneId !== undefined}
@@ -454,7 +538,18 @@
       <span>{t('milestones.filtered_by', { title: filterMilestoneTitle ?? `#${filterMilestoneId}` })}</span>
       <div class="milestone-filter-actions">
         <a href={`/${owner}/${repo}/issues?milestone_id=${filterMilestoneId}`}>{t('milestones.view_issues')}</a>
-        <a href={pageHref(1, filterState, undefined)}>{t('milestones.clear_filter')}</a>
+        <a href={pageHref(1, filterState, undefined, filterLabel)}>{t('milestones.clear_filter')}</a>
+      </div>
+    </div>
+  {/if}
+
+  {#if filterLabel !== undefined}
+    <div class="milestone-filter-banner label-filter-banner">
+      <span>
+        {t('pulls.filtered_by_label', { label: filterLabel })}
+      </span>
+      <div class="milestone-filter-actions">
+        <a href={pageHref(1, filterState, filterMilestoneId, undefined)}>{t('milestones.clear_filter')}</a>
       </div>
     </div>
   {/if}
@@ -549,6 +644,28 @@
           <input type="checkbox" bind:checked={newDraft} disabled={creating} />
           <span>{t('pulls.create_form.draft')}</span>
         </label>
+        {#if permission.canWrite && !labelsLoading && !labelsError && labelOptions.length > 0}
+          <fieldset class="create-labels-picker" disabled={creating}>
+            <legend>{t('pulls.labels.title')}</legend>
+            <div class="create-labels-grid">
+              {#each labelOptions as label (label.id)}
+                <label class="create-label-option">
+                  <input
+                    type="checkbox"
+                    checked={newLabels.includes(label.name)}
+                    onchange={(event) => toggleNewLabel(label.name, event.currentTarget.checked)}
+                  />
+                  <span
+                    class="create-label-dot"
+                    style={`background-color: ${safeHexColor(label.color, '#888888')}`}
+                    aria-hidden="true"
+                  ></span>
+                  <span>{label.name}</span>
+                </label>
+              {/each}
+            </div>
+          </fieldset>
+        {/if}
         <div class="form-actions">
           <button
             type="submit"
@@ -578,8 +695,13 @@
           </span>
           <div class="pr-info">
             <div class="pr-title">
-              {pr.title}
+              <span class="pr-title-text">{pr.title}</span>
               {#if pr.is_draft}<span class="draft-badge">{t('pulls.draft')}</span>{/if}
+              {#if Array.isArray(pr.labels) && pr.labels.length > 0}
+                {#each pr.labels as name (name)}
+                  <LabelChip {name} color={labelColors.get(name) ?? null} />
+                {/each}
+              {/if}
             </div>
             <div class="pr-meta">
               {t('pulls.meta', { number: pr.number, date: formatDate(pr.created_at), author: pr.author || t('common.unknown') })}<BotBadge owner={pr.author_bot_owner} link={false} /><ImportedBadge login={pr.original_author} service={pr.original_service} />
@@ -599,7 +721,67 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
     margin-bottom: 16px;
+  }
+
+  .toolbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .label-filter-select {
+    max-width: 100%;
+    padding: 5px 10px;
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 13px;
+  }
+
+  .create-labels-picker {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    margin: 0;
+  }
+  .create-labels-picker legend {
+    font-size: 13px;
+    font-weight: 600;
+    padding: 0 4px;
+  }
+  .create-labels-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .create-label-option {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .create-label-option input {
+    width: auto;
+    margin: 0;
+  }
+  .create-label-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
   }
 
   .milestone-filter-banner {
@@ -712,8 +894,18 @@
 
   .pr-icon { font-size: 14px; margin-top: 3px; color: var(--green); }
 
-  .pr-title { font-weight: 600; font-size: 15px; }
-  .draft-badge { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 10px; color: var(--text-secondary); font-size: 11px; }
+  .pr-info { min-width: 0; flex: 1; }
+  .pr-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-weight: 600;
+    font-size: 15px;
+    overflow-wrap: anywhere;
+  }
+  .pr-title :global(.label-chip) { margin-left: 0; }
+  .draft-badge { padding: 1px 6px; border: 1px solid var(--border); border-radius: 10px; color: var(--text-secondary); font-size: 11px; }
   .pr-meta { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
   .branch-label {
