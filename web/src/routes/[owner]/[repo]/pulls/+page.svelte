@@ -52,7 +52,7 @@
   let creating = $state(false);
   const pullListRequests = new LatestRepositoryResourceRequestFence<string>();
   const branchRequests = new LatestRepositoryRequestFence();
-  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
+  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number | undefined>();
   let routeGeneration = 0;
 
   // The head of a pull request may live in a fork (card_87f9b1c97489). The

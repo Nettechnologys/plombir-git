@@ -58,7 +58,7 @@
   let creating = $state(false);
   const issueListRequests = new LatestRepositoryResourceRequestFence<string>();
   const labelListRequests = new LatestRepositoryRequestFence();
-  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
+  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number | undefined>();
   let routeGeneration = 0;
 
   $effect(() => {
