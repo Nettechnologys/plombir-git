@@ -9173,17 +9173,18 @@ jobs:
 /// hidden files unchanged (only Actions `upload-artifact` defaults to `false`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_ci_artifacts_continue_to_include_hidden_files() {
-    let (db, dir) = setup_test_db().await;
+    let (db, dir) = crate::common::setup_test_db().await;
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
-    let state = build_test_state_with_overrides(
+    let mut state = crate::common::build_test_app_state_with(
         db.clone(),
         repo_root,
         StateOverrides {
-            allow_host_runner: true,
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
             ..StateOverrides::default()
         },
     );
+    state.allow_host_runner = true;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = rg_http::create_router_for_test(state);
