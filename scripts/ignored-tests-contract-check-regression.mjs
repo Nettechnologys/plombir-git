@@ -69,7 +69,7 @@ runFixture(
   'the clean tree accounts for every ignored test',
   null,
   0,
-  'ignored tests: 176 #[ignore] test(s) — 163 run by regression.yml, 13 not run by CI with a reason',
+  'ignored tests: 178 #[ignore] test(s) — 165 run by regression.yml, 13 not run by CI with a reason',
 );
 
 // card_0c68a0dc41e8 acceptance: the stock-client step is the only thing that

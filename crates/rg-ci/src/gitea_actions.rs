@@ -11595,7 +11595,7 @@ jobs:
                 "timeout-minutes without run",
             ),
             (
-                "      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          path: out\n",
+                "      - uses: actions/cache@v4\n        if: always()\n        with:\n          path: out\n          key: k\n",
                 "cannot run after a failure",
             ),
             ("      - run: echo ok\n        if: unknownFunc('x')\n", "unsupported step condition"),

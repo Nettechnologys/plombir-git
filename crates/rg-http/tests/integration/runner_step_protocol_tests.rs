@@ -7609,3 +7609,557 @@ jobs:
         );
     }
 }
+
+/// card_8179ead9099d: GitHub Actions `actions/cache` examples for Cargo, Node,
+/// Python, and Go (`runner.os`, `hashFiles()`, `restore-keys`, multiple caches
+/// in one job, path-version isolation, empty `hashFiles` key, `actions/cache/restore`,
+/// `actions/cache/save`, `lookup-only`, and `fail-on-cache-miss`) on both the
+/// embedded runner and the external `plombir-git-runner`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actions_cache_cargo_node_python_go_and_multi_cache_work_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  # 1. Cargo (exact card example): cold miss -> save under Linux-cargo-<hash1>.
+  cargo_cold:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "cargo-lock-v1" > Cargo.lock
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - run: |
+          mkdir -p target
+          echo "cargo-v1" > target/artifact.txt
+          echo "cargo-cold hit=[${{ steps.cache.outputs.cache-hit }}] primary=[${{ steps.cache.outputs.cache-primary-key }}]"
+
+  # 2. Cargo exact hit (same Cargo.lock) -> cache-hit=true, restores target/artifact.txt.
+  cargo_exact:
+    needs: cargo_cold
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "cargo-lock-v1" > Cargo.lock
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - if: hashFiles('**/Cargo.lock') != '' && runner.os != ''
+        run: echo "cargo-exact hit=[${{ steps.cache.outputs.cache-hit }}] matched=[${{ steps.cache.outputs.cache-matched-key }}] body=[$(cat target/artifact.txt)]"
+
+  # 3. Cargo prefix fallback (Cargo.lock changed) -> restore-keys hits v1 with cache-hit=false, saves v2.
+  cargo_prefix:
+    needs: cargo_exact
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "cargo-lock-v2" > Cargo.lock
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - run: |
+          echo "cargo-prefix hit=[${{ steps.cache.outputs.cache-hit }}] body=[$(cat target/artifact.txt)]"
+          echo "cargo-v2" > target/artifact.txt
+
+  # 4. Node + Python + Go in two chained jobs (tests multiple caches in one job
+  #    AND same-key / different-path version isolation!).
+  ecosystems_save:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "pkg-v1" > package-lock.json
+          echo "req-v1" > requirements.txt
+          echo "go-v1" > go.sum
+      - id: node
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-node-
+      - id: py
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: ${{ runner.os }}-pip-
+      - id: go
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-go-
+      - id: same_key_a
+        uses: actions/cache@v4
+        with:
+          path: dir-a
+          key: shared-key-v1
+      - id: same_key_b
+        uses: actions/cache@v4
+        with:
+          path: dir-b
+          key: shared-key-v1
+      - id: empty_hash
+        uses: actions/cache@v4
+        with:
+          path: empty-hash-dir
+          key: ${{ runner.os }}-nolock-${{ hashFiles('**/does-not-exist.lock') }}
+      - run: |
+          mkdir -p ~/.npm ~/.cache/pip ~/go/pkg/mod dir-a dir-b empty-hash-dir
+          echo "npm-cached" > ~/.npm/pkg
+          echo "pip-cached" > ~/.cache/pip/whl
+          echo "go-cached" > ~/go/pkg/mod/mod
+          echo "from-a" > dir-a/val
+          echo "from-b" > dir-b/val
+          echo "from-empty-hash" > empty-hash-dir/val
+
+  ecosystems_restore:
+    needs: ecosystems_save
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "pkg-v2" > package-lock.json
+          echo "req-v1" > requirements.txt
+          echo "go-v2" > go.sum
+      - id: node
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-node-
+      - id: py
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: ${{ runner.os }}-pip-
+      - id: go
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          restore-keys: ${{ runner.os }}-go-
+      # Same key (`shared-key-v1`) with a third path (`dir-c`) must MISS (path version isolation).
+      - id: same_key_c
+        uses: actions/cache/restore@v4
+        with:
+          path: dir-c
+          key: shared-key-v1
+          restore-keys: shared-key-
+      - id: same_key_a
+        uses: actions/cache/restore@v4
+        with:
+          path: dir-a
+          key: shared-key-v1
+      - id: same_key_b
+        uses: actions/cache/restore@v4
+        with:
+          path: dir-b
+          key: shared-key-v1
+      # Lookup-only checks without unpacking into workspace.
+      - id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: empty-hash-dir
+          key: ${{ runner.os }}-nolock-${{ hashFiles('**/does-not-exist.lock') }}
+          lookup-only: true
+      - run: |
+          test ! -e dir-c/val
+          test ! -e empty-hash-dir/val
+          echo "eco node=${{ steps.node.outputs.cache-hit }}/$(cat ~/.npm/pkg) py=${{ steps.py.outputs.cache-hit }}/$(cat ~/.cache/pip/whl) go=${{ steps.go.outputs.cache-hit }}/$(cat ~/go/pkg/mod/mod) a=$(cat dir-a/val) b=$(cat dir-b/val) c=[${{ steps.same_key_c.outputs.cache-hit }}] probe=${{ steps.probe.outputs.cache-hit }}"
+
+  # 5. actions/cache/restore + actions/cache/save (including save under always()).
+  split_save:
+    runs-on: ubuntu-latest
+    steps:
+      - id: r
+        uses: actions/cache/restore@v4
+        with:
+          path: split-dir
+          key: split-key-1
+      - run: |
+          mkdir -p split-dir
+          echo "saved-in-step" > split-dir/data
+      - uses: actions/cache/save@v4
+        if: always() && steps.r.outputs.cache-hit != 'true'
+        with:
+          path: split-dir
+          key: ${{ steps.r.outputs.cache-primary-key }}
+
+  split_restore:
+    needs: split_save
+    runs-on: ubuntu-latest
+    steps:
+      - id: r
+        uses: actions/cache/restore@v4
+        with:
+          path: split-dir
+          key: split-key-1
+          fail-on-cache-miss: true
+      - run: echo "split hit=${{ steps.r.outputs.cache-hit }} body=$(cat split-dir/data)"
+"#;
+
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+
+        let exact_log = ran.log("cargo_exact");
+        assert!(
+            exact_log.contains("cargo-exact hit=[true]") && exact_log.contains("body=[cargo-v1]"),
+            "{runner}: cargo_exact:\n{exact_log}"
+        );
+        let prefix_log = ran.log("cargo_prefix");
+        assert!(
+            prefix_log.contains("cargo-prefix hit=[false] body=[cargo-v1]"),
+            "{runner}: cargo_prefix:\n{prefix_log}"
+        );
+        let eco_log = ran.log("ecosystems_restore");
+        assert!(
+            eco_log.contains(
+                "eco node=false/npm-cached py=true/pip-cached go=false/go-cached a=from-a b=from-b c=[] probe=true"
+            ),
+            "{runner}: ecosystems_restore:\n{eco_log}"
+        );
+        let split_log = ran.log("split_restore");
+        assert!(
+            split_log.contains("split hit=true body=saved-in-step"),
+            "{runner}: split_restore:\n{split_log}"
+        );
+
+        // fail-on-cache-miss: true on a cold cache must fail the step and job.
+        let fail_workflow = r#"
+on: push
+jobs:
+  miss:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: never-saved
+          key: never-exists-key
+          fail-on-cache-miss: true
+      - run: echo "must-not-run"
+"#;
+        let failed = run_on(runner, fail_workflow).await;
+        assert_eq!(
+            failed.pipeline.status, "failed",
+            "{runner}: {:?}",
+            failed.jobs
+        );
+        let miss_log = failed.log("miss");
+        assert!(
+            !miss_log.contains("must-not-run"),
+            "{runner}: step after fail-on-cache-miss should not run:\n{miss_log}"
+        );
+    }
+}
+
+/// card_8179ead9099d: protocol-11 runner is refused (`426`, protocol 12) for
+/// jobs using `restore-keys` / `hashFiles()`, while a single legacy
+/// `actions/cache` still dispatches to a protocol-11 runner; and HTTP cache
+/// restore/upload enforces scope isolation (branch, fork PR, tag, merge_group,
+/// renamed default branch), cancellation (`409`), and quota accounting.
+#[tokio::test]
+async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "p12cache").await;
+    let client = reqwest::Client::new();
+
+    // 0. A legacy single actions/cache job (no protocol-12 actions) still dispatches to protocol 11.
+    let legacy_job = job(&db, seeded.stage_id, "legacy", &["echo hi"]).await;
+    change(&db, legacy_job, |row| {
+        row.cache_key = Set(Some("legacy-key".into()));
+        row.cache_paths = Set(Some(serde_json::json!(["target"]).to_string()));
+    })
+    .await;
+    let legacy_claimed = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(legacy_claimed.status(), StatusCode::OK);
+    let legacy_json = legacy_claimed.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(legacy_json["job_id"], legacy_job);
+    change(&db, legacy_job, |row| row.status = Set("success".into())).await;
+
+    // 1. Protocol-12 job refused to a protocol-11 runner with 426 naming protocol 12.
+    let p12_job = job(&db, seeded.stage_id, "p12", &["echo hi"]).await;
+    let p12_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/cache@v4",
+            "condition": "success()",
+            "does": {
+                "cache_restore": {
+                    "key": "${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}",
+                    "restore_keys": ["${{ runner.os }}-cargo-"],
+                    "paths": ["target"],
+                    "save_on_success": true
+                }
+            }
+        }]
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &p12_ctx.to_string())
+        .await
+        .unwrap();
+
+    let refused = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(refused.status(), StatusCode::UPGRADE_REQUIRED);
+    let body = refused.text().await.unwrap();
+    assert!(body.contains("protocol 12"), "{body}");
+
+    // Protocol-12 runner claims it cleanly.
+    let claimed = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    let claimed_json = claimed.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(claimed_json["job_id"], p12_job);
+    let attempt = claimed_json["attempt"].as_i64().unwrap();
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{p12_job}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+
+    // 2. Upload versioned cache on `main`, then verify scope isolation for a
+    //    fork PR (`refs/pull/7/head`), tag (`refs/tags/v1.0.0`), and `merge_group`
+    //    (`refs/merge-queue/9`): each can read `main` via prefix, writes only
+    //    to its own scope, and NEVER pollutes `main` or each other.
+    let version = rg_core::ci::cache_paths_version(&["target".into()]);
+    let put_versioned = |job_id: i64, key: &str, bytes: Vec<u8>| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = seeded.runner_token.clone();
+        let version = version.clone();
+        let encoded = urlencoding::encode(key).into_owned();
+        async move {
+            client
+                .put(format!(
+                    "{base}/api/v1/runners/{}/jobs/{job_id}/cache",
+                    seeded.runner_id
+                ))
+                .bearer_auth(&token)
+                .header("x-cache-key", encoded)
+                .header("x-plombir-git-cache-key-encoded", "1")
+                .header("x-plombir-git-cache-version", version)
+                .body(bytes)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let post_restore = |job_id: i64, key: &str, restore_keys: Vec<&str>| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = seeded.runner_token.clone();
+        let version = version.clone();
+        let key = key.to_owned();
+        let rks: Vec<String> = restore_keys.into_iter().map(str::to_owned).collect();
+        async move {
+            client
+                .post(format!(
+                    "{base}/api/v1/runners/{}/jobs/{job_id}/cache/restore",
+                    seeded.runner_id
+                ))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({
+                    "key": key,
+                    "restore_keys": rks,
+                    "version": version,
+                    "lookup_only": false
+                }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Main uploads a non-ASCII key.
+    let up_main = put_versioned(p12_job, "Linux-ключ-1", b"main-bytes".to_vec()).await;
+    assert_eq!(up_main.status(), StatusCode::NO_CONTENT);
+
+    // Helper to create an assigned running job on an arbitrary ref in the same repo.
+    let make_ref_job = |ref_name: &'static str, name: &'static str| {
+        let db = db.clone();
+        let p12_ctx = p12_ctx.to_string();
+        async move {
+            let p = rg_db::ops::pipeline_ops::create_pipeline(
+                &db,
+                seeded.repo_id,
+                "1111111111111111111111111111111111111111",
+                ref_name,
+                "push",
+                None,
+            )
+            .await
+            .unwrap();
+            let s = rg_db::ops::pipeline_ops::create_stage(&db, p.id, "build", 0)
+                .await
+                .unwrap();
+            let j = job(&db, s.id, name, &["echo ok"]).await;
+            rg_db::ops::pipeline_step_ops::set_job_context(&db, j, &p12_ctx)
+                .await
+                .unwrap();
+            change(&db, j, |row| {
+                row.runner_id = Set(Some(seeded.runner_id));
+                row.status = Set("running".into());
+            })
+            .await;
+            j
+        }
+    };
+
+    let pr_job = make_ref_job("refs/pull/7/head", "fork-pr").await;
+    let tag_job = make_ref_job("refs/tags/v1.0.0", "tag-run").await;
+    let mg_job = make_ref_job("refs/merge-queue/9", "mg-run").await;
+
+    // Fork PR reads main's cache via prefix fallback (`restore-keys`), then saves its own.
+    let pr_res = post_restore(pr_job, "Linux-ключ-2", vec!["Linux-ключ-"]).await;
+    assert_eq!(pr_res.status(), StatusCode::OK);
+    assert_eq!(
+        pr_res.headers().get("x-plombir-git-cache-hit").unwrap(),
+        "prefix"
+    );
+    let matched_encoded = pr_res
+        .headers()
+        .get("x-plombir-git-cache-matched-key")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        urlencoding::decode(matched_encoded).unwrap(),
+        "Linux-ключ-1"
+    );
+    assert_eq!(pr_res.bytes().await.unwrap().as_ref(), b"main-bytes");
+
+    let pr_up = put_versioned(pr_job, "Linux-ключ-99", b"fork-poison".to_vec()).await;
+    assert_eq!(pr_up.status(), StatusCode::NO_CONTENT);
+
+    // Main, tag, and merge_group MUST NOT see the fork PR's cache!
+    for other_job in [p12_job, tag_job, mg_job] {
+        let check = post_restore(other_job, "Linux-ключ-99", vec!["Linux-ключ-"]).await;
+        assert_eq!(check.status(), StatusCode::OK);
+        assert_eq!(
+            check.headers().get("x-plombir-git-cache-hit").unwrap(),
+            "prefix"
+        );
+        assert_eq!(check.bytes().await.unwrap().as_ref(), b"main-bytes");
+    }
+
+    // 2b. Renamed default branch (`main` -> `trunk`) switches fallback scope immediately.
+    let repo_row = rg_db::entities::repository::Entity::find_by_id(seeded.repo_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut repo_active = repo_row.into_active_model();
+    repo_active.default_branch = Set("trunk".into());
+    repo_active.update(&db).await.unwrap();
+
+    let pr2_job = make_ref_job("refs/pull/8/head", "fork-pr-after-rename").await;
+    let miss_old_main = post_restore(pr2_job, "Linux-ключ-2", vec!["Linux-ключ-"]).await;
+    assert_eq!(miss_old_main.status(), StatusCode::NOT_FOUND);
+
+    let trunk_job = make_ref_job("refs/heads/trunk", "trunk-run").await;
+    let up_trunk = put_versioned(trunk_job, "Linux-ключ-2", b"trunk-bytes".to_vec()).await;
+    assert_eq!(up_trunk.status(), StatusCode::NO_CONTENT);
+    let hit_trunk = post_restore(pr2_job, "Linux-ключ-3", vec!["Linux-ключ-"]).await;
+    assert_eq!(hit_trunk.status(), StatusCode::OK);
+    assert_eq!(hit_trunk.bytes().await.unwrap().as_ref(), b"trunk-bytes");
+
+    // 3. Versioned cache rows are counted in repository cache storage/entry totals.
+    let total_bytes = rg_db::ops::ci_retention_ops::sum_repo_cache_bytes(&db, seeded.repo_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        total_bytes,
+        (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len()) as i64
+    );
+
+    // 4. Canceled / settled job upload is refused with 409 and never becomes visible.
+    rg_db::ops::pipeline_ops::update_job_result(
+        &db,
+        tag_job,
+        "canceled",
+        Some(-1),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let canceled_up = put_versioned(tag_job, "Linux-canceled-1", b"half-data".to_vec()).await;
+    assert_eq!(canceled_up.status(), StatusCode::CONFLICT);
+    let canceled_check = post_restore(p12_job, "Linux-canceled-1", vec!["Linux-canceled-"]).await;
+    assert_eq!(canceled_check.status(), StatusCode::NOT_FOUND);
+}
+
+/// card_8179ead9099d: live Docker test — Cargo `actions/cache@v4` with
+/// `runner.os`, `hashFiles('**/Cargo.lock')`, `restore-keys`, and `~` path
+/// inside `alpine:3.20` containers on both the embedded and external runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live Docker daemon with alpine:3.20"]
+async fn docker_live_actions_cache_with_hash_files_and_restore_keys_in_containers() {
+    let workflow = r#"
+on: push
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:3.20
+    steps:
+      - run: echo "lock-v1" > Cargo.lock
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/cache
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - run: |
+          mkdir -p ~/.cargo/cache target
+          echo "docker-cargo-v1" > target/bin
+          echo "docker-home-v1" > ~/.cargo/cache/crate
+  fallback:
+    needs: warm
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:3.20
+    steps:
+      - run: echo "lock-v2" > Cargo.lock
+      - id: c
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/cache
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - run: echo "docker-cache os=${{ runner.os }} hit=${{ steps.c.outputs.cache-hit }} bin=$(cat target/bin) home=$(cat ~/.cargo/cache/crate)"
+"#;
+    for runner in RUNNERS {
+        let ran = run_within_options(
+            Default::default(),
+            true,
+            runner,
+            &[],
+            workflow,
+            Started::Push,
+        )
+        .await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let log = ran.log("fallback");
+        assert!(
+            log.contains("docker-cache os=Linux hit=false bin=docker-cargo-v1 home=docker-home-v1"),
+            "{runner}: missing container cache output:\n{log}"
+        );
+    }
+}
