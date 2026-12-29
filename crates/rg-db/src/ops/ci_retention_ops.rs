@@ -363,6 +363,26 @@ pub async fn replace_cache_entry_for_job(
 /// lands after the read, writing the whole publication would point the row back at
 /// the old archive and could resurrect bytes the successful upload is retiring.
 /// `false` means that exact publication was replaced or deleted meanwhile.
+/// A deleted ref must stop serving its entries immediately. The ordinary
+/// retention sweep owns removal of both metadata and files, including recovery.
+pub async fn expire_cache_scope(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    scope_hash: &str,
+) -> Result<()> {
+    ci_cache_entry::Entity::update_many()
+        .col_expr(
+            ci_cache_entry::Column::ExpiresAt,
+            Expr::value(FarDate::from(Utc::now() - Duration::seconds(1))),
+        )
+        .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
+        .filter(ci_cache_entry::Column::ScopeHash.eq(scope_hash))
+        .exec(db)
+        .await
+        .context("db: expire caches of a deleted ref")?;
+    Ok(())
+}
+
 pub async fn refresh_cache_entry(
     db: &DatabaseConnection,
     observed: &ci_cache_entry::Model,
@@ -377,6 +397,10 @@ pub async fn refresh_cache_entry(
         .filter(ci_cache_entry::Column::RepoId.eq(observed.repo_id))
         .filter(ci_cache_entry::Column::KeyHash.eq(observed.key_hash.clone()))
         .filter(ci_cache_entry::Column::FilePath.eq(observed.file_path.clone()))
+        .filter(
+            ci_cache_entry::Column::ExpiresAt
+                .gt(FarDate::bound(db.get_database_backend(), Utc::now())),
+        )
         .exec(db)
         .await
         .context("db: refresh CI cache entry")?;
@@ -393,7 +417,9 @@ pub async fn refresh_cache_entry(
     Ok(find_cache_entry(db, observed.repo_id, &observed.key_hash)
         .await?
         .is_some_and(|current| {
-            current.id == observed.id && current.file_path == observed.file_path
+            current.id == observed.id
+                && current.file_path == observed.file_path
+                && current.expires_at > Utc::now()
         }))
 }
 
