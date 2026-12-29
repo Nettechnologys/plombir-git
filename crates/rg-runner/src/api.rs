@@ -1370,6 +1370,17 @@ fn unpack_archive_from_file(
     Ok(())
 }
 
+fn with_cache_key(request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+    // HTTP trims surrounding whitespace. Literal percent escapes are part of the key.
+    if key.trim() == key && key.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        request.header("x-cache-key", key)
+    } else {
+        request
+            .header("x-cache-key", urlencoding::encode(key).as_ref())
+            .header("x-plombir-git-cache-key-encoded", "1")
+    }
+}
+
 pub async fn restore_cache(
     client: &reqwest::Client,
     server: &str,
@@ -1381,15 +1392,12 @@ pub async fn restore_cache(
 ) -> Result<bool> {
     let job = job.into();
     let job_id = job.id;
-    let response = client
+    let request = client
         .get(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
-        .about(job, token)
-        .header("x-cache-key", urlencoding::encode(key).as_ref())
-        .header("x-plombir-git-cache-key-encoded", "1")
-        .send()
-        .await?;
+        .about(job, token);
+    let response = with_cache_key(request, key).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
@@ -1870,9 +1878,7 @@ async fn upload_cache_archive(
         .about(job, token)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len);
-    request = request
-        .header("x-cache-key", urlencoding::encode(key).as_ref())
-        .header("x-plombir-git-cache-key-encoded", "1");
+    request = with_cache_key(request, key);
     if let Some(version) = version {
         request = request.header("x-plombir-git-cache-version", version);
     }

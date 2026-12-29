@@ -1762,7 +1762,7 @@ fn lacking(
         Some(Lacking::Expressions)
     } else if protocol < rg_core::ci::ARTIFACTS_PROTOCOL && uses_protocol_11_artifacts(&context) {
         Some(Lacking::Artifacts)
-    } else if uses_protocol_12_caches(&steps, &context)
+    } else if uses_protocol_12_caches(job, &steps, &context)
         || (job.steps.is_some() && job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
     {
         Some(Lacking::Caches)
@@ -1782,26 +1782,65 @@ fn uses_protocol_11_artifacts(context: &StoredJobContext) -> bool {
 
 /// Whether the job uses protocol-12 versioned caches (`BuiltIn::CacheRestore` /
 /// `BuiltIn::CacheSave`) or `hashFiles(...)` / `runner.os` in step conditions.
-fn uses_protocol_12_caches(steps: &[serde_json::Value], context: &StoredJobContext) -> bool {
+fn uses_protocol_12_caches(
+    job: &rg_db::entities::pipeline_job::Model,
+    steps: &[serde_json::Value],
+    context: &StoredJobContext,
+) -> bool {
+    fn os(text: &str) -> bool {
+        text.contains("${RUNNER_OS}")
+    }
+    fn in_value(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => os(text),
+            serde_json::Value::Array(items) => items.iter().any(in_value),
+            serde_json::Value::Object(fields) => fields.values().any(in_value),
+            _ => false,
+        }
+    }
+
+    // Only scan fields the runner expands. Event payloads and variable names are data.
+    if job.cache_key.as_deref().is_some_and(os)
+        || [
+            job.variables.as_deref(),
+            job.cache_paths.as_deref(),
+            job.artifacts.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|json| os(json) && in_value(&stored(Some(json))))
+        || context
+            .outputs
+            .values()
+            .chain(context.env_outputs.values())
+            .any(|s| os(s))
+        || context.settled_actions.as_ref().is_some_and(|s| {
+            s.cache
+                .iter()
+                .chain(s.artifact.iter())
+                .any(|(name, paths)| os(name) || paths.iter().any(|p| os(p)))
+        })
+    {
+        return true;
+    }
     let condition = |s: &serde_json::Value| {
         s["condition"].as_str().is_some_and(|expr| {
             rg_core::ci::calls_hash_files(expr) || rg_core::ci::reads_runner_os(expr)
         })
     };
-    let os = |s: &serde_json::Value| s.as_str().is_some_and(|text| text.contains("${RUNNER_OS}"));
     context.actions.iter().any(|action| {
         let does = &action["does"];
         does.get("cache_restore").is_some()
             || does.get("cache_save").is_some()
             || does["cache"]["key"].as_str().is_some_and(|k| !k.is_ascii())
             || condition(action)
+            || in_value(does)
+            || in_value(&action["env"])
     }) || steps.iter().any(|step| {
         condition(step)
-            || os(&step["run"])
-            || os(&step["working_directory"])
-            || step["env"]
-                .as_object()
-                .is_some_and(|vars| vars.values().any(os))
+            || in_value(&step["run"])
+            || in_value(&step["working_directory"])
+            || in_value(&step["env"])
     })
 }
 
@@ -3897,10 +3936,11 @@ pub async fn download_cache(
     headers: HeaderMap,
     asked: Asked,
 ) -> impl IntoResponse {
-    let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
-    };
+    let (job, repo_id, pipeline_id) =
+        match assigned_job_repo(&state, runner_id, job_id, &headers).await {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        };
     if !has_a_cache(&job) {
         return AppError::not_found("job has no cache configuration").into_response();
     }
@@ -3952,37 +3992,37 @@ pub async fn download_cache(
         if rg_core::ci_cache::holds_nothing(&entry) {
             continue;
         }
-        live = Some((entry, path));
+        let file = StoredFile {
+            path: path.clone(),
+            sha256: entry.sha256.clone(),
+            packing: Packing::None,
+            what: format!("CI cache entry {}", entry.id),
+        };
+        let response = match state
+            .checked_files
+            .send(file, &asked, state.http_idle_timeout_secs)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return cache_path_error("CI cache archive", &path, &error).into_response();
+            }
+        };
+        // Kept for longer also when the archive turns out to be damaged on its way:
+        // a job that ends well publishes a new one in its place.
+        live = Some((entry, response));
         break;
     }
-    let Some((entry, path)) = live else {
+    let Some((entry, mut response)) = live else {
         return if expired_seen {
             AppError::not_found("cache entry expired").into_response()
         } else {
             AppError::not_found("cache entry not found").into_response()
         };
     };
-    let file = StoredFile {
-        path: path.clone(),
-        sha256: entry.sha256.clone(),
-        packing: Packing::None,
-        what: format!("CI cache entry {}", entry.id),
-    };
-    let mut response = match state
-        .checked_files
-        .send(file, &asked, state.http_idle_timeout_secs)
-        .await
-    {
-        Ok(response) => response,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return AppError::not_found("cache entry not found").into_response();
-        }
-        Err(error) => {
-            return cache_path_error("CI cache archive", &path, &error).into_response();
-        }
-    };
-    // Kept for longer also when the archive turns out to be damaged on its way:
-    // a job that ends well publishes a new one in its place.
     let policy = match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo_id).await {
         Ok(policy) => policy,
         Err(error) => return AppError::from(error).into_response(),
@@ -4056,11 +4096,12 @@ pub async fn restore_cache_versioned(
     headers: HeaderMap,
     Json(body): Json<CacheRestoreRequest>,
 ) -> impl IntoResponse {
-    let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
-    };
-    if let Err(error) = assigned_active_job(&state, runner_id, job_id, &headers).await {
+    let (job, repo_id, pipeline_id) =
+        match assigned_job_repo(&state, runner_id, job_id, &headers).await {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        };
+    if let Err(error) = require_attempt_header(&headers) {
         return error.into_response();
     }
     if !has_a_cache(&job) {
@@ -4073,6 +4114,9 @@ pub async fn restore_cache_versioned(
         return AppError::bad_request(why).into_response();
     }
     if let Err(error) = validate_cache_version_hex(&body.version) {
+        return error.into_response();
+    }
+    if let Err(error) = cache_version_for_job(&job, &body.key, Some(&body.version), false) {
         return error.into_response();
     }
     let scope = match job_cache_scope(&state, pipeline_id).await {
@@ -4322,15 +4366,13 @@ pub async fn upload_cache(
     headers: HeaderMap,
     body: Body,
 ) -> impl IntoResponse {
-    let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
-    };
+    let (job, repo_id, pipeline_id) =
+        match assigned_job_repo(&state, runner_id, job_id, &headers).await {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        };
     // The next run restores what this one stores, so a canceled run must not
     // be the one that stores it.
-    if let Err(error) = refuse_settled_job(runner_id, &job) {
-        return error.into_response();
-    }
     if !has_a_cache(&job) {
         return AppError::bad_request("job has no cache configuration").into_response();
     }
@@ -4580,8 +4622,9 @@ async fn assigned_job_repo(
     state: &AppState,
     runner_id: i64,
     job_id: i64,
+    headers: &HeaderMap,
 ) -> Result<(rg_db::entities::pipeline_job::Model, i64, i64), AppError> {
-    let job = assigned_job(state, runner_id, job_id).await?;
+    let job = assigned_active_job(state, runner_id, job_id, headers).await?;
     let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, job.stage_id)
         .await
         .map_err(AppError::from)?
