@@ -1372,6 +1372,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     let home = rg_process::docker_job::ContainerHome::of_a_job_that_keeps(
                         kept.into_iter().flatten().flatten(),
                     );
+                    let cache_notice = rg_process::workspace_archive::CacheNotice::default();
                     let mut cache_was_there = false;
                     if let Some((key, paths)) = &cache {
                         let restored = if job.steps.is_some() {
@@ -1388,12 +1389,20 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 false,
                                 &workspace,
                                 job.archive_most(),
+                                &cache_notice,
                             )
                             .await
                             .map(|hit| hit.is_some())
                         } else {
                             restore_cache(
-                                client, server, runner_id, claimed, token, key, &workspace,
+                                client,
+                                server,
+                                runner_id,
+                                claimed,
+                                token,
+                                key,
+                                &workspace,
+                                &cache_notice,
                             )
                             .await
                         };
@@ -1497,6 +1506,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 token,
                             };
                             let caches = crate::api::HttpCaches {
+                                notice: &cache_notice,
                                 client,
                                 server,
                                 runner_id,
@@ -1731,9 +1741,6 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Some(said) => format!("[plombir-git-runner] {said}\n{log}"),
                         None => log,
                     };
-                    if cache.is_some() || !taken.caches.is_empty() {
-                        log.push_str("\nWARNING: CI cache excludes the workspace .git directory on save and restore.\n");
-                    }
                     if exit_code == 0 {
                         if let Some(problem) = &cache_problem {
                             if !log.is_empty() {
@@ -1778,14 +1785,31 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             let saved = if job.steps.is_some() {
                                 let version = rg_process::kept_files::cache_paths_version(paths);
                                 save_cache_versioned(
-                                    client, server, runner_id, claimed, token, key, paths,
-                                    &version, &workspace, packing,
+                                    client,
+                                    server,
+                                    runner_id,
+                                    claimed,
+                                    token,
+                                    key,
+                                    paths,
+                                    &version,
+                                    &workspace,
+                                    packing,
+                                    &cache_notice,
                                 )
                                 .await
                             } else {
                                 save_cache(
-                                    client, server, runner_id, claimed, token, key, paths,
-                                    &workspace, packing,
+                                    client,
+                                    server,
+                                    runner_id,
+                                    claimed,
+                                    token,
+                                    key,
+                                    paths,
+                                    &workspace,
+                                    packing,
+                                    &cache_notice,
                                 )
                                 .await
                             };
@@ -1803,6 +1827,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                         if end.exit_code == 0 && !taken.caches.is_empty() {
                             let http = crate::api::HttpCaches {
+                                notice: &cache_notice,
                                 client,
                                 server,
                                 runner_id,
@@ -1827,6 +1852,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     }
 
                     // Upload the log, then finish.
+                    if let Some(warning) = cache_notice.warning() {
+                        log.push_str(&format!("\n{warning}\n"));
+                    }
                     let log = mask_polled_job_token(&log, job.variables.as_ref());
                     let (status, exit_code) = (end.status, end.exit_code);
                     end_job(&log, end).await;

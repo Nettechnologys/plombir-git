@@ -24,6 +24,7 @@ use rg_process::archive_limit::{self, Limited};
 use rg_process::job_environment::valid_environment_name;
 use rg_process::packing::{Deadline, OutOfTime, Stop, StopOnDrop};
 use rg_process::work_lock::{current_file as pipeline_lock_file, run_blocking};
+use rg_process::workspace_archive::CacheNotice;
 
 /// A healthy embedded job must report liveness well inside the HTTP watchdog's
 /// ten-minute stale window. External runners do the same through their 30s
@@ -118,6 +119,7 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
 
 /// The caches of a job's own actions, read from and saved to this server's store.
 struct ServerCaches<'a> {
+    notice: &'a CacheNotice,
     attempt: i64,
     runner: &'a PipelineRunner,
     job_id: i64,
@@ -133,7 +135,7 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
             let (key, _) =
                 cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
             self.runner
-                .restore_versioned_cache(&key, &[], paths, false)
+                .restore_versioned_cache(&key, &[], paths, false, self.notice)
                 .await
                 .map(|hit| hit.is_some())
                 .map_err(|error| format!("{error:#}"))
@@ -150,7 +152,7 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
     {
         Box::pin(async move {
             self.runner
-                .restore_versioned_cache(key, restore_keys, paths, lookup_only)
+                .restore_versioned_cache(key, restore_keys, paths, lookup_only, self.notice)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -163,7 +165,7 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
     ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
         Box::pin(async move {
             self.runner
-                .save_versioned_cache_in_step(self.job_id, self.attempt, key, paths)
+                .save_versioned_cache_in_step(self.job_id, self.attempt, key, paths, self.notice)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -2477,12 +2479,7 @@ impl PipelineRunner {
         // is reading the job log, not the server's. Collected here and appended
         // to the job output below.
         let mut cache_notices: Vec<String> = Vec::new();
-        if cache.is_some() {
-            cache_notices.push(
-                "WARNING: CI cache excludes the workspace .git directory on save and restore."
-                    .to_owned(),
-            );
-        }
+        let notice = CacheNotice::default();
         // The same goes for a variable the job set and does not get. Refusing
         // the pipeline over `env: CI: true` or `LANG` would break files that are
         // common in the wild (card_a79579f79c29), so the variable is dropped and
@@ -2502,11 +2499,11 @@ impl PipelineRunner {
         let mut cache_was_there = false;
         if let Some((key, paths)) = &cache {
             let restored = if actions_cache {
-                self.restore_versioned_cache(key, &[], paths, false)
+                self.restore_versioned_cache(key, &[], paths, false, &notice)
                     .await
                     .map(|hit| hit.is_some())
             } else {
-                self.restore_cache(key).await
+                self.restore_cache(key, &notice).await
             };
             match restored {
                 Ok(found) => cache_was_there = found,
@@ -2621,6 +2618,7 @@ impl PipelineRunner {
                     &job_environment,
                     &secret_values,
                     cache_was_there,
+                    &notice,
                     &taken,
                     live,
                     home,
@@ -2854,7 +2852,7 @@ impl PipelineRunner {
         // A cache is an optimisation: one that is not saved, too large or for
         // any other reason, is a line in the log.
         if let Some((key, paths)) = cache.filter(|_| publish && !refused) {
-            let packing = deadline.within(self.pack_cache(&paths));
+            let packing = deadline.within(self.pack_cache(&paths, &notice));
             let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                 return Ok(None);
             };
@@ -2900,7 +2898,7 @@ impl PipelineRunner {
                 if !seen_saves.insert((key.clone(), version.clone())) {
                     continue;
                 }
-                let packing = deadline.within(self.pack_cache(&paths));
+                let packing = deadline.within(self.pack_cache(&paths, &notice));
                 let Some(packed) = self.while_job_runs(job_id, Box::pin(packing)).await else {
                     return Ok(None);
                 };
@@ -2940,6 +2938,9 @@ impl PipelineRunner {
         });
         result.map(|(code, log)| {
             let code = if refused { 1 } else { code };
+            if let Some(warning) = notice.warning() {
+                cache_notices.push(warning.to_owned());
+            }
             let log = append_job_notices(log, &cache_notices);
             let log = match &of_label {
                 Some(said) => format!("{JOB_NOTICE_PREFIX}{said}\n{log}"),
@@ -3002,6 +3003,7 @@ impl PipelineRunner {
         job_environment: &[(String, String)],
         secret_values: &[String],
         cache_was_there: bool,
+        notice: &CacheNotice,
         taken: &std::sync::Mutex<rg_process::ci_steps::TakenActions>,
         live: rg_process::live_log::LiveOutput,
         home: rg_process::docker_job::ContainerHome,
@@ -3055,6 +3057,7 @@ impl PipelineRunner {
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
         let caches = ServerCaches {
+            notice,
             attempt,
             runner: self,
             job_id,
@@ -3701,10 +3704,10 @@ impl PipelineRunner {
     /// Restore `key` from this pipeline's ref, or else from the default
     /// branch — never from another branch (card_b7a25458b98b). Whether either
     /// had one.
-    async fn restore_cache(&self, key: &str) -> Result<bool> {
+    async fn restore_cache(&self, key: &str, notice: &CacheNotice) -> Result<bool> {
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
         for key_hash in scope.restore_hashes(key) {
-            if self.restore_cache_entry(&key_hash).await? {
+            if self.restore_cache_entry(&key_hash, notice).await? {
                 return Ok(true);
             }
         }
@@ -3713,7 +3716,7 @@ impl PipelineRunner {
 
     /// Restore the entry stored under `key_hash`; `false` when there is none
     /// to restore.
-    async fn restore_cache_entry(&self, key_hash: &str) -> Result<bool> {
+    async fn restore_cache_entry(&self, key_hash: &str, notice: &CacheNotice) -> Result<bool> {
         let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
         let existing =
             rg_db::ops::ci_retention_ops::find_cache_entry(&self.db, self.repo_id, key_hash)
@@ -3748,6 +3751,7 @@ impl PipelineRunner {
         let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
             self.storage_limits.ci_archive_max_bytes,
         );
+        let notice = notice.clone();
         let restored = run_blocking_archive_work("restoring CI cache archive", move || {
             if !archive.exists() {
                 return Ok(false);
@@ -3767,14 +3771,20 @@ impl PipelineRunner {
             }
             let file = std::fs::File::open(&archive)
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
-            rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
-                .with_context(|| {
-                    format!(
-                        "failed to unpack CI cache archive `{}` into workspace `{}`",
-                        archive.display(),
-                        workspace.display()
-                    )
-                })?;
+            rg_process::workspace_archive::unpack_cache(
+                &notice,
+                file,
+                &workspace,
+                &mut budget,
+                &stop,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to unpack CI cache archive `{}` into workspace `{}`",
+                    archive.display(),
+                    workspace.display()
+                )
+            })?;
             Ok(true)
         })
         .await?;
@@ -3791,19 +3801,20 @@ impl PipelineRunner {
     }
 
     /// Pack `paths` from the workspace into the archive of a cache.
-    async fn pack_cache(&self, paths: &[String]) -> Result<PackedCache> {
+    async fn pack_cache(&self, paths: &[String], notice: &CacheNotice) -> Result<PackedCache> {
         let directory = self.cache_archive_dir();
         let workspace = self.workspace_path();
         let paths = paths.to_vec();
         let most = self.storage_limits.ci_archive_max_bytes;
         let packing = StopOnDrop::default();
         let stop = packing.stop();
+        let notice = notice.clone();
         run_blocking_archive_work("packing CI cache archive", move || {
             std::fs::create_dir_all(&directory)
                 .map_err(|error| cache_path_error("CI cache directory", &directory, &error))?;
             let spool = rg_core::ci_cache::spool_in(&directory)
                 .map_err(|error| cache_path_error("CI cache staging file", &directory, &error))?;
-            Self::pack_cache_archive(&workspace, &paths, spool.path(), most, &stop)?;
+            Self::pack_cache_archive(&workspace, &paths, spool.path(), most, &stop, &notice)?;
             let size = spool
                 .as_file()
                 .metadata()
@@ -3828,6 +3839,7 @@ impl PipelineRunner {
         restore_keys: &[String],
         paths: &[String],
         lookup_only: bool,
+        notice: &CacheNotice,
     ) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
         let version = rg_process::kept_files::cache_paths_version(paths);
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
@@ -3861,6 +3873,7 @@ impl PipelineRunner {
             let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
                 self.storage_limits.ci_archive_max_bytes,
             );
+            let notice = notice.clone();
             let restored = run_blocking_archive_work("restoring CI cache archive", move || {
                 if !archive.exists() {
                     return Ok(false);
@@ -3877,8 +3890,14 @@ impl PipelineRunner {
                 }
                 let file = std::fs::File::open(&archive)
                     .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
-                rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
-                    .with_context(|| {
+                rg_process::workspace_archive::unpack_cache(
+                    &notice,
+                    file,
+                    &workspace,
+                    &mut budget,
+                    &stop,
+                )
+                .with_context(|| {
                     format!(
                         "failed to unpack CI cache archive `{}` into workspace `{}`",
                         archive.display(),
@@ -3911,11 +3930,12 @@ impl PipelineRunner {
         attempt: i64,
         key: &str,
         paths: &[String],
+        notice: &CacheNotice,
     ) -> Result<bool> {
         if !pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
             anyhow::bail!("job is no longer active");
         }
-        let packed = match self.pack_cache(paths).await {
+        let packed = match self.pack_cache(paths, notice).await {
             Ok(packed) => packed,
             Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
                 return Ok(false);
@@ -3994,6 +4014,7 @@ impl PipelineRunner {
         temporary: &std::path::Path,
         most: Option<u64>,
         stop: &Stop,
+        notice: &CacheNotice,
     ) -> Result<()> {
         if let Some(parent) = temporary.parent() {
             std::fs::create_dir_all(parent)
@@ -4003,7 +4024,7 @@ impl PipelineRunner {
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
         let file = Limited::new(file, most);
         let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
-            .for_cache()
+            .for_cache(notice)
             .stopped_by(stop);
         let kept = builder.append_declared(paths).with_context(|| {
             format!(
@@ -4940,7 +4961,16 @@ mod tests {
         };
         let packers: [(&str, Packer); 2] = [
             ("artifact", pack_artifact_default),
-            ("cache", PipelineRunner::pack_cache_archive),
+            ("cache", |ws, paths, archive, most, stop| {
+                PipelineRunner::pack_cache_archive(
+                    ws,
+                    paths,
+                    archive,
+                    most,
+                    stop,
+                    &Default::default(),
+                )
+            }),
         ];
         for (what, pack) in packers {
             let archive = output.path().join(format!("{what}.tar"));
@@ -6309,6 +6339,7 @@ mod tests {
                 ],
                 &[],
                 false,
+                &Default::default(),
                 &std::sync::Mutex::default(),
                 rg_process::live_log::LiveOutput::channel().0,
                 Default::default(),
@@ -6638,7 +6669,10 @@ mod tests {
         save_workspace_cache(&feature, "deps", "built on it")
             .await
             .unwrap();
-        assert!(feature.restore_cache("deps").await.unwrap());
+        assert!(feature
+            .restore_cache("deps", &Default::default())
+            .await
+            .unwrap());
 
         let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
         for (runner, name) in [(&feature, "feature"), (&main, "main")] {
@@ -6660,7 +6694,10 @@ mod tests {
             let expected = (name == "feature").then_some("built on main");
             assert_eq!(there.as_deref(), expected, "{name}");
             assert_eq!(
-                runner.restore_cache("deps").await.unwrap(),
+                runner
+                    .restore_cache("deps", &Default::default())
+                    .await
+                    .unwrap(),
                 expected.is_some()
             );
         }
@@ -8432,7 +8469,10 @@ esac
             .unwrap();
         std::fs::remove_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        runner.restore_cache("build-main").await.unwrap();
+        runner
+            .restore_cache("build-main", &Default::default())
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(workspace.join("target/cache.txt")).unwrap(),
             "cached"
@@ -8484,7 +8524,10 @@ esac
             .await
             .unwrap();
 
-        let error = runner.restore_cache("deps").await.unwrap_err();
+        let error = runner
+            .restore_cache("deps", &Default::default())
+            .await
+            .unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("before its content"), "{error}");
     }
@@ -8595,7 +8638,7 @@ esac
     /// Everything left lying in the repository's cache directory, sorted.
     impl PipelineRunner {
         async fn save_cache(&self, key: &str, paths: &[String]) -> Result<()> {
-            let packed = self.pack_cache(paths).await?;
+            let packed = self.pack_cache(paths, &Default::default()).await?;
             self.publish_cache(key, packed, None).await
         }
 
@@ -8633,7 +8676,10 @@ esac
             std::fs::remove_dir_all(&workspace).unwrap();
         }
         std::fs::create_dir_all(&workspace).unwrap();
-        runner.restore_cache(key).await.unwrap();
+        runner
+            .restore_cache(key, &Default::default())
+            .await
+            .unwrap();
         std::fs::read_to_string(workspace.join("target/cache.txt")).ok()
     }
 

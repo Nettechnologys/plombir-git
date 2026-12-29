@@ -541,7 +541,14 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
         "restore_cache",
         probe(&recorder, "restore_cache", async {
             rg_runner::api::restore_cache(
-                &client, &base, runner_id, job_id, token, cache_key, &workspace,
+                &client,
+                &base,
+                runner_id,
+                job_id,
+                token,
+                cache_key,
+                &workspace,
+                &Default::default(),
             )
             .await
         })
@@ -562,6 +569,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 true,
                 &workspace,
                 None,
+                &Default::default(),
             )
             .await
         })
@@ -580,6 +588,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 &cache_paths,
                 &workspace,
                 rg_runner::api::PackingLimits::default(),
+                &Default::default(),
             )
             .await
         })

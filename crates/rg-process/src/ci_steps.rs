@@ -2080,16 +2080,6 @@ impl BuiltInRun {
             .iter()
             .filter(|action| action.after == done);
         for action in here {
-            if matches!(
-                action.does,
-                BuiltIn::Cache { .. } | BuiltIn::CacheSave { .. } | BuiltIn::CacheRestore { .. }
-            ) && !self.notices.iter().any(|n| n.contains("CI cache excludes"))
-            {
-                self.say(
-                    action,
-                    "WARNING: CI cache excludes the workspace .git directory on save and restore.",
-                );
-            }
             let mut outputs = BTreeMap::new();
             let room = Room::new();
             let runtime = RuntimeContext {
