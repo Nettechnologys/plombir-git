@@ -323,6 +323,13 @@ The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 pipeline is created, with the job and the rule in the error, and the runners
 refuse it again before they create a container.
 
+**The image needs `sh`, and its `ENTRYPOINT` and `CMD` do not run.** The job's script,
+or its steps, are what the container runs. So an image made for one command, such as
+`hashicorp/terraform`, works as it is, and what its `ENTRYPOINT` would have prepared is
+for the script to do. The variables and the `PATH` of the image hold; the directory is
+`/workspace`, whatever its `WORKDIR` says. An image without a shell fails the job, and
+the log says so. A service is the other way round: it runs its image as it is.
+
 **Rootful and rootless Docker are both supported.** The container runs with
 `--cap-drop ALL`, so it can write to the mounted workspace only as the
 workspace's owner. On a rootful daemon that is the runner's own uid and gid

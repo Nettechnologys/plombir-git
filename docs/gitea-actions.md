@@ -1929,7 +1929,8 @@ jobs:
 
 `image` is the image the job runs in, and `env` becomes the container's
 environment — job and workflow `env:` override it, which is the precedence
-Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run.
+Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run, and neither
+is its `ENTRYPOINT`, as on GitHub; the image [needs `sh`](ci.md#image).
 
 Whether a job may run at all depends on the instance. Docker execution, host
 execution and external runners are all off by default, so a default instance

@@ -1678,6 +1678,10 @@ exit 0
         }
         assert!(!joined.contains("=x"), "a value reached the argv: {joined}");
         assert!(!joined.contains("--privileged") && !joined.contains("docker.sock"));
+        assert!(
+            !args.iter().any(|arg| arg == "--entrypoint"),
+            "a service keeps its image's ENTRYPOINT: {args:?}"
+        );
         assert_eq!(args.last().map(String::as_str), Some("sha256:abc"));
     }
 

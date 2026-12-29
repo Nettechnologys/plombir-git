@@ -289,6 +289,9 @@ async fn run_container(
             if code != 0 && log.is_empty() {
                 log = format!("Docker exited with code {}", code);
             }
+            if let Some(notice) = rg_process::docker_job::missing_shell_notice(code, &log) {
+                log = format!("{}\n[plombir-git-runner] {notice}\n", log.trim_end());
+            }
             if !prepared.pull_log.is_empty() {
                 log = format!("{}\n{log}", prepared.pull_log.trim_end());
             }
@@ -460,13 +463,15 @@ mod tests {
             "secret value leaked into argv"
         );
 
-        // The image's ID and the script still terminate the invocation, and
+        // The entrypoint, image's ID and the script still terminate the invocation, and
         // the client that carries the job's variables cannot pull.
         assert_eq!(
-            &args[args.len() - 4..],
+            &args[args.len() - 6..],
             &[
-                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--entrypoint",
                 "sh",
+                "--",
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "-c",
                 "echo hi"
             ]
