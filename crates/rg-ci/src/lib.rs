@@ -25305,6 +25305,7 @@ mod javascript_action_tests {
                     built_in: &[],
                     caches: None,
                     cache_was_there: false,
+                    artifacts: None,
                     tool_cache: Some(&tool_cache),
                     live: None,
                     uncut: None,

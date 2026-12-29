@@ -12998,7 +12998,16 @@ jobs:
 "#;
         let wf = GiteaWorkflow::parse(valid).unwrap();
         wf.validate_supported_actions().unwrap();
-        let cfg = wf.to_ci_config(&test_context());
+        let cfg = wf.to_ci_config(&WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "abc123".into(),
+            event: "push".into(),
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+        });
         let build_actions = &cfg.jobs["build"]
             .action_templates
             .as_ref()
