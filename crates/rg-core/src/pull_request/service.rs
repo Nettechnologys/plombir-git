@@ -8762,6 +8762,237 @@ mod number_allocation_tests {
             "a missing table is not a lost race, got: {chain}"
         );
     }
+
+    /// Round 2 #6: concurrent PR PATCHes decide `reopened`, `closed`, and
+    /// `draft_changed` from the locked row inside the write transaction, so
+    /// parallel updates neither miss nor duplicate `ready_for_review` / `reopened`.
+    #[tokio::test]
+    async fn update_pr_locked_transitions_prevent_duplicate_and_missed_draft_and_reopen() {
+        let (dir, db, user_id, repo_id) = repo_fixture("prlocktrans").await;
+        let mut model = pr_model(repo_id, user_id, "feat");
+        model.is_draft = Set(false);
+        let pr = insert_with_repo_number(&db, repo_id, model)
+            .await
+            .expect("insert PR");
+        let root = dir.path().to_path_buf();
+
+        // 1. A sees ready PR (`is_draft = false`) and sends `draft: false`.
+        // Before A enters the write tx, B converts it to draft (`is_draft = true`).
+        // A's locked write actually flips `true -> false` and must report `Some(false)`.
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let out_a = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(true));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_a.draft_changed,
+            Some(false),
+            "ready_for_review transition must not be missed when B converted PR to draft in between"
+        );
+        assert!(!out_a.pull_request.is_draft);
+
+        // 2. Convert back to draft; A edits title only (`is_draft: None`) while
+        // B marks ready (`is_draft: Some(false)`). A must NOT report `draft_changed`.
+        update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let title_out = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            Some("Updated title".to_string()),
+            None,
+            None,
+            None,
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(false));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            title_out.draft_changed, None,
+            "title-only edit must not duplicate ready_for_review"
+        );
+        assert!(!title_out.pull_request.is_draft);
+
+        // 3. Two simultaneous undrafts on a draft PR: B commits first (`Some(false)`),
+        // then A enters the lock and sees `before_is_draft == false`, reporting `None`.
+        update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let second_undraft = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(false));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second_undraft.draft_changed, None,
+            "second concurrent undraft must not duplicate ready_for_review"
+        );
+
+        // 4. Reopen race: close PR, then A edits title only (`state: None`) while
+        // B reopens it (`reopened: true`). A must report `reopened == false`.
+        let closed = update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(closed.closed);
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let title_while_reopen = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            Some("Title during reopen".to_string()),
+            None,
+            None,
+            None,
+            None,
+            user_id,
+            None,
+            || async move {
+                // Reopen directly in DB so `hold_base` does not need a bare git repo here.
+                let updated = pull_request_ops::change(
+                    &db_b,
+                    pr.id,
+                    Some("closed"),
+                    pull_request::ActiveModel {
+                        state: Set("open".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(updated);
+                let _ = root_b;
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !title_while_reopen.reopened,
+            "title-only edit must not claim another request's reopen"
+        );
+        assert!(!title_while_reopen.closed);
+    }
 }
 
 /// `card_318ec3e56901` — the tree a pull request merges to must be a property of

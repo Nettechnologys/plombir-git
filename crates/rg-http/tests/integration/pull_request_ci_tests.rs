@@ -2789,3 +2789,222 @@ jobs:
 
     server.abort();
 }
+
+/// Round 2 #4 and #5:
+/// - In a repo with both `.github/workflows/opened.yml` (`pull_request.types: [opened]`)
+///   and `.plombir-git-ci.yml` (`on: pull_request`):
+///   1. Opening a draft PR triggers `opened/opened_job`.
+///   2. Marking the draft PR ready for review (`ready_for_review`) triggers
+///      NEITHER `opened.yml` NOR `.plombir-git-ci.yml` (#5).
+///   3. Pushing a second commit (`synchronize`) filters out `opened.yml` and runs
+///      the native `.plombir-git-ci.yml` job (`native_check`) in flat-script
+///      mode (`steps == None`) while persisting `event_action == "synchronize"`.
+///   4. Retrying that native pipeline replays the exact same native job
+///      (`["native_check"]`, still `steps == None`) rather than switching to
+///      `opened/opened_job` (#4).
+///   5. Legacy rows without `job_context` still retry as before (`event_action == None`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_pipeline_retry_preserves_event_action_and_ready_for_review_skips_native_config() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "natretry", "natretry@example.com").await;
+    let repo_id = create_repo(&base, &jwt, "native-pr-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/natretry/native-pr-repo");
+    let client = reqwest::Client::new();
+
+    let wf_opened = "on:\n  pull_request:\n    types: [opened]\njobs:\n  opened_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo opened\n";
+    let native_yml = "on: pull_request\nnative_check:\n  script:\n    - echo native\n";
+    for (path, content) in [
+        (".github/workflows/opened.yml", wf_opened),
+        (".plombir-git-ci.yml", native_yml),
+    ] {
+        let resp = client
+            .post(format!("{repo_url}/contents/{path}"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "content": content,
+                "message": format!("add {path}"),
+                "branch": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    }
+    drain_delivery_tracker(&tracker, "seed workflows and native config").await;
+
+    assert!(client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(format!("{repo_url}/contents/f1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "one\n",
+            "message": "c1",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push c1").await;
+
+    let pr_pipelines = || {
+        let db = db.clone();
+        async move {
+            let mut rows = rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+                .all(&db)
+                .await
+                .unwrap();
+            rows.sort_by_key(|p| p.id);
+            rows
+        }
+    };
+
+    // 1. Open draft PR -> `opened.yml` matches.
+    let pr = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Native PR",
+            "head": "feat",
+            "base": "main",
+            "draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr.status(), 201, "{}", pr.text().await.unwrap());
+    let pr_num = pr.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open draft PR").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 1);
+    let opened_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes[0].id)
+        .await
+        .unwrap();
+    let opened_names: Vec<&str> = opened_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(opened_names, vec!["opened/opened_job"]);
+
+    // 2. Round 2 #5: mark ready for review -> `ready_for_review` must NOT fall
+    // through and start `.plombir-git-ci.yml`.
+    let undraft = client
+        .patch(format!("{repo_url}/pulls/{pr_num}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undraft.status(), 200, "{}", undraft.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "undraft PR").await;
+
+    let pipes_after_undraft = pr_pipelines().await;
+    assert_eq!(
+        pipes_after_undraft.len(),
+        1,
+        "ready_for_review must not trigger native .plombir-git-ci.yml"
+    );
+
+    // 3. Push C2 (`synchronize`) -> `opened.yml` skips, native `.plombir-git-ci.yml` runs.
+    assert!(client
+        .post(format!("{repo_url}/contents/f2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "two\n",
+            "message": "c2",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push c2").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 2);
+    let sync_pipe_id = pipes[1].id;
+    let sync_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, sync_pipe_id)
+        .await
+        .unwrap();
+    let sync_names: Vec<&str> = sync_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(sync_names, vec!["native_check"]);
+    assert!(
+        sync_jobs[0].steps.is_none(),
+        "native job must stay in flat-script mode (steps == None)"
+    );
+    let sync_ctx: serde_json::Value =
+        serde_json::from_str(sync_jobs[0].job_context.as_deref().unwrap()).unwrap();
+    assert_eq!(sync_ctx["event_action"].as_str(), Some("synchronize"));
+
+    // 4. Round 2 #4: retrying the native pipeline must keep the exact same
+    // job set (`["native_check"]`) instead of switching to `opened/opened_job`.
+    let retry = client
+        .post(format!("{repo_url}/pipelines/{sync_pipe_id}/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 201, "{}", retry.text().await.unwrap());
+    let retried_id = retry.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let retried_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, retried_id)
+        .await
+        .unwrap();
+    let retried_names: Vec<&str> = retried_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(
+        retried_names, sync_names,
+        "retrying native synchronize pipeline must run the same native job, not Actions opened.yml"
+    );
+    assert!(retried_jobs[0].steps.is_none());
+
+    // 5. Legacy compatibility: clearing `job_context` (simulating a pre-W28 row
+    // with unknown action) still retries cleanly using the legacy `None` action.
+    let mut legacy_job: rg_db::entities::pipeline_job::ActiveModel = sync_jobs[0].clone().into();
+    legacy_job.job_context = Set(None);
+    legacy_job.update(&db).await.unwrap();
+    let legacy_retry = client
+        .post(format!("{repo_url}/pipelines/{sync_pipe_id}/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_retry.status(),
+        201,
+        "legacy row without job_context must still retry: {}",
+        legacy_retry.text().await.unwrap()
+    );
+
+    server.abort();
+}

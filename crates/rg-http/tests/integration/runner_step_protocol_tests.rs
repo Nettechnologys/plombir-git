@@ -10521,6 +10521,92 @@ async fn protocol_13_event_conditions_refuse_old_runners_while_run_and_env_keep_
         claimed_action.json::<serde_json::Value>().await.unwrap()["job_id"],
         action_cond_job
     );
+    change(&db, action_cond_job, |row| {
+        row.status = Set("success".into())
+    })
+    .await;
+
+    // 4. Round 2 #8: `format('{{{0}}}', github.event.action)` contains `}}`
+    // inside a single-quoted literal before `github.event.action`. The protocol
+    // check uses `end_of_expression`, so protocol 12 is refused with 426 and
+    // protocol 13 accepts; the same `format('{{{0}}}', github.ref)` without
+    // protocol-13 event fields is still dispatched to protocol 12.
+    let braced_event_job = job(&db, seeded.stage_id, "braced-event-cache", &["echo hi"]).await;
+    let braced_event_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/cache/restore@v4",
+            "condition": "success()",
+            "does": {
+                "cache_restore": {
+                    "key": "${{ format('{{{0}}}', github.event.action) }}",
+                    "paths": ["out"],
+                    "restore_keys": [],
+                    "lookup_only": false
+                }
+            }
+        }],
+        "event": { "action": "opened" }
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        braced_event_job,
+        &braced_event_ctx.to_string(),
+    )
+    .await
+    .unwrap();
+
+    let refused_braced = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(
+        refused_braced.status(),
+        StatusCode::UPGRADE_REQUIRED,
+        "format('{{{{{{0}}}}}}', github.event.action) must refuse protocol 12"
+    );
+    let claimed_braced = poll(&base, &seeded, Some("13")).await;
+    assert_eq!(claimed_braced.status(), StatusCode::OK);
+    assert_eq!(
+        claimed_braced.json::<serde_json::Value>().await.unwrap()["job_id"],
+        braced_event_job
+    );
+    change(&db, braced_event_job, |row| {
+        row.status = Set("success".into())
+    })
+    .await;
+
+    let braced_ref_job = job(&db, seeded.stage_id, "braced-ref-cache", &["echo hi"]).await;
+    let braced_ref_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/cache/restore@v4",
+            "condition": "success()",
+            "does": {
+                "cache_restore": {
+                    "key": "${{ format('{{{0}}}', github.ref) }}",
+                    "paths": ["out"],
+                    "restore_keys": [],
+                    "lookup_only": false
+                }
+            }
+        }]
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        braced_ref_job,
+        &braced_ref_ctx.to_string(),
+    )
+    .await
+    .unwrap();
+
+    let claimed_ref_p12 = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(
+        claimed_ref_p12.status(),
+        StatusCode::OK,
+        "format('{{{{{{0}}}}}}', github.ref) without new event fields must still dispatch to protocol 12"
+    );
+    assert_eq!(
+        claimed_ref_p12.json::<serde_json::Value>().await.unwrap()["job_id"],
+        braced_ref_job
+    );
 }
 
 /// Round 3 H2 + M4:

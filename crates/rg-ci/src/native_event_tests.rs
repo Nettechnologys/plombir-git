@@ -410,3 +410,88 @@ fn unsaid_native_file_runs_for_legacy_manual_and_retry_but_not_release() {
         "{explicit_release:#}"
     );
 }
+
+/// Round 2 #5: native `.plombir-git-ci.yml` has no `types:` filter, so it uses
+/// the same default `pull_request` activity types as Actions (`opened`,
+/// `synchronize`, `reopened`) and does NOT run for `ready_for_review` in either
+/// the pre-check (`would_start_pipeline_async`) or config loading.
+#[test]
+fn native_pull_request_file_ignores_ready_for_review_in_both_checks() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let native_pr = native("on: pull_request\n");
+    let bare_actions_pr =
+        "on: pull_request\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n";
+    for files in [
+        vec![(FILE, native_pr.as_bytes())],
+        vec![
+            (".github/workflows/pr.yml", bare_actions_pr.as_bytes()),
+            (FILE, native_pr.as_bytes()),
+        ],
+    ] {
+        let (repo, sha) = commit_repo(&files);
+        let engine = CiEngine::new();
+        for (action, expected) in [
+            (Some("opened"), true),
+            (Some("synchronize"), true),
+            (Some("reopened"), true),
+            (None, true),
+            (Some("ready_for_review"), false),
+        ] {
+            let query = WorkflowEventQuery {
+                repo_path: repo.path(),
+                commit_sha: &sha,
+                event: "pull_request",
+                event_action: action,
+                ref_name: "refs/pull/1/head",
+                base_branch: Some("main"),
+                previous_sha: None,
+            };
+            let precheck = runtime
+                .block_on(rg_core::ci::CiTrigger::would_start_pipeline_async(
+                    &engine, query,
+                ))
+                .unwrap();
+            assert_eq!(
+                precheck,
+                expected,
+                "pre-check mismatch for action={action:?} with {} file(s)",
+                files.len()
+            );
+
+            let loaded = crate::read_ci_config(
+                repo.path(),
+                crate::RepositoryName {
+                    owner: "acme",
+                    name: "app",
+                },
+                &sha,
+                "refs/pull/1/head",
+                crate::TriggerInvocation {
+                    event: "pull_request",
+                    event_action: action,
+                    base_branch: Some("main"),
+                    head_branch: Some("feat"),
+                    previous_sha: None,
+                    inputs: None,
+                    schedule: None,
+                    event_payload: None,
+                },
+            );
+            if expected {
+                assert!(
+                    loaded.is_ok(),
+                    "config load should accept action={action:?}: {:?}",
+                    loaded.err()
+                );
+            } else {
+                let err = loaded.unwrap_err();
+                assert!(
+                    err.is::<NoMatchingCiJobs>(),
+                    "config load must reject ready_for_review as NoMatchingCiJobs: {err:#}"
+                );
+            }
+        }
+    }
+}

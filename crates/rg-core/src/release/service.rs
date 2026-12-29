@@ -1994,6 +1994,287 @@ mod update_delete_tests {
         );
         assert_ne!(after.title, "Edited title");
     }
+
+    /// Round 2 #1: even after actor A passed `ensure_release_tag` (`allow_publish = true`),
+    /// if B publishes, an admin revokes A from the protected-tag allow-list, and
+    /// B unpublishes back to draft before A's transaction commits, A's locked
+    /// transaction re-checks tag protection inside the transaction and refuses
+    /// with Conflict — while editing an already-published release still succeeds
+    /// without tag rights.
+    #[tokio::test]
+    async fn guarded_update_rechecks_tag_protection_inside_transaction_after_revocation() {
+        let (_dir, db, release_id) = fixture().await;
+        let release = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let owner_id = release.author_id.unwrap();
+        let actor_a = rg_db::ops::user_ops::create_user(
+            &db,
+            "rel-revoked-a",
+            "rel-revoked-a@example.invalid",
+            "",
+            "Actor A",
+        )
+        .await
+        .unwrap();
+
+        // Start from a draft release and a protected-tag rule initially allowing both owner and A.
+        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(true), None, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now();
+        let rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
+            &db,
+            Some(owner_id),
+            rg_db::entities::protected_tag::ActiveModel {
+                id: NotSet,
+                repo_id: Set(release.repo_id),
+                pattern: Set("v*".to_string()),
+                allowed_user_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+            Some(vec![owner_id, actor_a.id]),
+        )
+        .await
+        .unwrap();
+
+        // A passed `ensure_release_tag` (`allow_publish = true`), then before A enters the write
+        // transaction: B publishes, admin removes A from the tag rule, and B unpublishes to draft.
+        let err = update_release_after_read(
+            &db,
+            release_id,
+            Some("Published by revoked A"),
+            None,
+            Some(false),
+            None,
+            actor_a.id,
+            true,
+            || async {
+                rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let updated_rule = rg_db::entities::protected_tag::Model {
+                    updated_at: Utc::now(),
+                    ..rule.clone()
+                };
+                rg_db::ops::protected_tag_ops::update_with_push_grants(
+                    &db,
+                    Some(owner_id),
+                    updated_rule,
+                    vec![owner_id],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("revoked actor must be refused inside the locked publish transaction");
+        assert!(
+            err.is::<crate::error::Conflict>(),
+            "expected Conflict (same refusal as ensure_release_tag), got: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("protected tag pattern 'v*'"),
+            "{err:#}"
+        );
+
+        // Release stays a draft and A's title edit was rolled back.
+        let still_draft = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_draft.is_draft);
+        assert_ne!(still_draft.title, "Published by revoked A");
+
+        // Once B publishes again, A (still without tag rights) can edit the published text.
+        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(false), None, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        let edit = update_release_after_read(
+            &db,
+            release_id,
+            Some("Published text edit"),
+            None,
+            Some(false),
+            None,
+            actor_a.id,
+            false,
+            || std::future::ready(Ok(())),
+        )
+        .await
+        .expect("editing already-published release does not require tag permission");
+        match edit {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(!changes.published);
+                assert_eq!(changes.draft_changed, None);
+                assert_eq!(changes.release.title, "Published text edit");
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+    }
+
+    /// Round 2 #2 and #3:
+    /// - When B publishes and unpublishes between A's read and A's locked write,
+    ///   both transitions report `published == true` and `draft_changed == Some(false)`
+    ///   (no lost CI/notification), while a subsequent no-op publish reports
+    ///   `published == false` and `draft_changed == None`.
+    /// - A title-only edit that raced with B's publish and prerelease toggle
+    ///   reports `draft_changed == None` and `prerelease_changed == None` so
+    ///   audit never attributes B's transitions to A.
+    #[tokio::test]
+    async fn republish_and_title_edit_report_exact_per_request_transitions() {
+        let (_dir, db, release_id) = fixture().await;
+        // Start from a draft.
+        rg_db::ops::release_ops::update(&db, release_id, None, None, Some(true), None, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut publish_count = 0usize;
+        let outcome = update_release_after_read(
+            &db,
+            release_id,
+            Some("Republished by A"),
+            None,
+            Some(false),
+            None,
+            1,
+            true,
+            || async {
+                let (_, b_published) = rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(b_published, "B's first transition must count as published");
+                rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        publish_count += 1; // B's transition
+        match outcome {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(
+                    changes.published,
+                    "A's second transition must count as published"
+                );
+                assert_eq!(changes.draft_changed, Some(false));
+                assert_eq!(changes.prerelease_changed, None);
+                publish_count += 1;
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+        assert_eq!(
+            publish_count, 2,
+            "two draft->published transitions must yield two publishes"
+        );
+
+        // Now reset to draft and test title-only edit racing with B's publish + prerelease toggle.
+        rg_db::ops::release_ops::update(
+            &db,
+            release_id,
+            None,
+            None,
+            Some(true),
+            Some(false),
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let title_edit = update_release_after_read(
+            &db,
+            release_id,
+            Some("Title only by A"),
+            None,
+            None,
+            None,
+            1,
+            false,
+            || async {
+                rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(false),
+                    Some(true),
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        match title_edit {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(!changes.published);
+                assert_eq!(
+                    changes.draft_changed, None,
+                    "title-only edit must not claim B's publish in audit"
+                );
+                assert_eq!(
+                    changes.prerelease_changed, None,
+                    "title-only edit must not claim B's prerelease toggle in audit"
+                );
+                assert!(!changes.release.is_draft);
+                assert!(changes.release.is_prerelease);
+                assert_eq!(changes.release.title, "Title only by A");
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+    }
 }
 
 /// Guards for the download-path resolver — the release-asset half of the

@@ -8302,6 +8302,80 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         }
         other => panic!("expected Updated(_, true), got {other:?}"),
     }
+    // Round 2 #2: two concurrent publish attempts on the same draft serialize
+    // under the row lock (across PostgreSQL READ COMMITTED, MySQL, MariaDB,
+    // and SQLite) so exactly one reports `published == true` and
+    // `draft_changed == Some(false)` while the other sees `published == false`.
+    let (draft_for_race, _) = rg_db::ops::release_ops::update(
+        &db,
+        release.id,
+        None,
+        None,
+        Some(true),
+        None,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("unpublish for concurrent lock race")
+    .expect("smoke-test release still exists");
+    assert!(draft_for_race.is_draft);
+
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let db_a = db.clone();
+    let db_b = db.clone();
+    let rel_id = release.id;
+    let task_a = tokio::spawn(async move {
+        rg_db::ops::release_ops::update_guarded_checked(
+            &db_a,
+            rel_id,
+            Some("Race winner".to_string()),
+            None,
+            Some(false),
+            None,
+            chrono::Utc::now(),
+            true,
+            move |_tx, _current| {
+                Box::pin(async move {
+                    let _ = locked_tx.send(());
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    Ok(())
+                })
+            },
+        )
+        .await
+    });
+    locked_rx.await.expect("task A acquired lock");
+    let task_b = tokio::spawn(async move {
+        rg_db::ops::release_ops::update_guarded(
+            &db_b,
+            rel_id,
+            Some("Race follower".to_string()),
+            None,
+            Some(false),
+            None,
+            chrono::Utc::now(),
+            true,
+        )
+        .await
+    });
+    let out_a = task_a.await.expect("join A").expect("guarded publish A");
+    let out_b = task_b.await.expect("join B").expect("guarded publish B");
+    match (out_a, out_b) {
+        (
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec_a),
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec_b),
+        ) => {
+            assert!(
+                rec_a.published && rec_a.draft_changed == Some(false),
+                "holder of row lock must claim the single publish: {rec_a:?}"
+            );
+            assert!(
+                !rec_b.published && rec_b.draft_changed.is_none(),
+                "second concurrent publisher must wait on lock and observe published=false: {rec_b:?}"
+            );
+        }
+        other => panic!("expected two Updated outcomes, got {other:?}"),
+    }
     assert!(rg_db::ops::release_ops::delete_by_id(&db, release.id)
         .await
         .expect("delete smoke-test release"));
