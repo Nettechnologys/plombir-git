@@ -46,8 +46,13 @@ fn unusable(directory: &Path, error: &io::Error) -> anyhow::Error {
     crate::platform::fs::path_error("repository directory", directory, error, hint)
 }
 
+fn being_moved() -> crate::error::TryAgain {
+    let message = "this repository is being renamed or moved right now; try again".to_string();
+    crate::error::TryAgain { message }
+}
+
 pub fn is_moving() -> anyhow::Error {
-    crate::error::try_again("this repository is being renamed or moved right now; try again")
+    being_moved().into()
 }
 
 /// Off the threads that serve requests: a volume can take its time to answer.
@@ -149,7 +154,19 @@ pub async fn hold_directory_of(
     repo_root: &Path,
     repo_id: i64,
 ) -> Result<HeldDirectory> {
-    follow_directory_of(None, db, repo_root, repo_id).await
+    let found = follow_directory_of(None, db, repo_root, repo_id).await?;
+    found.map_err(|missing| missing.said(repo_id))
+}
+
+/// [`hold_directory_of`], for whoever asks again and again: nothing is logged, and the
+/// error says what is not there.
+pub async fn look_for_directory_of(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+) -> Result<HeldDirectory> {
+    let found = follow_directory_of(None, db, repo_root, repo_id).await?;
+    found.map_err(|Missing(error)| error.context(being_moved()))
 }
 
 /// [`hold_directory_of`], for a request.
@@ -158,7 +175,20 @@ pub async fn hold_directory_of_for_request(
     repo_root: &Path,
     repo_id: i64,
 ) -> Result<HeldDirectory> {
-    follow_directory_of(Some(&PLACES_TO_WAIT), db, repo_root, repo_id).await
+    let found = follow_directory_of(Some(&PLACES_TO_WAIT), db, repo_root, repo_id).await?;
+    found.map_err(|missing| missing.said(repo_id))
+}
+
+/// Nobody moves the repository, and it is not where its row says: a rename or a deletion
+/// was cut off by the end of its server, and is undone or finished later.
+struct Missing(anyhow::Error);
+
+impl Missing {
+    fn said(self, repo_id: i64) -> anyhow::Error {
+        let Self(error) = self;
+        tracing::warn!(repo_id, "a repository is not where its row says: {error}");
+        is_moving()
+    }
 }
 
 async fn follow_directory_of(
@@ -166,7 +196,7 @@ async fn follow_directory_of(
     db: &DatabaseConnection,
     repo_root: &Path,
     repo_id: i64,
-) -> Result<HeldDirectory> {
+) -> Result<Result<HeldDirectory, Missing>> {
     let address = || super::service::current_address(db, repo_id);
     let mut now = address().await?;
     let mut at_rest = None;
@@ -184,7 +214,7 @@ async fn follow_directory_of(
         match held {
             Ok(held) => {
                 if let Some(held) = if_it_is_at(&directory, held).await? {
-                    return Ok(held);
+                    return Ok(Ok(held));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && at_rest.is_none() => {
@@ -194,12 +224,8 @@ async fn follow_directory_of(
                 });
                 now = address().await?;
             }
-            // Nobody moves it, and it is not there: a rename or a deletion was cut off by
-            // the end of its server, and is undone or finished later.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let missing = unusable(&directory, &error);
-                tracing::warn!(repo_id, "a repository is not where its row says: {missing}");
-                return Err(is_moving());
+                return Ok(Err(Missing(unusable(&directory, &error))));
             }
             Err(error) => return Err(unusable(&directory, &error)),
         }
