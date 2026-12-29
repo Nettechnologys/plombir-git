@@ -2792,7 +2792,7 @@
   "agent_runs": {
     "title": "代理运行",
     "run_by": "@{bot}，开始于 {date}",
-    "iteration_by": "@{bot}，第 {iteration} 轮，开始于 {date}",
+    "iteration_by": "@{bot}，第 {iteration} 次运行，开始于 {date}",
     "live_log": "实时日志",
     "log": "日志",
     "pull_request": "拉取请求 #{number}",

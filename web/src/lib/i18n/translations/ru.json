@@ -2792,7 +2792,7 @@
   "agent_runs": {
     "title": "Прогоны агента",
     "run_by": "@{bot}, запущен {date}",
-    "iteration_by": "@{bot}, раунд {iteration}, запущен {date}",
+    "iteration_by": "@{bot}, прогон {iteration}, запущен {date}",
     "live_log": "Живой лог",
     "log": "Лог",
     "pull_request": "Pull request #{number}",

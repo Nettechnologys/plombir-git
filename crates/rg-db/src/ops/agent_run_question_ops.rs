@@ -69,6 +69,16 @@ pub async fn asked_by_run(db: &impl ConnectionTrait, run_id: i64) -> Result<Opti
         .context("db: find what an agent run asked")
 }
 
+/// What each of the runs `run_ids` has asked.
+pub async fn asked_by_runs(db: &impl ConnectionTrait, run_ids: &[i64]) -> Result<Vec<Question>> {
+    QuestionEntity::find()
+        .filter(Column::RunId.is_in(run_ids.iter().copied()))
+        .filter(Column::Posted.is_not_null())
+        .all(db)
+        .await
+        .context("db: find what agent runs asked")
+}
+
 pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<Question>> {
     QuestionEntity::find_by_id(id)
         .one(db)
@@ -76,21 +86,23 @@ pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<Que
         .context("db: find the question of an agent run by id")
 }
 
-/// `question_id` was asked: `comment` shows it.
+/// `question_id` was asked: `comment` shows it. `false` when it is not there to be asked
+/// any more, and then nobody may see `comment` either.
 pub async fn shown_as(
     db: &impl ConnectionTrait,
     question_id: i64,
     comment: &issue_comment::Model,
-) -> Result<()> {
-    QuestionEntity::update_many()
+) -> Result<bool> {
+    let shown = QuestionEntity::update_many()
         .col_expr(Column::CommentId, sea_query::Expr::value(comment.id))
         .col_expr(
             Column::Posted,
             sea_query::Expr::value(comment.body.as_str()),
         )
         .filter(Column::Id.eq(question_id))
+        .filter(Column::Posted.is_null())
         .exec(db)
         .await
         .context("db: point an agent's question at its comment")?;
-    Ok(())
+    Ok(shown.rows_affected == 1)
 }

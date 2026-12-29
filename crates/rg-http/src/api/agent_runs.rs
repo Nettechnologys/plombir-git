@@ -17,6 +17,8 @@
 //! repository. `can_cancel` is that answer for the reader, so the page shows
 //! the button to exactly the people the route lets through.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -126,68 +128,87 @@ async fn describe(
         .collect();
     account_ids.sort_unstable();
     account_ids.dedup();
-    let accounts: std::collections::HashMap<i64, String> =
+    let accounts: HashMap<i64, rg_db::entities::user::Model> =
         rg_db::ops::user_ops::find_by_ids(db, &account_ids)
             .await
             .map_err(AppError::from)?
             .into_iter()
-            .map(|user| (user.id, user.username))
+            .map(|user| (user.id, user))
             .collect();
-    let now = chrono::Utc::now();
-    let mut described = Vec::with_capacity(runs.len());
-    for run in runs {
-        let issue_number = match run.issue_id {
-            Some(id) => rg_db::ops::issue_ops::find_by_id(db, id)
-                .await
-                .map_err(AppError::from)?
-                .map(|issue| issue.number),
-            None => None,
-        };
-        let pull_request_number = match run.pull_request_id.or(run.result_pull_request_id) {
-            Some(id) => rg_db::ops::pull_request_ops::find_by_id(db, id)
-                .await
-                .map_err(AppError::from)?
-                .map(|pr| pr.number),
-            None => None,
-        };
-        let pipeline_id = rg_db::ops::agent_run_ops::attempts_of_run(db, run.id)
+    let name_of = |id: i64| accounts.get(&id).map(|user| user.username.clone());
+    let mut issue_ids: Vec<i64> = runs.iter().filter_map(|run| run.issue_id).collect();
+    issue_ids.sort_unstable();
+    issue_ids.dedup();
+    let issues: HashMap<i64, rg_db::entities::issue::Model> =
+        rg_db::ops::issue_ops::find_by_ids(db, &issue_ids)
             .await
             .map_err(AppError::from)?
             .into_iter()
-            .last()
-            .and_then(|attempt| attempt.pipeline_id);
+            .map(|issue| (issue.id, issue))
+            .collect();
+    let pull_request_of =
+        |run: &agent_run::Model| run.pull_request_id.or(run.result_pull_request_id);
+    let pull_request_ids: Vec<i64> = runs.iter().filter_map(pull_request_of).collect();
+    let pull_requests: HashMap<i64, i64> =
+        rg_db::ops::pull_request_ops::numbers_by_ids(db, &pull_request_ids)
+            .await
+            .map_err(AppError::from)?
+            .into_iter()
+            .map(|((_, id), number)| (id, number))
+            .collect();
+    let run_ids: Vec<i64> = runs.iter().map(|run| run.id).collect();
+    let pipelines = rg_db::ops::agent_run_ops::last_pipelines_of_runs(db, &run_ids)
+        .await
+        .map_err(AppError::from)?;
+    let questions = rg_core::agent::question::asked_by(db, &runs, &issues)
+        .await
+        .map_err(AppError::from)?;
+    let canceller = match viewer {
+        Some(viewer) if runs.iter().any(|run| run.active == Some(true)) => {
+            let cancels = rg_core::agent::run::cancels_runs(db, viewer)
+                .await
+                .map_err(AppError::from)?;
+            cancels.then_some(viewer)
+        }
+        _ => None,
+    };
+    let now = chrono::Utc::now();
+    let mut described = Vec::with_capacity(runs.len());
+    for run in runs {
+        let issue_number = run
+            .issue_id
+            .and_then(|id| issues.get(&id))
+            .map(|issue| issue.number);
+        let pull_request_number =
+            pull_request_of(&run).and_then(|id| pull_requests.get(&id).copied());
+        let pipeline_id = pipelines.get(&run.id).copied();
         let active = run.active == Some(true);
-        let can_cancel = match (viewer, active, admin_of(run.repository_id)) {
+        let can_cancel = match (canceller, active, admin_of(run.repository_id)) {
             (Some(viewer), true, Some(repo_admin)) => {
-                rg_core::agent::run::may_cancel(db, &run, viewer, repo_admin)
-                    .await
-                    .map_err(AppError::from)?
+                let bot = accounts.get(&run.bot_id);
+                rg_core::agent::run::is_theirs_to_cancel(&run, bot, viewer, repo_admin)
             }
             _ => false,
         };
-        let question = rg_core::agent::question::asked_by(db, &run)
-            .await
-            .map_err(AppError::from)?
-            .map(|asked| {
-                let page = repositories
-                    .get(&run.repository_id)
-                    .and_then(|full_name| full_name.split_once('/'))
-                    .zip(issue_number.zip(asked.comment_id));
-                AgentRunQuestion {
-                    comment_id: asked.comment_id,
-                    url: page.and_then(|((owner, name), (issue, comment))| {
-                        crate::html_url::Links::new(state, owner, name)
-                            .issue_comment(issue, comment)
-                    }),
-                    waiting: asked.is_waiting,
-                }
-            });
+        let question = questions.get(&run.id).map(|asked| {
+            let page = repositories
+                .get(&run.repository_id)
+                .and_then(|full_name| full_name.split_once('/'))
+                .zip(issue_number.zip(asked.comment_id));
+            AgentRunQuestion {
+                comment_id: asked.comment_id,
+                url: page.and_then(|((owner, name), (issue, comment))| {
+                    crate::html_url::Links::new(state, owner, name).issue_comment(issue, comment)
+                }),
+                waiting: asked.is_waiting,
+            }
+        });
         let duration_secs = (run.finished_at.unwrap_or(now) - run.created_at)
             .num_seconds()
             .max(0);
         described.push(AgentRunResponse {
             id: run.id,
-            bot: accounts.get(&run.bot_id).cloned(),
+            bot: name_of(run.bot_id),
             repository: repositories.get(&run.repository_id).cloned(),
             status: run.status,
             active,
@@ -197,7 +218,7 @@ async fn describe(
             pipeline_id,
             failure_reason: run.failure_reason,
             question,
-            triggered_by: accounts.get(&run.triggered_by).cloned(),
+            triggered_by: name_of(run.triggered_by),
             created_at: run.created_at,
             finished_at: run.finished_at,
             duration_secs,
@@ -292,7 +313,15 @@ pub async fn ask_question(
     RepoAuthRead { repo, .. }: RepoAuthRead,
     Json(request): Json<AskQuestionRequest>,
 ) -> Response {
-    match rg_core::agent::question::ask(&state.db_pools(), repo.id, number, &request.body).await {
+    match rg_core::agent::question::ask(
+        &state.db_pools(),
+        repo.id,
+        number,
+        &request.body,
+        &state.encryption_key,
+    )
+    .await
+    {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({

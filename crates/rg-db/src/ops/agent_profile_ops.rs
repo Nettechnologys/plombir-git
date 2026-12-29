@@ -7,7 +7,7 @@ use crate::entities::agent_profile::{self, Entity as ProfileEntity, Model as Age
 use crate::entities::agent_profile_repository;
 
 /// The profile of bot `bot_id`, if it has one.
-pub async fn find_by_bot(db: &DatabaseConnection, bot_id: i64) -> Result<Option<AgentProfile>> {
+pub async fn find_by_bot(db: &impl ConnectionTrait, bot_id: i64) -> Result<Option<AgentProfile>> {
     ProfileEntity::find()
         .filter(agent_profile::Column::BotId.eq(bot_id))
         .one(db)

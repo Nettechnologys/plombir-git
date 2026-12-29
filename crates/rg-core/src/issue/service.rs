@@ -888,7 +888,7 @@ pub async fn add_comment(
     let issue = get_issue(db, repo_id, issue_number).await?;
 
     let comment = issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?;
-    announce_comment(&pools, &issue, &comment).await;
+    announce_comment(&pools, &issue, &comment, None).await;
     Ok(comment)
 }
 
@@ -914,8 +914,17 @@ pub(crate) fn comment_row(
     }
 }
 
-/// Tell the webhooks and the people on `issue` of `comment`, which has committed.
-pub(crate) async fn announce_comment(pools: &crate::db::Db, issue: &Issue, comment: &Comment) {
+/// Tell the webhooks and the people on `issue` of `comment`, which has committed. With
+/// `asks`, it is a question of an agent to that account: the names in it are text the
+/// agent may have read somewhere, and nobody is told or made to follow the issue for them.
+pub(crate) async fn announce_comment(
+    pools: &crate::db::Db,
+    issue: &Issue,
+    comment: &Comment,
+    asks: Option<i64>,
+) {
+    use crate::notification::thread::{Reason, ThreadEvent};
+
     let author_id = comment.author_id;
     let issue_payload = serde_json::json!({
         "id": issue.id,
@@ -940,17 +949,14 @@ pub(crate) async fn announce_comment(pools: &crate::db::Db, issue: &Issue, comme
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.comment webhook");
     }
 
-    crate::notification::thread::spawn(
-        pools,
-        crate::notification::thread::ThreadEvent::new(
-            issue_subject(issue),
-            Some(author_id),
-            "commented",
-        )
-        .mentions_in(comment.body.clone())
+    let event = ThreadEvent::new(issue_subject(issue), Some(author_id), "commented")
         .to_subscribers()
-        .actor_subscribes("commented"),
-    );
+        .actor_subscribes("commented");
+    let event = match asks {
+        Some(asked) => event.to(asked, Reason::Mention),
+        None => event.mentions_in(comment.body.clone()),
+    };
+    crate::notification::thread::spawn(pools, event);
 }
 
 /// List comments for an issue — all of them, or the page `page` names as

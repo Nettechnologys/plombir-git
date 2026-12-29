@@ -25,11 +25,15 @@
 //! to obey; that a person has read and answered it is what lets it in at all, and one
 //! that was edited or deleted since is left out.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
 use rg_db::entities::{agent_run, agent_run_question, issue, issue_comment};
-use rg_db::ops::{administration_ops, agent_run_ops, agent_run_question_ops, issue_ops};
+use rg_db::ops::{
+    administration_ops, agent_profile_ops, agent_run_ops, agent_run_question_ops, issue_ops,
+};
 
 use super::iteration::{mentions, said_out_loud};
 use super::profile;
@@ -53,12 +57,14 @@ pub(crate) const READ_AS_DATA: &str =
 // ── Asking ─────────────────────────────────────────────────────────────────
 
 /// Keep `question` as what the agent run of the request asks on issue `number` of
-/// repository `repo_id` once it ends. The last one counts.
+/// repository `repo_id` once it ends. The last one counts. The bot's model key, which the
+/// job of the run holds, is masked in it as it is in the job's log.
 pub async fn ask(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     number: i64,
     question: &str,
+    encryption_key: &str,
 ) -> Result<()> {
     let pools = db.owned();
     let read = pools.read();
@@ -85,6 +91,19 @@ pub async fn ask(
              request",
         ));
     }
+    let sealed = agent_profile_ops::find_by_bot(read, run.bot_id)
+        .await?
+        .and_then(|profile| profile.model_key_encrypted);
+    let secrets = match sealed {
+        Some(sealed) => {
+            let key = crate::auth::encryption::derive_key(encryption_key);
+            let model_key = crate::auth::encryption::decrypt(&sealed, &key)
+                .context("unseal the bot's model key to mask it")?;
+            vec![model_key]
+        }
+        None => Vec::new(),
+    };
+    let question = &crate::auth::encryption::mask_values(question, &secrets);
     let write = pools.write();
     rg_db::contention::retry_transaction("keep the question of an agent run", || async move {
         let txn = write
@@ -131,7 +150,8 @@ pub(super) enum Asking {
 /// the bot that names whoever started the run.
 ///
 /// The repository is taken first, then the issue, and the run after them, which is the
-/// order of an edit of the issue that stops the run.
+/// order of an edit of the issue that stops the run. The run is held before it is ended:
+/// it may be recording a pull request at this moment, and then it asks nothing.
 pub(super) async fn end_asking(
     pools: &crate::db::Db,
     run: &agent_run::Model,
@@ -174,10 +194,15 @@ pub(super) async fn end_asking(
             ),
         )
         .await?;
+        let asks = agent_run_ops::lock_run(&txn, run.id)
+            .await?
+            .is_some_and(|run| run.active == Some(true) && run.result_pull_request_id.is_none());
+        if !asks || !agent_run_question_ops::shown_as(&txn, question.id, &comment).await? {
+            return Ok(Asking::Overtaken);
+        }
         let Some(ended) = run::end_run_in(&txn, run.id, ASKED, "asked a question").await? else {
             return Ok(Asking::Overtaken);
         };
-        agent_run_question_ops::shown_as(&txn, question.id, &comment).await?;
         txn.commit()
             .await
             .context("db: commit an agent run that asked")?;
@@ -221,18 +246,38 @@ pub(super) struct Waiting {
     answers: i64,
 }
 
+/// What the last run of a bot on an issue leaves to be answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftOpen {
+    Nothing,
+    /// What the run itself asked.
+    ItsQuestion,
+    /// This question, which the run went on from without doing its work.
+    Question(i64),
+}
+
+fn left_open(last: &agent_run::Model) -> LeftOpen {
+    match (last.status.as_str(), last.answers_question_id) {
+        (ASKED, _) => LeftOpen::ItsQuestion,
+        ("failed" | "timed_out" | "cancelled", Some(question)) => LeftOpen::Question(question),
+        _ => LeftOpen::Nothing,
+    }
+}
+
 /// Where bot `bot_id` is on `issue`, an open one that is assigned to it.
 ///
-/// Its last run there decides. One that asked waits for an answer; one that an answer
-/// started and that did not do its work leaves the question to be answered again. A new
-/// assignment starts a run that goes on from nothing, and ends what was before it.
+/// Its last run there decides, and a round on a pull request that came of the issue is
+/// none: it neither asks nor answers here. One that asked waits for an answer; one that
+/// an answer started and that did not do its work leaves the question to be answered
+/// again. A new assignment starts a run that goes on from nothing, and ends what was
+/// before it.
 pub(super) async fn standing(
     db: &impl ConnectionTrait,
     issue: &issue::Model,
     bot_id: i64,
 ) -> Result<Standing> {
     let mut runs = agent_run_ops::runs_of_issue(db, issue.id).await?;
-    runs.retain(|run| run.bot_id == bot_id);
+    runs.retain(|run| run.bot_id == bot_id && run.pull_request_id.is_none());
     let Some(last) = runs.first() else {
         return Ok(Standing::Nothing);
     };
@@ -241,12 +286,10 @@ pub(super) async fn standing(
             answer: last.answer_comment_id,
         });
     }
-    let question = match (last.status.as_str(), last.answers_question_id) {
-        (ASKED, _) => agent_run_question_ops::asked_by_run(db, last.id).await?,
-        ("failed" | "timed_out" | "cancelled", Some(question)) => {
-            agent_run_question_ops::find_by_id(db, question).await?
-        }
-        _ => return Ok(Standing::Nothing),
+    let question = match left_open(last) {
+        LeftOpen::ItsQuestion => agent_run_question_ops::asked_by_run(db, last.id).await?,
+        LeftOpen::Question(question) => agent_run_question_ops::find_by_id(db, question).await?,
+        LeftOpen::Nothing => return Ok(Standing::Nothing),
     };
     let Some(question) = question else {
         return Ok(Standing::Withdrawn);
@@ -342,32 +385,73 @@ pub struct AskedQuestion {
     pub is_waiting: bool,
 }
 
-/// What `run` asked, if that is how it ended.
+/// What those of `runs` asked that ended so, by the run. `issues` has the issues of the
+/// runs. As many queries for a hundred runs as for one.
 pub async fn asked_by(
     db: &sea_orm::DatabaseConnection,
-    run: &agent_run::Model,
-) -> Result<Option<AskedQuestion>> {
-    if run.status != ASKED {
-        return Ok(None);
+    runs: &[agent_run::Model],
+    issues: &HashMap<i64, issue::Model>,
+) -> Result<HashMap<i64, AskedQuestion>> {
+    let asked: HashMap<i64, &agent_run::Model> = runs
+        .iter()
+        .filter(|run| run.status == ASKED)
+        .map(|run| (run.id, run))
+        .collect();
+    if asked.is_empty() {
+        return Ok(HashMap::new());
     }
-    let Some(question) = agent_run_question_ops::asked_by_run(db, run.id).await? else {
-        return Ok(None);
-    };
-    let issue = match run.issue_id {
-        Some(id) => issue_ops::find_by_id(db, id).await?,
-        None => None,
-    };
-    let is_waiting = match issue {
-        Some(issue) if issue.state == "open" && issue.assignee_id == Some(run.bot_id) => {
-            matches!(standing(db, &issue, run.bot_id).await?,
-                Standing::Waiting(waiting) if waiting.question.id == question.id)
-        }
-        _ => false,
-    };
-    Ok(Some(AskedQuestion {
-        comment_id: question.comment_id,
-        is_waiting,
-    }))
+    let ids: Vec<i64> = asked.keys().copied().collect();
+    let questions = agent_run_question_ops::asked_by_runs(db, &ids).await?;
+    let ids: Vec<i64> = questions
+        .iter()
+        .filter_map(|asked| asked.comment_id)
+        .collect();
+    let comments: HashMap<i64, issue_comment::Model> =
+        rg_db::ops::issue_comment_ops::find_by_ids(db, &ids)
+            .await?
+            .into_iter()
+            .map(|comment| (comment.id, comment))
+            .collect();
+    let mut ids: Vec<i64> = asked.values().filter_map(|run| run.issue_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let last: HashMap<(Option<i64>, i64), agent_run::Model> =
+        agent_run_ops::last_runs_on_issues(db, &ids)
+            .await?
+            .into_iter()
+            .map(|run| ((run.issue_id, run.bot_id), run))
+            .collect();
+
+    let mut described = HashMap::new();
+    for question in questions {
+        let run = asked[&question.run_id];
+        let issue = run.issue_id.and_then(|id| issues.get(&id));
+        let is_shown = question
+            .comment_id
+            .and_then(|id| comments.get(&id))
+            .is_some_and(|comment| shows(comment, &question));
+        let is_open = match last
+            .get(&(run.issue_id, run.bot_id))
+            .map(|last| (last, left_open(last)))
+        {
+            Some((last, LeftOpen::ItsQuestion)) => last.id == run.id,
+            Some((_, LeftOpen::Question(open))) => open == question.id,
+            Some((_, LeftOpen::Nothing)) | None => false,
+        };
+        let is_waiting = is_shown
+            && is_open
+            && issue.is_some_and(|issue| {
+                issue.state == "open" && issue.assignee_id == Some(run.bot_id)
+            });
+        described.insert(
+            run.id,
+            AskedQuestion {
+                comment_id: question.comment_id,
+                is_waiting,
+            },
+        );
+    }
+    Ok(described)
 }
 
 // ── Answering ──────────────────────────────────────────────────────────────
@@ -560,7 +644,15 @@ async fn try_after_issue_comment(
                 return Ok(Reserved::NotAsked);
             };
             match self::standing(&txn, &issue, bot_id).await? {
-                Standing::Waiting(waiting) if waiting.question.id == question_id => {}
+                Standing::Waiting(waiting) if waiting.question.id == question_id => {
+                    // Another answer may have been used up since, and the limit lowered.
+                    let limit = agent_profile_ops::find_by_bot(&txn, bot_id)
+                        .await?
+                        .map_or(0, |profile| profile.max_iterations);
+                    if waiting.answers >= limit {
+                        return Ok(Reserved::Decided(Reservation::Refused(answer_limit(limit))));
+                    }
+                }
                 // This very answer, whose commit went through and did not say so.
                 Standing::AtWork { answer } if answer == Some(comment.id) => {}
                 Standing::AtWork { .. } => {

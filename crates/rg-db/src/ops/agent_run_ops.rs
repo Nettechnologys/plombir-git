@@ -371,6 +371,49 @@ pub async fn runs_of_issue(db: &impl ConnectionTrait, issue_id: i64) -> Result<V
         .context("db: list the agent runs of an issue")
 }
 
+/// The last run of each bot on each of the issues `issue_ids`, rounds on a pull request
+/// left out.
+pub async fn last_runs_on_issues(
+    db: &impl ConnectionTrait,
+    issue_ids: &[i64],
+) -> Result<Vec<AgentRun>> {
+    let mut last = sea_query::Query::select();
+    last.expr(agent_run::Column::Id.max())
+        .from(agent_run::Entity)
+        .and_where(agent_run::Column::IssueId.is_in(issue_ids.iter().copied()))
+        .and_where(agent_run::Column::PullRequestId.is_null())
+        .group_by_col(agent_run::Column::IssueId)
+        .group_by_col(agent_run::Column::BotId);
+    RunEntity::find()
+        .filter(agent_run::Column::Id.in_subquery(last))
+        .all(db)
+        .await
+        .context("db: find the last agent runs on issues")
+}
+
+/// The pipeline of the last attempt of each of the runs `run_ids`, where it has one.
+pub async fn last_pipelines_of_runs(
+    db: &impl ConnectionTrait,
+    run_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, i64>> {
+    use crate::entities::agent_run_attempt::Column;
+    let attempts: Vec<(i64, Option<i64>)> = AttemptEntity::find()
+        .select_only()
+        .column(Column::RunId)
+        .column(Column::PipelineId)
+        .filter(Column::RunId.is_in(run_ids.iter().copied()))
+        .order_by_asc(Column::Attempt)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the pipelines of agent runs")?;
+    let last: std::collections::HashMap<i64, Option<i64>> = attempts.into_iter().collect();
+    Ok(last
+        .into_iter()
+        .filter_map(|(run_id, pipeline_id)| Some((run_id, pipeline_id?)))
+        .collect())
+}
+
 /// The newest `limit` runs of `bot_id`, in any repository, newest first.
 pub async fn recent_runs_of_bot(
     db: &impl ConnectionTrait,

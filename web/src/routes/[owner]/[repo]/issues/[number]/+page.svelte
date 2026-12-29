@@ -915,6 +915,7 @@
     background: var(--bg-secondary);
   }
   .agent-run-status.status-succeeded { color: var(--success-text); }
+  .agent-run-status.status-asked { color: var(--warning-text); }
   .agent-run-status.status-failed,
   .agent-run-status.status-timed_out { color: var(--danger-text); }
   .agent-run-who { color: var(--text-secondary); }

@@ -2792,7 +2792,7 @@
   "agent_runs": {
     "title": "Agent runs",
     "run_by": "@{bot}, started {date}",
-    "iteration_by": "@{bot}, round {iteration}, started {date}",
+    "iteration_by": "@{bot}, run {iteration}, started {date}",
     "live_log": "Live log",
     "log": "Log",
     "pull_request": "Pull request #{number}",

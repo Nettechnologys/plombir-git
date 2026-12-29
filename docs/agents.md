@@ -337,6 +337,9 @@ Its task holds the issue, the question and your answer.
 > just as they can by taking the bot off the issue and assigning it again. The same
 > checks and the same limit of runs a day hold for both.
 
+- Names in the text of a question notify nobody. The person it is addressed to is told,
+  and so are those who follow the issue, as of any comment. The bot's model key is masked
+  in a question, as it is in the job's log.
 - Without an open question a mention on the issue starts nothing, and the bot says
   nothing. Neither does the mention of somebody without write access, or of a bot.
 - While the bot is at work a mention starts nothing, and the bot says so. Of two answers
@@ -348,6 +351,9 @@ Its task holds the issue, the question and your answer.
   when it is mentioned. Closing the issue or giving it to somebody else ends the wait too.
   Assigning the bot again starts it from the beginning, without the earlier questions.
 - An issue closed during the run gets no question: the run ends as failed and says why.
+- A round of review on a pull request of the same issue leaves its question as it is.
+- The next run reads at most 8192 characters of a question and 12288 of an answer. Where
+  its task cuts them short, it says so.
 - Answers start at most as many runs on one issue as the profile allows rounds on one
   pull request (5 unless you change it). Those that failed count, and a new assignment
   does not reset the count. The two are counted apart.

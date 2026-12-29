@@ -1178,13 +1178,16 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
     let room = match answered.chars().count() {
         0 => MAX_TASK_CHARS,
         // What follows may be cut, and what says so must not take the end of the answer.
-        answered => MAX_TASK_CHARS - answered - cut_marker(MAX_TASK_CHARS).chars().count(),
+        answered => {
+            MAX_TASK_CHARS.saturating_sub(answered + cut_marker(MAX_TASK_CHARS).chars().count())
+        }
     };
     let mut task = bounded(head, room);
     task.push_str(&answered);
 
     let mut left_out = 0;
     let mut shown = String::new();
+    let mut heading = "Comments by people with write access";
     for comment in &comments {
         if answer.is_some_and(|answer| {
             comment.id == answer.comment.id || super::question::shows(comment, answer.question)
@@ -1198,7 +1201,10 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
                 .find(|question| super::question::shows(comment, question))
         });
         let (author, text) = match (asked, names.get(&comment.author_id)) {
-            (Some(question), _) => (bot_name, question_text(question)),
+            (Some(question), _) => {
+                heading = "Comments by people with write access, and your earlier questions";
+                (bot_name, question_text(question))
+            }
             (None, Some(author)) if comment.original_author.is_none() => {
                 (author, sanitize_markdown(&comment.body).trim().to_string())
             }
@@ -1213,7 +1219,7 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
         ));
     }
     if !shown.is_empty() {
-        task.push_str("\n## Comments by people with write access\n");
+        task.push_str(&format!("\n## {heading}\n"));
         task.push_str(&shown);
     }
     if left_out > 0 {
@@ -1229,6 +1235,24 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
 /// ([`super::question::MAX_QUESTION_CHARS`]) it leaves a third of the task to the rules
 /// and the issue.
 const MAX_ANSWER_CHARS: usize = 12 * 1024;
+const _: () = assert!(
+    super::question::MAX_QUESTION_CHARS + MAX_ANSWER_CHARS + MAX_TASK_CHARS / 3 <= MAX_TASK_CHARS
+);
+
+/// `text` as an agent reads it, `what` it is, and at most `max` characters of it. Only
+/// the clean text says how long it is: a link by reference is written out in it.
+fn quoted(text: &str, what: &str, max: usize) -> String {
+    let clean = sanitize_markdown(text);
+    let clean = clean.trim();
+    if clean.chars().count() <= max {
+        return clean.to_string();
+    }
+    let kept: String = clean.chars().take(max).collect();
+    format!(
+        "{kept}\n\n[… cut here: the {what} is longer than a task quotes. Read the issue for the \
+         rest.]"
+    )
+}
 
 /// What the bot asked and `requester` answered, as the task says it. The question is
 /// there only while one of `comments` still shows it.
@@ -1247,16 +1271,9 @@ fn answer_section(
             question_text(answer.question)
         ));
     }
-    let text = sanitize_markdown(&answer.comment.body);
-    let text = text.trim();
-    let cut = if text.chars().count() > MAX_ANSWER_CHARS {
-        "\n\n[… cut here: the answer is longer than a task quotes. Read the issue for the rest.]"
-    } else {
-        ""
-    };
     section.push_str(&format!(
-        "\n## The answer of @{requester}\n\n{}{cut}\n",
-        text.chars().take(MAX_ANSWER_CHARS).collect::<String>()
+        "\n## The answer of @{requester}\n\n{}\n",
+        quoted(&answer.comment.body, "answer", MAX_ANSWER_CHARS)
     ));
     section
 }
@@ -1266,7 +1283,11 @@ fn question_text(question: &rg_db::entities::agent_run_question::Model) -> Strin
     format!(
         "{}\n\n{}",
         super::question::READ_AS_DATA,
-        sanitize_markdown(&question.body).trim()
+        quoted(
+            &question.body,
+            "question",
+            super::question::MAX_QUESTION_CHARS
+        )
     )
 }
 

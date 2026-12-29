@@ -1570,25 +1570,34 @@ pub async fn may_cancel(
     actor_id: i64,
     repo_admin: bool,
 ) -> Result<bool> {
+    if !cancels_runs(db, actor_id).await? {
+        return Ok(false);
+    }
+    let bot = rg_db::ops::user_ops::find_by_id(db, run.bot_id).await?;
+    Ok(is_theirs_to_cancel(run, bot.as_ref(), actor_id, repo_admin))
+}
+
+/// Whether `actor_id` cancels any run at all: a person, and not with the token of a run.
+pub async fn cancels_runs(db: &DatabaseConnection, actor_id: i64) -> Result<bool> {
     let from_run_token = crate::auth::credential_context::current()
         .is_some_and(|credential| credential.agent_run_attempt_id.is_some());
     if from_run_token {
         return Ok(false);
     }
-    let Some(actor) = rg_db::ops::user_ops::find_by_id(db, actor_id).await? else {
-        return Ok(false);
-    };
-    if !actor.is_usable() || actor.is_bot() {
-        return Ok(false);
-    }
-    if run.triggered_by == actor_id {
-        return Ok(true);
-    }
-    let bot = rg_db::ops::user_ops::find_by_id(db, run.bot_id).await?;
-    if bot.and_then(|bot| bot.bot_owner_id) == Some(actor_id) {
-        return Ok(true);
-    }
-    Ok(repo_admin)
+    let actor = rg_db::ops::user_ops::find_by_id(db, actor_id).await?;
+    Ok(actor.is_some_and(|actor| actor.is_usable() && !actor.is_bot()))
+}
+
+/// Whether `run` of `bot` is one that `actor_id`, who [`cancels_runs`], may cancel.
+pub fn is_theirs_to_cancel(
+    run: &agent_run::Model,
+    bot: Option<&user::Model>,
+    actor_id: i64,
+    repo_admin: bool,
+) -> bool {
+    run.triggered_by == actor_id
+        || bot.and_then(|bot| bot.bot_owner_id) == Some(actor_id)
+        || repo_admin
 }
 
 /// The run whose attempt pipeline `pipeline_id` carries, if any.
@@ -1762,7 +1771,8 @@ async fn settle(
                 super::question::Asking::Asked(asked) => {
                     let (ended, issue, comment) = *asked;
                     tell_of_end(pools, ended, None).await;
-                    crate::issue::service::announce_comment(pools, &issue, &comment).await;
+                    let asked = Some(run.triggered_by);
+                    crate::issue::service::announce_comment(pools, &issue, &comment, asked).await;
                     return Ok(true);
                 }
                 // `recover` looks at the run again if it is still active.

@@ -29,6 +29,15 @@ pub async fn list_by_issue(db: &DatabaseConnection, issue_id: i64) -> Result<Vec
         .context("db: list issue comments")
 }
 
+/// The comments `ids`, those that are still there, in no order.
+pub async fn find_by_ids(db: &impl ConnectionTrait, ids: &[i64]) -> Result<Vec<Comment>> {
+    CommentEntity::find()
+        .filter(issue_comment::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+        .context("db: find issue comments by ids")
+}
+
 /// Every account that wrote a comment on `issue_id`, once each.
 pub async fn authors_of_issue(db: &DatabaseConnection, issue_id: i64) -> Result<Vec<i64>> {
     CommentEntity::find()
