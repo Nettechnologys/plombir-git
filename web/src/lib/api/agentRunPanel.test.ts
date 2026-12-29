@@ -182,9 +182,9 @@ describe('agent runs on the issue page', () => {
 		expect(gone.textContent?.trim()).toBe('Question deleted');
 	});
 
-	it('names an iteration by its round', async () => {
+	it('names a later run on the issue by its number', async () => {
 		agentRuns.forIssue.mockResolvedValue([run({ id: 12, iteration: 2, pull_request_number: 8 })]);
-		expect(runRow(await openIssue(), 12).textContent).toContain('round 2');
+		expect(runRow(await openIssue(), 12).textContent).toContain('run 2');
 	});
 
 	it('shows the run and the bot’s word on it as soon as the bot is assigned', async () => {
