@@ -5812,34 +5812,41 @@ mod tests {
         );
     }
 
-    /// Forwarding a step's output through a summary step (as composite and
+    /// Forwarding a step's outputs through a summary step (as composite and
     /// `pre` + `continue-on-error` JS actions do) releases the inner step's
-    /// output once no later step reads it, so a 700 KiB output does not double
-    /// count against the 1 MiB job budget. When a later step still reads the
-    /// inner step's output directly, both stay counted and the limit still bites.
+    /// outputs once no later step reads them, so 8 × 80 KiB (640 KiB, > half
+    /// of the 1 MiB budget, each under Linux's 128 KiB single-env limit) does
+    /// not double-count against the 1 MiB job budget. When a later step still
+    /// reads the inner step's outputs directly, both stay counted and the limit
+    /// still bites.
     #[tokio::test]
     async fn forwarded_step_outputs_do_not_double_count_against_job_budget() {
-        let produce = with_id(
-            step(
-                "Inner",
-                "head -c 700000 /dev/zero | tr '\\0' a | sed 's/^/big=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\"",
-            ),
-            "__step_inner",
-        );
-        let mut forward = with_id(
-            step(
-                "Outputs",
-                "printf 'big=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" >> \"$GITHUB_OUTPUT\"",
-            ),
-            "caller",
-        );
-        forward.env.insert(
-            "PLOMBIR_GIT_ACTION_OUTPUT_0".to_string(),
-            "${{ steps.__step_inner.outputs.big }}".to_string(),
-        );
+        let mut produce_lines = Vec::new();
+        let mut forward_lines = Vec::new();
+        let mut forward_env = BTreeMap::new();
+        let mut read_parts = Vec::new();
+        for i in 0..8 {
+            produce_lines.push(format!(
+                "head -c 80000 /dev/zero | tr '\\0' a | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\""
+            ));
+            forward_env.insert(
+                format!("PLOMBIR_GIT_ACTION_OUTPUT_{i}"),
+                format!("${{{{ steps.__step_inner.outputs.p{i} }}}}"),
+            );
+            forward_lines.push(format!(
+                "printf 'p{i}=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_{i}\" >> \"$GITHUB_OUTPUT\""
+            ));
+            read_parts.push(format!("${{{{ steps.caller.outputs.p{i} }}}}"));
+        }
+        let produce = with_id(step("Inner", &produce_lines.join("\n")), "__step_inner");
+        let mut forward = with_id(step("Outputs", &forward_lines.join("\n")), "caller");
+        forward.env = forward_env;
         let check = step(
             "Read",
-            "printf '%s' \"${{ steps.caller.outputs.big }}\" | wc -c",
+            &format!(
+                "n=$(printf '%s' \"{}\" | wc -c | tr -d ' '); echo \"total=$n\"",
+                read_parts.join("")
+            ),
         );
 
         let (ok, _root) = run_with(
@@ -5850,13 +5857,17 @@ mod tests {
         )
         .await;
         assert_eq!(ok.exit_code, 0, "{}", ok.log);
-        assert!(ok.steps[2].log.contains("700000"), "{}", ok.steps[2].log);
+        assert!(
+            ok.steps[2].log.contains("total=640000"),
+            "{}",
+            ok.steps[2].log
+        );
 
-        // If a later step still reads `__step_inner.outputs.big`, its bytes stay
-        // live alongside `caller.outputs.big` -> 1.4 MiB > 1 MiB must fail.
+        // If a later step still reads `__step_inner.outputs.p0`, its 640 KiB stay
+        // live alongside `caller.outputs.*` -> 1.28 MiB > 1 MiB must fail.
         let still_reads_inner = step(
             "ReadBoth",
-            "printf '%s%s' \"${{ steps.__step_inner.outputs.big }}\" \"${{ steps.caller.outputs.big }}\" | wc -c",
+            "printf '%s%s' \"${{ steps.__step_inner.outputs.p0 }}\" \"${{ steps.caller.outputs.p0 }}\" | wc -c",
         );
         let (over, _root) = run_with(
             &[produce, forward, still_reads_inner],
@@ -5868,9 +5879,7 @@ mod tests {
         assert_ne!(over.exit_code, 0, "{}", over.log);
         assert_eq!(over.steps[1].outcome, StepOutcome::Failure);
         assert!(
-            over.steps[1]
-                .log
-                .contains("$GITHUB_OUTPUT `big` takes the job's outputs past"),
+            over.steps[1].log.contains("takes the job's outputs past"),
             "{}",
             over.steps[1].log
         );

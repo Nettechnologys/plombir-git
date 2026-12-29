@@ -25644,9 +25644,11 @@ runs:
 runs:
   using: composite
   steps:
-    - shell: sh
+    - name: Run recovery
+      shell: sh
       run: echo \"recovery-ran-${{ matrix.target }}\"
-    - shell: sh
+    - name: Inner failure handler
+      shell: sh
       if: failure()
       run: echo \"inner-failure-should-not-run\"
 ";
@@ -25688,18 +25690,19 @@ jobs:
         assert_eq!(jobs.len(), 2);
         let mut saw_a = false;
         let mut saw_b = false;
+        let has_line = |log: &str, expected: &str| log.lines().any(|line| line == expected);
         for job in jobs {
             let text = job.log.unwrap_or_default();
             if job.name.contains("a") {
                 saw_a = true;
                 assert_eq!(job.status, "failed", "{text}");
-                assert!(text.contains("recovery-ran-a"), "{text}");
-                assert!(!text.contains("inner-failure-should-not-run"), "{text}");
+                assert!(has_line(&text, "recovery-ran-a"), "{text}");
+                assert!(!has_line(&text, "inner-failure-should-not-run"), "{text}");
             } else {
                 saw_b = true;
                 assert_eq!(job.status, "success", "{text}");
-                assert!(text.contains("ok-b"), "{text}");
-                assert!(!text.contains("recovery-ran-b"), "{text}");
+                assert!(has_line(&text, "ok-b"), "{text}");
+                assert!(!has_line(&text, "recovery-ran-b"), "{text}");
             }
         }
         assert!(saw_a && saw_b);
@@ -25874,8 +25877,9 @@ runs:
         assert!(run2.log.contains("pre-always-ran"), "{}", run2.log);
         assert!(run2.log.contains("main-always-ran"), "{}", run2.log);
 
-        // Case 3 (#4.5): 700 KiB undeclared output forwarded through `Outputs of ...`
-        // under `pre` + `continue-on-error: true` fits within the 1 MiB budget.
+        // Case 3 (#4.5): 8 × 80 KiB (640 KiB, > half of 1 MiB) undeclared outputs
+        // forwarded through `Outputs of ...` under `pre` + `continue-on-error: true`
+        // fit within the 1 MiB budget without double-counting.
         let manifest3 = "\
 runs:
   using: node20
@@ -25883,14 +25887,21 @@ runs:
   main: main.js
 ";
         std::fs::write(action_dir.join("pre.js"), "echo pre-ok\n").unwrap();
-        std::fs::write(
-            action_dir.join("main.js"),
-            "head -c 700000 /dev/zero | tr '\\0' x | sed 's/^/big=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\"\n",
-        )
-        .unwrap();
+        let mut main_script = String::new();
+        let mut check_parts = Vec::new();
+        for i in 0..8 {
+            main_script.push_str(&format!(
+                "head -c 80000 /dev/zero | tr '\\0' x | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\"\n"
+            ));
+            check_parts.push(format!("${{{{ steps.js.outputs.p{i} }}}}"));
+        }
+        std::fs::write(action_dir.join("main.js"), main_script).unwrap();
         let cfg3 = run_wf(
             manifest3,
-            "on: push\njobs:\n  build:\n    steps:\n      - id: js\n        uses: ./.github/actions/js\n        continue-on-error: true\n      - run: printf '%s' \"${{ steps.js.outputs.big }}\" | wc -c\n",
+            &format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - id: js\n        uses: ./.github/actions/js\n        continue-on-error: true\n      - run: n=$(printf '%s' \"{}\" | wc -c | tr -d ' '); echo \"total=$n\"\n",
+                check_parts.join("")
+            ),
         );
         let run3 = rg_process::ci_steps::run_job_steps(
             cfg3.jobs["build"].steps.as_deref().unwrap(),
@@ -25907,7 +25918,13 @@ runs:
         )
         .await;
         assert_eq!(run3.exit_code, 0, "{}", run3.log);
-        assert!(run3.log.contains("700000"), "{}", run3.log);
+        assert!(run3.log.contains("total=640000"), "{}", run3.log);
+        assert!(
+            !run3.log.contains("takes the job's outputs past"),
+            "{}",
+            run3.log
+        );
+        assert!(!run3.log.contains("Argument list too long"), "{}", run3.log);
     }
 }
 

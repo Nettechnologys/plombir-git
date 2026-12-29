@@ -1249,6 +1249,82 @@ impl ReferencedOutputs {
         }
     }
 
+    fn scan_composite_raw(
+        &mut self,
+        steps: &[GiteaStep],
+        outputs: &BTreeMap<String, ActionOutput>,
+        context: &ActionContext<'_>,
+    ) {
+        let mut scan_raw = |text: &str| {
+            let mut rest = text;
+            while let Some(pos) = rest.find("steps.") {
+                let after = &rest[pos + "steps.".len()..];
+                if let Some(after_wild) = after.strip_prefix("*.outputs.") {
+                    let name_len = after_wild
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        .count();
+                    if name_len > 0 {
+                        self.wildcard.insert(after_wild[..name_len].to_string());
+                    }
+                } else {
+                    let id_len = after
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        .count();
+                    if id_len > 0 {
+                        let id = &after[..id_len];
+                        if let Some(after_outputs) = after[id_len..].strip_prefix(".outputs.") {
+                            let name_len = after_outputs
+                                .bytes()
+                                .take_while(|b| {
+                                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+                                })
+                                .count();
+                            if name_len > 0 {
+                                let key = match context
+                                    .inner_ids
+                                    .iter()
+                                    .find(|inner| inner.eq_ignore_ascii_case(id))
+                                {
+                                    Some(declared) => {
+                                        context.prefixed(declared).to_ascii_lowercase()
+                                    }
+                                    None => id.to_ascii_lowercase(),
+                                };
+                                self.by_step
+                                    .entry(key)
+                                    .or_default()
+                                    .insert(after_outputs[..name_len].to_string());
+                            }
+                        }
+                    }
+                }
+                rest = after;
+            }
+        };
+        for step in steps {
+            for text in [
+                &step.name,
+                &step.run,
+                &step.condition,
+                &step.working_directory,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(step.env.values())
+            .chain(step.with.values())
+            {
+                scan_raw(text);
+            }
+        }
+        for output in outputs.values() {
+            if let Some(raw) = output.value.as_ref().and_then(scalar_text) {
+                scan_raw(&raw);
+            }
+        }
+    }
+
     fn for_step(&self, step_id: &str) -> std::collections::BTreeSet<String> {
         let mut names = self.wildcard.clone();
         if let Some(direct) = self.by_step.get(&step_id.to_ascii_lowercase()) {
@@ -1737,29 +1813,16 @@ impl Expansion<'_> {
         } else {
             None
         };
-        let mut rewritten_steps = Vec::with_capacity(steps.len());
-        for inner in steps {
-            rewritten_steps.push(context.rewrite(inner, &step, &caller_name)?);
-        }
-        let mut rewritten_outputs = Vec::with_capacity(action.outputs.len());
-        for (name, output) in &action.outputs {
-            let raw = output
-                .value
-                .as_ref()
-                .and_then(scalar_text)
-                .unwrap_or_default();
-            rewritten_outputs.push((name.clone(), context.text(&raw)?));
-        }
-        // Scan rewritten composite steps and action outputs so nested JS
-        // actions with `pre` + `continue-on-error` forward any undeclared
-        // outputs read inside this composite action too.
-        self.referenced_outputs.scan_steps(&rewritten_steps);
-        for (_, value) in &rewritten_outputs {
-            self.referenced_outputs.scan_text(value);
-        }
+        // Scan raw composite steps and action outputs without buffering copies
+        // of `caller.env`, so nested JS actions with `pre` + `continue-on-error`
+        // forward undeclared outputs while the step loop stays O(1) in memory
+        // and stops at the text budget immediately.
+        self.referenced_outputs
+            .scan_composite_raw(&steps, &action.outputs, &context);
 
         let mut status = ActionStatusState::default();
-        for mut inner in rewritten_steps {
+        for inner in steps {
+            let mut inner = context.rewrite(inner, &step, &caller_name)?;
             let inner_had_no_condition = inner.condition.is_none();
             let inner_after_failure = step_after_failure
                 || inner
@@ -1859,12 +1922,12 @@ impl Expansion<'_> {
         // action absorbs errors). Also emitted when this nested composite
         // compacted into a `checkpoint`, so the parent only checks `caller_id`.
         let emitted_summary = step.id.is_some()
-            || !rewritten_outputs.is_empty()
+            || !action.outputs.is_empty()
             || (track_fatal && !own_continue && status.checkpoint.is_some());
         if emitted_summary {
             let mut env = HashMap::new();
             let mut lines = Vec::new();
-            if !rewritten_outputs.is_empty() {
+            if !action.outputs.is_empty() {
                 lines.push(
                     "d=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\""
                         .to_string(),
@@ -1873,7 +1936,13 @@ impl Expansion<'_> {
                     "[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\""
                         .to_string(),
                 );
-                for (index, (name, value)) in rewritten_outputs.into_iter().enumerate() {
+                for (index, (name, output)) in action.outputs.iter().enumerate() {
+                    let raw = output
+                        .value
+                        .as_ref()
+                        .and_then(scalar_text)
+                        .unwrap_or_default();
+                    let value = context.text(&raw)?;
                     let variable = format!("PLOMBIR_GIT_ACTION_OUTPUT_{index}");
                     lines.push(format!(
                         "printf '%s<<%s\\n%s\\n%s\\n' '{name}' \"$d\" \"${variable}\" \"$d\" >> \"$GITHUB_OUTPUT\""
