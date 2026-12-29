@@ -1279,18 +1279,17 @@ async fn created_issue_masks_secrets_and_notifies_mentions() {
 
     // Mention notification delivered asynchronously to @bob (matching ordinary agent comment rules).
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut bob_notifs = Vec::new();
-    loop {
-        bob_notifs = rg_db::entities::notification::Entity::find()
+    let bob_notifs = loop {
+        let notifs = rg_db::entities::notification::Entity::find()
             .filter(rg_db::entities::notification::Column::UserId.eq(f.bob_id))
             .all(&f.db)
             .await
             .unwrap();
-        if !bob_notifs.is_empty() || tokio::time::Instant::now() >= deadline {
-            break;
+        if !notifs.is_empty() || tokio::time::Instant::now() >= deadline {
+            break notifs;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    };
     assert!(
         !bob_notifs.is_empty(),
         "mentioned user @bob should receive notification"
