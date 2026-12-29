@@ -141,10 +141,10 @@ where
         }
         .await;
         match applied {
-            Ok(true) => {
+            Ok(Some(_)) => {
                 moved.insert(pr_id, pr.head_sha);
             }
-            Ok(false) => stale_rows += 1,
+            Ok(None) => stale_rows += 1,
             Err(error) => {
                 tell_unheld(&error, pr_id);
                 unheld.insert(pr_id);
@@ -197,14 +197,14 @@ impl<'c> HeadConsent<'c> {
 }
 
 /// Move the row of `pr` to `head_sha`, and withdraw the consent that does not
-/// cover it in the same transaction. `false` is a lost compare-and-swap, or a head
-/// that would have been one.
+/// cover it in the same transaction. `None` is a lost compare-and-swap, or a
+/// head that would have been one.
 pub(super) async fn move_head(
     db: &DatabaseConnection,
     pr: &pull_request::Model,
     head_sha: Option<&str>,
     consent: HeadConsent<'_>,
-) -> Result<bool> {
+) -> Result<Option<pull_request_ops::HeadMove>> {
     let recorded = pr.head_sha.as_deref();
     let (cause, repo_root) = match consent {
         HeadConsent::Stands => {
@@ -212,17 +212,18 @@ pub(super) async fn move_head(
                 .await
         }
         HeadConsent::Withdrawn { cause, repo_root } => (cause, repo_root),
-        HeadConsent::Superseded => return Ok(false),
+        HeadConsent::Superseded => return Ok(None),
     };
     let reason = cause.details().to_string();
     let Some(withdrawn) =
         pull_request_ops::move_open_head_without_consent(db, pr.id, recorded, head_sha, &reason)
             .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    let moved = withdrawn.moved.clone();
     super::service::after_consent_withdrawn(db, repo_root, pr, cause, withdrawn).await;
-    Ok(true)
+    Ok(Some(moved))
 }
 
 fn tell_unheld(error: &anyhow::Error, pr_id: i64) {
@@ -262,8 +263,8 @@ where
         }
         .await;
         match moved {
-            Ok(true) => changed += 1,
-            Ok(false) => {}
+            Ok(Some(_)) => changed += 1,
+            Ok(None) => {}
             Err(error) => tell_unheld(&error, pr.id),
         }
     }

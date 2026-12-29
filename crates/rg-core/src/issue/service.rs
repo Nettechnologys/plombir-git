@@ -1022,6 +1022,16 @@ pub async fn update_issue(
                         let Some(current) = issue_ops::lock_issue(&txn, issue_id).await? else {
                             return Err(crate::error::not_found("issue"));
                         };
+                        // If this edit explicitly modifies `assignee_id`, verify
+                        // under the issue row lock that the assignee still matches
+                        // the one used to check bot cancellation rights and plan a
+                        // new bot run; otherwise refuse with 409 before writing.
+                        if assignee_id.is_some() && current.assignee_id != previous_assignee {
+                            return Err(crate::error::conflict(
+                                "the issue assignee changed while this edit was in progress; \
+                                 reload the issue and try again",
+                            ));
+                        }
                         let edited = title_ref.is_some_and(|value| value != current.title)
                             || body_ref.is_some_and(|value| Some(value) != current.body.as_deref());
                         let previous_assignee_in_tx = current.assignee_id;
@@ -1049,13 +1059,14 @@ pub async fn update_issue(
                         active.update(&txn).await.context("db: update issue")?;
 
                         // Capture the exact committed snapshot inside `txn`
-                        // (including `set_state` columns on MySQL/MariaDB) so
-                        // post-commit webhooks and notifications never re-read
-                        // after COMMIT.
-                        let snapshot = issue::Entity::find_by_id(issue_id)
-                            .one(&txn)
-                            .await
-                            .context("db: read updated issue snapshot")?
+                        // using a locking read (the row lock is already held):
+                        // on MySQL/MariaDB REPEATABLE READ, a plain SELECT
+                        // after `can_write_repo_in` returns the pre-lock
+                        // snapshot whenever `active.update` made no byte-level
+                        // row change (e.g. labels-only edit in the same second
+                        // as a concurrent title update).
+                        let snapshot = issue_ops::lock_issue(&txn, issue_id)
+                            .await?
                             .ok_or_else(|| crate::error::not_found("issue"))?;
 
                         let added_label_ids = if let Some(names) = labels_ref {
@@ -2049,6 +2060,7 @@ mod issue_write_rights_tests {
         repo: rg_db::entities::repository::Model,
         collab: repo_collaborator::Model,
         bug_id: i64,
+        docs_id: i64,
         milestone_id: i64,
     }
 
@@ -2169,7 +2181,7 @@ mod issue_write_rights_tests {
             .await
             .unwrap()
             .id;
-            let _docs_id = rg_db::ops::label_ops::create(
+            let docs_id = rg_db::ops::label_ops::create(
                 &db,
                 label::ActiveModel {
                     id: sea_orm::NotSet,
@@ -2208,6 +2220,7 @@ mod issue_write_rights_tests {
                 repo,
                 collab,
                 bug_id,
+                docs_id,
                 milestone_id,
             }
         }
@@ -2760,6 +2773,378 @@ mod issue_write_rights_tests {
         );
     }
 
+    /// Review #4 (High): if `update_issue` explicitly changes `assignee_id`
+    /// while another request concurrently assigns a bot (and starts an active
+    /// run) before the write transaction locks the issue, `update_issue` must
+    /// refuse with `409 Conflict` and write nothing — never silently overwrite
+    /// the bot assignment or orphan its active run. An edit that omits
+    /// `assignee_id` must still succeed without disturbing the bot.
+    #[tokio::test]
+    async fn update_issue_rejects_concurrent_assignee_change_preserving_bot_run() {
+        const KEY: &str = "issue-assignee-race-test-key";
+        let f = IssueFixture::create().await;
+        let bot = crate::user::bots::create_bot(
+            &f.db,
+            crate::user::service::LdapDirectories {
+                encryption_key: KEY,
+                transport_policy: &Default::default(),
+            },
+            f.owner.id,
+            "iss-race-bot",
+            None,
+        )
+        .await
+        .expect("create bot");
+        crate::agent::profile::save(
+            &f.db,
+            &crate::auth::encryption::derive_key(KEY),
+            &bot,
+            crate::agent::profile::ProfileUpdate {
+                enabled: true,
+                preset: "custom".to_string(),
+                image: Some("ghcr.io/acme/agent:1".to_string()),
+                command: Some("run-agent".to_string()),
+                runner_tags: None,
+                model_key: crate::agent::profile::ModelKey::Set("sk-test-0123456789".to_string()),
+                timeout_secs: None,
+                max_runs_per_day: None,
+                max_iterations: None,
+                egress_allow: Vec::new(),
+                repository_ids: vec![f.repo.id],
+            },
+        )
+        .await
+        .expect("save bot profile");
+        rg_db::ops::repo_collaborator_ops::create(
+            &f.db,
+            repo_collaborator::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(f.repo.id),
+                user_id: Set(bot.id),
+                permission: Set("write".to_string()),
+                created_at: Set(Utc::now()),
+            },
+        )
+        .await
+        .expect("grant bot write access");
+
+        let stub_ci = StubAgentCi;
+        let launcher = crate::agent::run::AgentRunLauncher {
+            enabled: true,
+            limits: crate::agent::run::AgentLimits::default(),
+            repo_root: &f.repo_root,
+            ci: crate::pull_request::ci::PipelineCi {
+                trigger: &stub_ci,
+                write_pool: Some(&f.db),
+                notifier: None,
+                docker_enabled: true,
+                external_runners: false,
+                allow_host_runner: false,
+                jwt_secret: Some("jwt-secret"),
+                encryption_key: Some(KEY),
+                external_url: Some("https://forge.example"),
+                storage_limits: Default::default(),
+            },
+        };
+
+        // (a) Unassigned issue: A (`writer`, who cannot cancel owner's bot run)
+        // assigns a human and pauses before its write tx. B (`owner`) assigns
+        // the bot and reserves an active run. A must get 409 Conflict and leave
+        // the bot assignment, title, labels, and active run intact.
+        let issue_a = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Bot Race Issue A".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create issue A");
+
+        let db = f.db.clone();
+        let repo_id = f.repo.id;
+        let repo_root = f.repo_root.clone();
+        let owner_id = f.owner.id;
+        let bot_id = bot.id;
+        let issue_a_num = issue_a.number;
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let assign_bot_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let repo_root = repo_root.clone();
+            let once = Arc::clone(&once);
+            Box::pin(async move {
+                if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let stub = StubAgentCi;
+                let hook_launcher = crate::agent::run::AgentRunLauncher {
+                    enabled: true,
+                    limits: crate::agent::run::AgentLimits::default(),
+                    repo_root: &repo_root,
+                    ci: crate::pull_request::ci::PipelineCi {
+                        trigger: &stub,
+                        write_pool: Some(&db),
+                        notifier: None,
+                        docker_enabled: true,
+                        external_runners: false,
+                        allow_host_runner: false,
+                        jwt_secret: Some("jwt-secret"),
+                        encryption_key: Some(KEY),
+                        external_url: Some("https://forge.example"),
+                        storage_limits: Default::default(),
+                    },
+                };
+                update_issue(
+                    &db,
+                    repo_id,
+                    issue_a_num,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(bot_id)),
+                    None,
+                    Some(owner_id),
+                    Some(&hook_launcher),
+                )
+                .await
+                .expect("concurrent bot assignment succeeds");
+            })
+        });
+
+        let conflict = BEFORE_ISSUE_UPDATE_TX_HOOK
+            .scope(
+                assign_bot_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    issue_a.number,
+                    Some("Human Overwrite".to_string()),
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    Some(Some(f.writer.id)),
+                    None,
+                    Some(f.writer.id),
+                    Some(&launcher),
+                ),
+            )
+            .await
+            .expect_err("explicit assignee edit must return 409 when assignee changed");
+        assert!(
+            conflict.downcast_ref::<crate::error::Conflict>().is_some(),
+            "expected Conflict (409), got {conflict:#}"
+        );
+        let reloaded_a = get_issue(&f.db, f.repo.id, issue_a.number).await.unwrap();
+        assert_eq!(reloaded_a.assignee_id, Some(bot.id));
+        assert_eq!(reloaded_a.title, "Bot Race Issue A");
+        assert!(
+            issue_label_ops::get_label_names_by_issue_ids(&f.db, &[issue_a.id])
+                .await
+                .unwrap()
+                .remove(&issue_a.id)
+                .unwrap_or_default()
+                .is_empty(),
+            "409 conflict must not write labels either"
+        );
+        let active_a = rg_db::ops::agent_run_ops::active_runs_of_issue(&f.db, issue_a.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            active_a.len(),
+            1,
+            "bot's active run on issue A must remain running"
+        );
+
+        // (b) Reverse race: issue starts assigned to bot; A sends an explicit
+        // `assignee_id: Some(Some(bot))` (planning no run because it looked
+        // unchanged), while B unassigns the bot before A enters the tx. A must
+        // get 409 instead of silently re-assigning the bot without a run plan.
+        let issue_b = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Bot Race Issue B".to_string(),
+            None,
+            None,
+            None,
+            Some(bot.id),
+            None,
+        )
+        .await
+        .expect("create issue B assigned to bot");
+        let db = f.db.clone();
+        let issue_b_num = issue_b.number;
+        let once_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unassign_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let once = Arc::clone(&once_b);
+            Box::pin(async move {
+                if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                update_issue(
+                    &db,
+                    repo_id,
+                    issue_b_num,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(None),
+                    None,
+                    Some(owner_id),
+                    None,
+                )
+                .await
+                .expect("concurrent unassign succeeds");
+            })
+        });
+        let conflict_b = BEFORE_ISSUE_UPDATE_TX_HOOK
+            .scope(
+                unassign_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    issue_b.number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(bot.id)),
+                    None,
+                    Some(f.writer.id),
+                    Some(&launcher),
+                ),
+            )
+            .await
+            .expect_err("explicit assignee edit must return 409 on reverse race too");
+        assert!(
+            conflict_b
+                .downcast_ref::<crate::error::Conflict>()
+                .is_some(),
+            "expected Conflict (409), got {conflict_b:#}"
+        );
+        assert_eq!(
+            get_issue(&f.db, f.repo.id, issue_b.number)
+                .await
+                .unwrap()
+                .assignee_id,
+            None
+        );
+
+        // (c) Edit WITHOUT `assignee_id` (`None`) must NOT fail when another
+        // request concurrently assigns the bot before the write transaction.
+        // First end issue A's active run so the bot can start a fresh one on C.
+        crate::agent::run::end_run_in(&f.db, active_a[0].id, "cancelled", "test cleanup")
+            .await
+            .expect("end run on issue A");
+
+        let issue_c = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "No Assignee Field Issue".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create issue C");
+
+        let db = f.db.clone();
+        let repo_root = f.repo_root.clone();
+        let issue_c_num = issue_c.number;
+        let once_c = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let assign_bot_c_hook: IssueTestHook = Arc::new(move || {
+            let db = db.clone();
+            let repo_root = repo_root.clone();
+            let once = Arc::clone(&once_c);
+            Box::pin(async move {
+                if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let stub = StubAgentCi;
+                let hook_launcher = crate::agent::run::AgentRunLauncher {
+                    enabled: true,
+                    limits: crate::agent::run::AgentLimits::default(),
+                    repo_root: &repo_root,
+                    ci: crate::pull_request::ci::PipelineCi {
+                        trigger: &stub,
+                        write_pool: Some(&db),
+                        notifier: None,
+                        docker_enabled: true,
+                        external_runners: false,
+                        allow_host_runner: false,
+                        jwt_secret: Some("jwt-secret"),
+                        encryption_key: Some(KEY),
+                        external_url: Some("https://forge.example"),
+                        storage_limits: Default::default(),
+                    },
+                };
+                update_issue(
+                    &db,
+                    repo_id,
+                    issue_c_num,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(bot_id)),
+                    None,
+                    Some(owner_id),
+                    Some(&hook_launcher),
+                )
+                .await
+                .expect("concurrent bot assignment on C succeeds");
+            })
+        });
+
+        let updated_c = BEFORE_ISSUE_UPDATE_TX_HOOK
+            .scope(
+                assign_bot_c_hook,
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    issue_c.number,
+                    Some("Title Updated Without Assignee Field".to_string()),
+                    None,
+                    None,
+                    Some(vec!["docs".to_string()]),
+                    None,
+                    None,
+                    Some(f.writer.id),
+                    Some(&launcher),
+                ),
+            )
+            .await
+            .expect("edit omitting assignee_id must succeed despite concurrent bot assignment");
+        assert_eq!(updated_c.title, "Title Updated Without Assignee Field");
+        assert_eq!(updated_c.assignee_id, Some(bot.id));
+        assert_eq!(
+            issue_label_ops::get_label_names_by_issue_ids(&f.db, &[issue_c.id])
+                .await
+                .unwrap()
+                .remove(&issue_c.id)
+                .unwrap_or_default(),
+            vec!["docs".to_string()]
+        );
+        let active_c = rg_db::ops::agent_run_ops::active_runs_of_issue(&f.db, issue_c.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            active_c.len(),
+            1,
+            "bot's active run on issue C must remain running"
+        );
+    }
+
     /// card_348681d33a7d: `update_issue` post-commit webhooks (`issue.edited`,
     /// `issue.labeled`, `issue.assigned`, `issue.closed`) must use the exact
     /// committed snapshot from the write transaction even if another writer
@@ -3235,6 +3620,143 @@ mod issue_write_rights_tests {
         let payload: serde_json::Value =
             serde_json::from_str(deliveries[0].request_payload.as_deref().unwrap()).unwrap();
         assert_eq!(payload["label_ids"], serde_json::json!([f.bug_id]));
+
+        // ── 3b) Direct `write` collaborator labels-only edit after concurrent
+        // author title edit in the same second (InnoDB REPEATABLE READ):
+        // `snapshot` must use locking read so the returned issue and the
+        // `issue.labeled` webhook carry the fresh title, not the stale one. ──
+        let title_issue = create_issue(
+            &f.db,
+            f.repo.id,
+            f.owner.id,
+            "Stale Issue Title Before Race".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create owner-authored issue for title race");
+        let fresh_title = "Fresh Author Issue Title In Same Second";
+        let mut same_second_checked = false;
+        let mut last_labeled = None;
+        for attempt in 0..3 {
+            // Align start to the first ~300ms of a second so writer's
+            // `assigned_at` and author's `updated_at` land on the same
+            // `TIMESTAMP` second on MySQL/MariaDB.
+            let subsec_ms = Utc::now().timestamp_subsec_millis();
+            if subsec_ms > 300 {
+                tokio::time::sleep(std::time::Duration::from_millis((1050 - subsec_ms) as u64))
+                    .await;
+            }
+            if attempt > 0 {
+                // Reset title and clear labels before retry.
+                update_issue(
+                    &f.db,
+                    f.repo.id,
+                    title_issue.number,
+                    Some("Stale Issue Title Before Race".to_string()),
+                    None,
+                    None,
+                    Some(vec![]),
+                    None,
+                    None,
+                    Some(f.owner.id),
+                    None,
+                )
+                .await
+                .expect("reset issue before retry");
+            }
+            let start_sec = Utc::now().timestamp();
+            let (hook, done, proceed) = write_check_barrier();
+            let (db, repo_id, number, writer_id) =
+                (f.db.clone(), f.repo.id, title_issue.number, f.writer.id);
+            let labeling = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+                hook,
+                async move {
+                    update_issue(
+                        &db,
+                        repo_id,
+                        number,
+                        None,
+                        None,
+                        None,
+                        Some(vec!["docs".to_string()]),
+                        None,
+                        None,
+                        Some(writer_id),
+                        None,
+                    )
+                    .await
+                },
+            ));
+            tokio::time::timeout(TIMEOUT, done.notified())
+                .await
+                .expect("collaborator must finish write check before author renames issue");
+            // Author edits only the title: no `lock_repository`, commits while
+            // collaborator holds repo lock with its REPEATABLE READ snapshot open.
+            let author_updated = update_issue(
+                &f.db,
+                f.repo.id,
+                title_issue.number,
+                Some(fresh_title.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(f.owner.id),
+                None,
+            )
+            .await
+            .expect("author title edit commits while collaborator waits");
+            proceed.notify_one();
+            let labeled = labeling
+                .await
+                .expect("join labeling")
+                .expect("labels-only update succeeds");
+            last_labeled = Some(labeled);
+            if author_updated.updated_at.timestamp() == start_sec {
+                same_second_checked = true;
+                break;
+            }
+        }
+        assert!(
+            same_second_checked,
+            "author title edit and collaborator label edit must share the same TIMESTAMP second"
+        );
+        let labeled = last_labeled.expect("labeled issue");
+        assert_eq!(
+            labeled.title, fresh_title,
+            "returned issue snapshot must carry the concurrent author's title"
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let title_delivery = loop {
+            let rows = crate::webhook::service::list_deliveries(&f.db, label_hook.id)
+                .await
+                .expect("list deliveries for title race");
+            if let Some(found) = rows.into_iter().find(|d| {
+                d.request_payload
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .is_some_and(|v| v["issue"]["id"] == title_issue.id)
+            }) {
+                break found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected issue.labeled webhook delivery for title_issue"
+            );
+            tokio::task::yield_now().await;
+        };
+        let title_payload: serde_json::Value =
+            serde_json::from_str(title_delivery.request_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            title_payload["issue"]["title"], fresh_title,
+            "issue.labeled webhook must carry the fresh title committed before lock_issue, not the stale REPEATABLE READ title"
+        );
+        assert_eq!(title_payload["label_ids"], serde_json::json!([f.docs_id]));
 
         // ── 4) Concurrent write-permission revocation serializes under repo lock ──
         let revoke_tx = f.db.begin().await.expect("begin revoke tx");

@@ -1322,12 +1322,14 @@ where
                                 pr_label_ops::set_labels(&txn, pr.id, next_ids).await?;
                             }
                             // Capture the exact committed PR row inside `txn`
-                            // so post-commit webhooks, timeline events, and
-                            // notifications never depend on a post-COMMIT read.
-                            let snapshot = pull_request::Entity::find_by_id(pr.id)
-                                .one(&txn)
-                                .await
-                                .context("db: read updated PR snapshot")?
+                            // using a locking read (the row lock is already
+                            // held): under MySQL/MariaDB REPEATABLE READ, a
+                            // plain SELECT after `can_write_repo_in` returns
+                            // the pre-lock snapshot whenever `change` wrote
+                            // identical column values (e.g. labels-only edit
+                            // in the same second as a concurrent title update).
+                            let snapshot = pull_request_ops::lock_by_id_for_update(&txn, pr.id)
+                                .await?
                                 .ok_or_else(|| NotFound::new("pull request"))?;
                             Ok(UpdateTxResult {
                                 written: true,
@@ -1368,12 +1370,21 @@ where
     }
     if tx_outcome.reopened {
         match super::held_commits::follow_opened(db, repo_root, updated.id).await {
-            // At its tip already, or removed/moved by another caller: keep the
-            // snapshot committed by this request instead of re-reading.
-            Ok(None) => {}
-            Ok(Some(moved)) => {
-                // Adopt only the head movement performed by `follow_opened`,
-                // keeping this request's committed title/body/metadata intact.
+            // Pull request was closed/deleted, or its head source/branch is
+            // unavailable: keep the snapshot committed by this request.
+            Ok(super::held_commits::FollowOpened::Unavailable) => {}
+            // Already open at its verified readable branch tip (e.g. a delayed
+            // push hook advanced it right after reopen committed). Adopt only
+            // the verified head SHA so `reopened` CI runs against it while
+            // keeping this request's committed metadata intact and without
+            // emitting a duplicate `synchronize` webhook.
+            Ok(super::held_commits::FollowOpened::AlreadyAtTip { head_sha }) => {
+                updated.head_sha = Some(head_sha);
+            }
+            Ok(super::held_commits::FollowOpened::Moved(moved)) => {
+                // Adopt only the head movement committed by `follow_opened`,
+                // keeping this request's committed title/body/metadata intact
+                // without re-reading the PR row after COMMIT.
                 updated.head_sha = moved.head_sha;
                 updated.updated_at = moved.updated_at;
                 if let Some(head) = updated.head_sha.as_deref() {
@@ -12453,6 +12464,7 @@ mod pr_labels_round1_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
     async fn server_collaborator_pr_labels_diff_sees_current_state_after_write_check() {
+        use sea_orm::ActiveModelTrait;
         const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
         let f = ServerPrFixture::connect().await;
         let pr = create_pr(
@@ -12586,6 +12598,183 @@ mod pr_labels_round1_tests {
             vec![f.bug_id],
             "interleaving (b): collaborator must see bug removed by tx_a2 and report bug as newly added"
         );
+
+        // Interleaving (c) — Review #1: collaborator with direct `write` adds a
+        // label only (no title/milestone change). `can_write_repo_in` opens the
+        // InnoDB REPEATABLE READ snapshot with the old title. Before
+        // `lock_by_id_for_update`, the PR author commits a new title within the
+        // same TIMESTAMP second so the collaborator's `UPDATE pull_requests`
+        // writes identical column values. Both the returned PR and the
+        // `pull_request.labeled` webhook must carry the fresh title.
+        let now = Utc::now();
+        let docs_id = rg_db::ops::label_ops::create(
+            &f.db,
+            label::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(f.repo.id),
+                name: Set("docs".to_string()),
+                color: Set("#0075ca".to_string()),
+                description: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+        )
+        .await
+        .expect("create docs label")
+        .id;
+        let label_hook = rg_db::entities::webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/srv-pr-labeled-title".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("pull_request.labeled".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert pull_request.labeled webhook");
+
+        let title_pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Stale PR Title Before Race".to_string(),
+            None,
+            "feature2".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR for title race");
+        let fresh_pr_title = "Fresh Author PR Title In Same Second";
+        let mut same_second_checked = false;
+        let mut last_outcome = None;
+        for attempt in 0..3 {
+            let subsec_ms = Utc::now().timestamp_subsec_millis();
+            if subsec_ms > 300 {
+                tokio::time::sleep(std::time::Duration::from_millis((1050 - subsec_ms) as u64))
+                    .await;
+            }
+            if attempt > 0 {
+                update_pr(
+                    &f.db,
+                    &f.repo_root,
+                    f.repo.id,
+                    title_pr.number,
+                    Some("Stale PR Title Before Race".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec![]),
+                    f.owner.id,
+                    None,
+                )
+                .await
+                .expect("reset PR before retry");
+            }
+            let start_sec = Utc::now().timestamp();
+            let (hook, write_check_done, allow_proceed) = write_check_barrier();
+            let (db, root, repo_id, writer_id) =
+                (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
+            let labeling = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+                hook,
+                async move {
+                    update_pr(
+                        &db,
+                        &root,
+                        repo_id,
+                        title_pr.number,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(vec!["docs".to_string()]),
+                        writer_id,
+                        None,
+                    )
+                    .await
+                },
+            ));
+            tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
+                .await
+                .expect("interleaving (c): collaborator must finish write check before author renames PR");
+            let author_updated = update_pr(
+                &f.db,
+                &f.repo_root,
+                f.repo.id,
+                title_pr.number,
+                Some(fresh_pr_title.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                f.owner.id,
+                None,
+            )
+            .await
+            .expect("author title edit commits without repo lock");
+            allow_proceed.notify_one();
+            let outcome = labeling
+                .await
+                .expect("join interleaving (c)")
+                .expect("interleaving (c) succeeds");
+            last_outcome = Some(outcome);
+            if author_updated.pull_request.updated_at.timestamp() == start_sec {
+                same_second_checked = true;
+                break;
+            }
+        }
+        assert!(
+            same_second_checked,
+            "author title edit and collaborator label edit must share the same TIMESTAMP second"
+        );
+        let outcome_c = last_outcome.expect("outcome_c");
+        assert_eq!(
+            outcome_c.pull_request.title, fresh_pr_title,
+            "returned PR snapshot must carry the concurrent author's title"
+        );
+        assert_eq!(outcome_c.added_label_ids, vec![docs_id]);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let delivery = loop {
+            let rows = crate::webhook::service::list_deliveries(&f.db, label_hook.id)
+                .await
+                .expect("list pull_request.labeled deliveries");
+            if let Some(found) = rows.into_iter().find(|d| {
+                d.request_payload
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .is_some_and(|v| v["pull_request"]["id"] == title_pr.id)
+            }) {
+                break found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected pull_request.labeled webhook delivery for title_pr"
+            );
+            tokio::task::yield_now().await;
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(delivery.request_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            payload["pull_request"]["title"], fresh_pr_title,
+            "pull_request.labeled webhook must carry the fresh title committed before lock_by_id_for_update"
+        );
+        assert_eq!(payload["label_ids"], serde_json::json!([docs_id]));
     }
 
     /// card_348681d33a7d: post-commit webhooks, timeline events, and watcher
@@ -12916,5 +13105,561 @@ mod pr_labels_round1_tests {
             }),
             "pull_request.labeled must be emitted after reopen even if PR is deleted before follow_opened"
         );
+    }
+
+    fn push_empty_commit_to_bare(bare: &std::path::Path, branch: &str, message: &str) -> String {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let refname = format!("refs/heads/{branch}");
+        let parent = git
+            .run(&["rev-parse", &refname], Some(bare))
+            .expect("rev-parse parent");
+        parent.ensure_success().unwrap();
+        let parent = parent.stdout_str().trim().to_string();
+        let tree = git
+            .run(&["rev-parse", &format!("{parent}^{{tree}}")], Some(bare))
+            .expect("rev-parse tree");
+        tree.ensure_success().unwrap();
+        let tree = tree.stdout_str().trim().to_string();
+        let commit = git
+            .run_with_env(
+                &["commit-tree", &tree, "-p", &parent, "-m", message],
+                Some(bare),
+                &[
+                    ("GIT_AUTHOR_NAME", "Tester"),
+                    ("GIT_AUTHOR_EMAIL", "tester@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Tester"),
+                    ("GIT_COMMITTER_EMAIL", "tester@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        commit.ensure_success().unwrap();
+        let sha = commit.stdout_str().trim().to_string();
+        let upd = git
+            .run(&["update-ref", &refname, &sha], Some(bare))
+            .expect("update-ref");
+        upd.ensure_success().unwrap();
+        sha
+    }
+
+    fn create_child_commit_object(bare: &std::path::Path, parent: &str, message: &str) -> String {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let tree = git
+            .run(&["rev-parse", &format!("{parent}^{{tree}}")], Some(bare))
+            .expect("rev-parse tree");
+        tree.ensure_success().unwrap();
+        let tree = tree.stdout_str().trim().to_string();
+        let commit = git
+            .run_with_env(
+                &["commit-tree", &tree, "-p", parent, "-m", message],
+                Some(bare),
+                &[
+                    ("GIT_AUTHOR_NAME", "Tester"),
+                    ("GIT_AUTHOR_EMAIL", "tester@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Tester"),
+                    ("GIT_COMMITTER_EMAIL", "tester@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        commit.ensure_success().unwrap();
+        commit.stdout_str().trim().to_string()
+    }
+
+    /// Review #2 (Medium): when a closed PR's branch moves H0 -> H1 and a
+    /// delayed push hook advances the reopened PR row to H1 right after COMMIT
+    /// (before `follow_opened` runs), `follow_opened` must distinguish
+    /// `AlreadyAtTip { head_sha: H1 }` from `Unavailable`. `update_pr` must
+    /// hand the verified H1 to `reopened` CI while preserving the reopen
+    /// transaction's committed metadata and emitting no second `synchronize`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reopen_pr_runs_ci_on_already_synced_tip_without_duplicate_synchronize() {
+        use rg_db::entities::webhook;
+        use sea_orm::ActiveModelTrait;
+
+        let f = PrFixture::create().await;
+        let bare = f
+            .repo_root
+            .join(format!("{}/{}.git", f.owner.username, f.repo.name));
+        let now = Utc::now();
+        let sync_hook = webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/pr-reopen-already-synced".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("pull_request.synchronize".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert synchronize webhook");
+
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Initial PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR at H0");
+        let h0 = pr.head_sha.clone().expect("initial head_sha H0");
+
+        update_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            f.owner.id,
+            None,
+        )
+        .await
+        .expect("close PR");
+
+        // While PR is closed, the head branch advances H0 -> H1.
+        let h1 = push_empty_commit_to_bare(&bare, "feature", "advance while closed to H1");
+        assert_ne!(h0, h1);
+
+        // Immediately after reopen COMMIT and before `follow_opened`, simulate
+        // the delayed push hook advancing the PR row to H1 (and another caller
+        // concurrently editing the title).
+        let db_hook = f.db.clone();
+        let root_hook = f.repo_root.clone();
+        let pr_id = pr.id;
+        let h0_hook = h0.clone();
+        let h1_hook = h1.clone();
+        let delayed_push_hook: crate::repo::service::AfterWriteCheckHook = Arc::new(move || {
+            let db = db_hook.clone();
+            let root = root_hook.clone();
+            let h0 = h0_hook.clone();
+            let h1 = h1_hook.clone();
+            Box::pin(async move {
+                let open_pr = pull_request_ops::find_by_id(&db, pr_id)
+                    .await
+                    .expect("read reopened PR")
+                    .expect("reopened PR exists");
+                crate::pull_request::held_commits::follow_with(&db, &root, &open_pr, &h1)
+                    .await
+                    .expect("hold H1 ref");
+                assert!(
+                    pull_request_ops::compare_and_swap_open_head_sha(
+                        &db,
+                        pr_id,
+                        Some(&h0),
+                        Some(&h1),
+                    )
+                    .await
+                    .expect("delayed push CAS H0->H1")
+                    .is_some(),
+                    "delayed push hook must advance PR row to H1"
+                );
+                db.execute_unprepared(&format!(
+                    "UPDATE pull_requests SET title = 'Foreign Title After Reopen' WHERE id = {pr_id}"
+                ))
+                .await
+                .expect("concurrent title change after COMMIT");
+            })
+        });
+
+        let updated = AFTER_UPDATE_COMMIT_HOOK
+            .scope(
+                delayed_push_hook,
+                update_pr(
+                    &f.db,
+                    &f.repo_root,
+                    f.repo.id,
+                    pr.number,
+                    Some("Reopened Snapshot Title".to_string()),
+                    None,
+                    Some("open".to_string()),
+                    None,
+                    None,
+                    None,
+                    f.owner.id,
+                    None,
+                ),
+            )
+            .await
+            .expect("reopen succeeds");
+
+        assert!(updated.reopened);
+        assert_eq!(
+            updated.pull_request.head_sha.as_deref(),
+            Some(h1.as_str()),
+            "reopen must adopt the verified tip H1 for CI when already synced"
+        );
+        assert_eq!(
+            updated.pull_request.title, "Reopened Snapshot Title",
+            "reopen must keep metadata from its own committed transaction"
+        );
+
+        // No duplicate `pull_request.synchronize` webhook may be emitted by `update_pr`.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let deliveries = crate::webhook::service::list_deliveries(&f.db, sync_hook.id)
+            .await
+            .expect("list synchronize deliveries");
+        assert!(
+            deliveries.is_empty(),
+            "update_pr must not emit a second synchronize webhook when already at H1, got {deliveries:?}"
+        );
+
+        // Real CI trigger boundary: a workflow with `types: [reopened]` that
+        // only exists on H1 must be discovered, triggered at H1, and survive
+        // `reconcile_published_pull_request_pipeline`.
+        struct ReopenedOnlyOnH1Ci {
+            expected_h1: String,
+            triggered: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        }
+        impl crate::ci::CiTrigger for ReopenedOnlyOnH1Ci {
+            fn has_ci_config(&self, _repo_path: &std::path::Path, commit_sha: &str) -> bool {
+                commit_sha == self.expected_h1
+            }
+            fn has_workflow_for_event(&self, query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+                query.commit_sha == self.expected_h1
+                    && query.event == crate::pull_request::ci::PULL_REQUEST_EVENT
+                    && query.event_action == Some(crate::pull_request::ci::PR_ACTION_REOPENED)
+            }
+            fn trigger_pipeline<'a>(
+                &'a self,
+                params: crate::ci::TriggerPipelineParams<'a>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+            {
+                self.triggered.lock().unwrap().push((
+                    params.commit_sha.to_string(),
+                    params.event_action.map(str::to_string),
+                ));
+                Box::pin(async move {
+                    let row = rg_db::ops::pipeline_ops::create_pipeline(
+                        params.db,
+                        params.repo_id,
+                        params.commit_sha,
+                        params.ref_name,
+                        params.trigger_type,
+                        params.triggered_by,
+                    )
+                    .await?;
+                    Ok(row.id)
+                })
+            }
+            fn resume_pipeline<'a>(
+                &'a self,
+                _params: crate::ci::ResumePipelineParams<'a>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+            {
+                unreachable!("never resumes")
+            }
+        }
+
+        let ci_engine = ReopenedOnlyOnH1Ci {
+            expected_h1: h1.clone(),
+            triggered: std::sync::Mutex::new(Vec::new()),
+        };
+        let pipeline_ci = crate::pull_request::ci::PipelineCi {
+            trigger: &ci_engine,
+            write_pool: Some(&f.db),
+            notifier: None,
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            external_url: None,
+            storage_limits: Default::default(),
+        };
+        let pipeline_id = crate::pull_request::ci::trigger_pull_request_ci_for_action(
+            &f.db,
+            &f.repo_root,
+            &updated.pull_request,
+            Some(crate::pull_request::ci::PR_ACTION_REOPENED),
+            Some(f.owner.id),
+            &pipeline_ci,
+            None,
+        )
+        .await
+        .expect("trigger reopened CI")
+        .expect("reopened workflow on H1 must start and survive reconciliation");
+
+        assert_eq!(
+            *ci_engine.triggered.lock().unwrap(),
+            vec![(
+                h1.clone(),
+                Some(crate::pull_request::ci::PR_ACTION_REOPENED.to_string())
+            )]
+        );
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&f.db, pipeline_id)
+            .await
+            .expect("load pipeline")
+            .expect("pipeline exists");
+        assert_eq!(pipeline.commit_sha, h1);
+        assert_ne!(
+            pipeline.status, "canceled",
+            "reconcile_published_pull_request_pipeline must keep the H1 run active"
+        );
+    }
+
+    /// Review #3 (Medium): after `follow_opened` commits H0 -> H1, a
+    /// concurrent push to H2 or PR deletion before `follow_opened` returns
+    /// must NOT hijack or drop the `pull_request.synchronize` event for H1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reopen_pr_synchronize_uses_committed_head_move_without_post_commit_read() {
+        use rg_db::entities::webhook;
+        use sea_orm::ActiveModelTrait;
+
+        let f = PrFixture::create().await;
+        let bare = f
+            .repo_root
+            .join(format!("{}/{}.git", f.owner.username, f.repo.name));
+        let now = Utc::now();
+        let sync_hook = webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/pr-reopen-sync-committed".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("pull_request.synchronize".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert synchronize webhook");
+
+        let wait_deliveries = |expected: usize| {
+            let db = f.db.clone();
+            let hook_id = sync_hook.id;
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let rows = crate::webhook::service::list_deliveries(&db, hook_id)
+                        .await
+                        .expect("list deliveries");
+                    if rows.len() >= expected {
+                        return rows;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "expected {expected} synchronize webhook deliveries, got {}",
+                        rows.len()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        };
+
+        // (a) Concurrent push commits H2 (and edits title) in the pause between
+        // `move_head` committing H0 -> H1 and `follow_opened` returning.
+        let pr1 = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "PR 1 at H0".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR 1");
+        update_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr1.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            f.owner.id,
+            None,
+        )
+        .await
+        .expect("close PR 1");
+
+        let h1 = push_empty_commit_to_bare(&bare, "feature", "H1 while closed");
+        let h2 = create_child_commit_object(&bare, &h1, "H2 concurrent push");
+
+        let db_hook = f.db.clone();
+        let bare_hook = bare.clone();
+        let pr1_id = pr1.id;
+        let h1_hook = h1.clone();
+        let h2_hook = h2.clone();
+        let push_h2_hook: crate::repo::service::AfterWriteCheckHook = Arc::new(move || {
+            let db = db_hook.clone();
+            let bare = bare_hook.clone();
+            let h1 = h1_hook.clone();
+            let h2 = h2_hook.clone();
+            Box::pin(async move {
+                let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+                git.run(&["update-ref", "refs/heads/feature", &h2], Some(&bare))
+                    .expect("advance branch to H2")
+                    .ensure_success()
+                    .unwrap();
+                assert!(
+                    pull_request_ops::compare_and_swap_open_head_sha(
+                        &db,
+                        pr1_id,
+                        Some(&h1),
+                        Some(&h2),
+                    )
+                    .await
+                    .expect("concurrent CAS H1->H2")
+                    .is_some(),
+                    "concurrent push must advance PR 1 from H1 to H2"
+                );
+                db.execute_unprepared(&format!(
+                    "UPDATE pull_requests SET title = 'Foreign Title At H2' WHERE id = {pr1_id}"
+                ))
+                .await
+                .expect("concurrent title edit at H2");
+            })
+        });
+
+        let updated1 = crate::pull_request::held_commits::with_after_follow_opened_move_hook(
+            push_h2_hook,
+            update_pr(
+                &f.db,
+                &f.repo_root,
+                f.repo.id,
+                pr1.number,
+                Some("Reopen To H1".to_string()),
+                None,
+                Some("open".to_string()),
+                None,
+                None,
+                None,
+                f.owner.id,
+                None,
+            ),
+        )
+        .await
+        .expect("reopen PR 1 succeeds");
+        assert_eq!(
+            updated1.pull_request.head_sha.as_deref(),
+            Some(h1.as_str()),
+            "reopen must report H1 that it committed, not H2 from a later post-COMMIT read"
+        );
+        assert_eq!(updated1.pull_request.title, "Reopen To H1");
+
+        let deliveries1 = wait_deliveries(1).await;
+        let payload1: serde_json::Value =
+            serde_json::from_str(deliveries1[0].request_payload.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            payload1["head_sha"], h1,
+            "synchronize webhook must announce H1 committed by follow_opened, not H2"
+        );
+        assert_eq!(payload1["pull_request"]["id"], pr1.id);
+
+        // (b) Concurrent PR deletion in the pause between `move_head`
+        // committing H0 -> H1 and `follow_opened` returning must NOT lose the
+        // `pull_request.synchronize` webhook for H1.
+        let pr2 = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "PR 2 at H0".to_string(),
+            None,
+            "feature2".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR 2");
+        update_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr2.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            f.owner.id,
+            None,
+        )
+        .await
+        .expect("close PR 2");
+
+        let h1_2 = push_empty_commit_to_bare(&bare, "feature2", "H1 on feature2 while closed");
+        let db_hook = f.db.clone();
+        let repo_id = f.repo.id;
+        let pr2_id = pr2.id;
+        let delete_after_move_hook: crate::repo::service::AfterWriteCheckHook =
+            Arc::new(move || {
+                let db = db_hook.clone();
+                Box::pin(async move {
+                    pull_request_ops::delete_with_dependents(&db, None, repo_id, pr2_id)
+                        .await
+                        .expect("concurrent delete after H1 move");
+                })
+            });
+
+        let updated2 = crate::pull_request::held_commits::with_after_follow_opened_move_hook(
+            delete_after_move_hook,
+            update_pr(
+                &f.db,
+                &f.repo_root,
+                f.repo.id,
+                pr2.number,
+                Some("Reopen Then Delete".to_string()),
+                None,
+                Some("open".to_string()),
+                None,
+                None,
+                None,
+                f.owner.id,
+                None,
+            ),
+        )
+        .await
+        .expect("reopen PR 2 must succeed despite deletion after H1 move");
+        assert_eq!(
+            updated2.pull_request.head_sha.as_deref(),
+            Some(h1_2.as_str())
+        );
+        assert_eq!(updated2.pull_request.title, "Reopen Then Delete");
+
+        let deliveries2 = wait_deliveries(2).await;
+        let sync2 = deliveries2
+            .iter()
+            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.request_payload.as_deref()?).ok())
+            .find(|v| v["pull_request"]["id"] == pr2.id)
+            .expect("synchronize webhook for PR 2 must not be dropped when PR is deleted after H1 commit");
+        assert_eq!(sync2["head_sha"], h1_2);
     }
 }

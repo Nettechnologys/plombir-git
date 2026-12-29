@@ -6150,7 +6150,8 @@ mod fork_merge_group_approval_tests {
             Some(&gone),
         )
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
         approve(&f, f.owner.id).await;
         let done = run(&f).await;
         assert_eq!(done.failed, vec![f.pr.id]);
@@ -6317,7 +6318,8 @@ mod fork_merge_group_approval_tests {
             Some(&moved),
         )
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
         let done = run(&f).await;
         assert_eq!(done.failed, vec![f.pr.id]);
         assert!(done.merged.is_empty());
@@ -7215,7 +7217,8 @@ mod stuck_entry_tests {
             Some(&moved),
         )
         .await
-        .expect("move the head"));
+        .expect("move the head")
+        .is_some());
         assert_eq!(failing_since(&fixture).await, None, "another head");
 
         execute(&fixture, long_ago).await;
@@ -7400,7 +7403,8 @@ mod stuck_entry_tests {
             Some(&new),
         )
         .await
-        .expect("move the head"));
+        .expect("move the head")
+        .is_some());
     }
 
     async fn request_it_again(fixture: &Fixture) {

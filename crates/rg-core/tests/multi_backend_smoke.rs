@@ -4230,15 +4230,17 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         Some(winner)
     )
     .await
-    .unwrap());
-    assert!(!pull_request_ops::compare_and_swap_open_head_sha(
+    .unwrap()
+    .is_some());
+    assert!(pull_request_ops::compare_and_swap_open_head_sha(
         &db,
         prs[0].id,
         Some(recreated),
         Some(stale)
     )
     .await
-    .unwrap());
+    .unwrap()
+    .is_none());
     assert_eq!(
         pull_request_ops::find_by_id(&db, prs[0].id)
             .await
@@ -4259,14 +4261,15 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         "a successful per-PR CAS must not advance the frozen neighbour"
     );
     assert!(
-        !pull_request_ops::compare_and_swap_open_head_sha(
+        pull_request_ops::compare_and_swap_open_head_sha(
             &db,
             prs[3].id,
             Some(initial),
             Some(stale)
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .is_none(),
         "closed PRs cannot advance even with the expected head"
     );
     for pr in &prs[3..] {
@@ -8109,7 +8112,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("run a stale PR-head compare-and-swap");
     assert!(
-        !stale_swap,
+        stale_swap.is_none(),
         "a stale expected head must lose on every database backend"
     );
     let after_stale_swap = rg_db::ops::pull_request_ops::find_by_id(&db, head_pr.id)

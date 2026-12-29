@@ -633,9 +633,19 @@ pub struct OpenHeadShaRefresh {
     pub moved: std::collections::HashMap<i64, Option<String>>,
 }
 
+/// The head SHA and timestamp committed by a conditional open-PR head update.
+///
+/// Returned directly from the write so callers can emit `pull_request.synchronize`
+/// and update their in-memory snapshot without re-reading the row after COMMIT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadMove {
+    pub head_sha: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Replace one open PR head only while it still has the observed value.
 ///
-/// Returning `false` makes a lost compare-and-swap a first-class outcome. The
+/// Returning `None` makes a lost compare-and-swap a first-class outcome. The
 /// caller can re-read its authoritative branch ref instead of overwriting the
 /// concurrent winner or disguising the race as a database error.
 ///
@@ -647,7 +657,7 @@ pub async fn compare_and_swap_open_head_sha(
     pr_id: i64,
     expected_head: Option<&str>,
     head_sha: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<HeadMove>> {
     let transaction = db.begin().await.context("db: begin a PR head move")?;
     let moved = swap_open_head(&transaction, pr_id, expected_head, head_sha).await?;
     transaction
@@ -660,6 +670,8 @@ pub async fn compare_and_swap_open_head_sha(
 /// The consent to merge that went together with the head it was given for.
 #[derive(Debug)]
 pub struct WithdrawnConsent {
+    /// The head SHA and timestamp committed by the head move.
+    pub moved: HeadMove,
     /// Auto-merge was on.
     pub auto_merge: bool,
     /// The attempt that was waiting in the merge queue. What was built for it is
@@ -683,10 +695,11 @@ pub async fn move_open_head_without_consent(
     reason: &str,
 ) -> Result<Option<WithdrawnConsent>> {
     let transaction = db.begin().await.context("db: begin a PR head move")?;
-    if !swap_open_head(&transaction, pr_id, expected_head, head_sha).await? {
+    let Some(moved) = swap_open_head(&transaction, pr_id, expected_head, head_sha).await? else {
         return Ok(None);
-    }
+    };
     let withdrawn = WithdrawnConsent {
+        moved,
         auto_merge: disarm_auto_merge(&transaction, pr_id).await?,
         queue_entry: super::merge_queue_ops::withdraw_in_transaction(&transaction, pr_id, reason)
             .await?,
@@ -703,7 +716,8 @@ async fn swap_open_head(
     pr_id: i64,
     expected_head: Option<&str>,
     head_sha: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<HeadMove>> {
+    let updated_at = chrono::Utc::now();
     let expected_head = match expected_head {
         Some(expected) => pull_request::Column::HeadSha.eq(expected),
         None => pull_request::Column::HeadSha.is_null(),
@@ -713,10 +727,7 @@ async fn swap_open_head(
             pull_request::Column::HeadSha,
             Expr::value(head_sha.map(str::to_string)),
         )
-        .col_expr(
-            pull_request::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
+        .col_expr(pull_request::Column::UpdatedAt, Expr::value(updated_at))
         .filter(pull_request::Column::Id.eq(pr_id))
         .filter(pull_request::Column::State.eq("open"))
         .filter(expected_head)
@@ -728,8 +739,13 @@ async fn swap_open_head(
         // What the merge queue could not do with the old head says nothing about
         // the new one.
         super::merge_queue_ops::forget_failures_of_old_head(transaction, pr_id).await?;
+        Ok(Some(HeadMove {
+            head_sha: head_sha.map(str::to_string),
+            updated_at,
+        }))
+    } else {
+        Ok(None)
     }
-    Ok(moved)
 }
 
 /// Refresh open PR head SHAs after a branch move, including fork PRs whose
@@ -779,7 +795,10 @@ where
             continue;
         }
 
-        if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha).await? {
+        if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha)
+            .await?
+            .is_some()
+        {
             moved.insert(pr.id, pr.head_sha);
         } else {
             stale_rows += 1;
