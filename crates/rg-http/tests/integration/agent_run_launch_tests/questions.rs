@@ -949,6 +949,42 @@ async fn an_answer_goes_by_what_there_is_when_its_run_is_written() {
     assert_eq!(f.runs_here().await.len(), 2);
 }
 
+/// An issue that is created for the bot begins from nothing: its task has neither the
+/// question the bot asked on another issue nor a word of answers, and that question goes
+/// on waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_issue_for_the_bot_has_no_question_in_its_task() {
+    let f = fixture().await;
+    let asked = f.asked(QUESTION).await;
+    let response = f
+        .http
+        .post(f.issue_url(""))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({
+            "title": "Another one", "body": "Do this too.", "assignee": f.bot.username,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+    let run = f.last_run().await;
+    assert_ne!(run.id, asked.id, "the new issue started nothing");
+    assert_ne!(run.issue_id, asked.issue_id);
+    assert_eq!((run.iteration, run.answers_question_id), (1, None));
+    let task = run.task.unwrap();
+    assert!(task.contains("assigned you issue #"), "{task}");
+    assert!(task.contains("Do this too."), "{task}");
+    for foreign in [
+        QUESTION,
+        "Your question",
+        "The answer of",
+        "earlier run of yours",
+    ] {
+        assert!(!task.contains(foreign), "{foreign:?} in {task}");
+    }
+    assert_eq!(f.shown(asked.id).await["waiting"], true);
+}
+
 /// The day's limit refuses an answer, and the question stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_answer_leaves_the_question_open() {
