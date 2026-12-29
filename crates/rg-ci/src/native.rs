@@ -92,6 +92,27 @@ impl StartedBy {
         }
     }
 
+    /// Whether `file` runs for `event` and activity type `action`: native files
+    /// have no `types:` filter, so they honour the same default activity-type
+    /// set as Actions (notably excluding `ready_for_review` on `pull_request`),
+    /// while preserving `Unsaid` and unknown-action (`None`) retries.
+    pub(crate) fn matches_event_action(&self, event: &str, action: Option<&str>) -> bool {
+        self.is(event) && crate::trigger_rules::action_matches_filter(event, None, action)
+    }
+
+    /// Why `event` (with optional `action`) does not start `file`.
+    pub(crate) fn why_not_action(&self, file: &str, event: &str, action: Option<&str>) -> String {
+        if self.is(event) {
+            if let Some(action) = action.filter(|a| !a.is_empty()) {
+                return format!(
+                    "{file} does not run for {event} action {action} (native files only run for \
+                     default {event} activity types)"
+                );
+            }
+        }
+        self.why_not(file, event)
+    }
+
     /// Why `event` does not start `file`.
     pub(crate) fn why_not(&self, file: &str, event: &str) -> String {
         match self {

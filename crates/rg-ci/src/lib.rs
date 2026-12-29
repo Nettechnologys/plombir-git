@@ -6216,8 +6216,8 @@ fn read_ci_config_with_inputs(
     };
     let started_by =
         native::StartedBy::read(ci_filename, &ci_yml).map_err(rg_core::error::invalid_request)?;
-    if !started_by.is(invocation.event) {
-        let why = started_by.why_not(ci_filename, invocation.event);
+    if !started_by.matches_event_action(invocation.event, invocation.event_action) {
+        let why = started_by.why_not_action(ci_filename, invocation.event, invocation.event_action);
         return Err(untriggered(match untriggered_dir {
             Some(dir) => format!(
                 "no workflow in {dir}/ is triggered by event {} on {ref_name}, and {why}",
@@ -6236,6 +6236,20 @@ fn read_ci_config_with_inputs(
     let mut config: CiConfig = rg_core::yaml::from_str(&ci_yml).map_err(|e| {
         rg_core::error::invalid_request(format!("failed to parse {ci_filename}: {e}"))
     })?;
+    // Persist the triggering `event_action` in `job_context` without setting
+    // `steps`, `secrets`, `services`, or `actions`, so native jobs keep their
+    // flat-script execution mode while retries reproduce the exact event action
+    // instead of falling back to `None` and matching unrelated Actions `types:`.
+    if let Some(raw_action) = invocation.event_action.filter(|action| !action.is_empty()) {
+        for job in config.jobs.values_mut() {
+            if job.job_context.is_none() {
+                job.job_context = Some(rg_process::ci_steps::JobContext {
+                    event_action: Some(raw_action.to_owned()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     if let Some(reason) = started_by.note(ci_filename) {
         config.note_workflow(config::WorkflowNote {
             file: ci_filename.to_owned(),
@@ -7460,7 +7474,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         };
         // What else is wrong with the file is for the trigger to say, and a file
         // without a job is wrong.
-        Ok(native.started_by.is(event)
+        Ok(native.started_by.matches_event_action(event, event_action)
             && rg_core::yaml::from_str::<CiConfig>(&native.yaml).map_or(true, |config| {
                 config.jobs.is_empty() || config.jobs.values().any(|job| is_for_ref(job, ref_name))
             }))
