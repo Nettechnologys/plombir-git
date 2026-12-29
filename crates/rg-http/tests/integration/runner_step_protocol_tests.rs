@@ -4132,6 +4132,16 @@ async fn the_server_takes_no_archive_past_its_limit() {
     let handed = poll(&base, &seeded, None).await;
     let handed: serde_json::Value = handed.json().await.unwrap();
     assert_eq!(handed["archive_max_bytes"], limit, "{handed}");
+    let started = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
 
     let limit = usize::try_from(limit).unwrap();
     for (route, taken) in [
