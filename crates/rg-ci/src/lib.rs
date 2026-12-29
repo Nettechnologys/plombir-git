@@ -2145,12 +2145,22 @@ async fn create_variant_jobs(
         let cache_paths = cache_paths
             .map(|paths| serde_json::to_string(&paths))
             .transpose()?;
-        let artifacts = built_in_actions
-            .artifact_of_the_row(job_config, &fields, &variant)?
-            .map(|(name, paths)| {
-                serde_json::to_string(&serde_json::json!({ "name": name, "paths": paths }))
-            })
-            .transpose()?;
+        let artifacts = built_in_actions.artifact_of_the_row(job_config, &fields, &variant)?;
+        let mut promoted_upload: Option<(String, Vec<String>)> = None;
+        let artifacts = match artifacts {
+            Some((name, paths))
+                if job_config.steps.is_some()
+                    && !rg_process::kept_files::is_legacy_artifact_name(&name) =>
+            {
+                promoted_upload = Some((name, paths));
+                None
+            }
+            Some((name, paths)) => Some(serde_json::to_string(&serde_json::json!({
+                "name": name,
+                "paths": paths
+            }))?),
+            None => None,
+        };
         // Every variant names its matrix job and carries the job's
         // strategy: `fail-fast` and `max-parallel` are read off the rows.
         let matrix = match &job_config.matrix_strategy {
@@ -2188,6 +2198,60 @@ async fn create_variant_jobs(
                 read_unset_as_empty(&mut context, &variant);
                 let refused =
                     built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
+                // M1 / M2: if any `BuiltIn::Artifact` in `context.actions` has
+                // a non-legacy name (e.g. from matrix expansion) or matches a
+                // promoted row upload, upgrade it in place into `BuiltIn::Upload`
+                // so it keeps its position, condition, id and runtime
+                // expressions, runs on protocol 11, and is never published twice.
+                let mut upgraded = false;
+                for action in &mut context.actions {
+                    let needs_upgrade = matches!(
+                        &action.does,
+                        rg_process::ci_steps::BuiltIn::Artifact { name, .. }
+                            if promoted_upload.is_some()
+                                || (!name.contains("${{")
+                                    && !rg_process::kept_files::is_legacy_artifact_name(name))
+                    );
+                    if needs_upgrade {
+                        if let rg_process::ci_steps::BuiltIn::Artifact {
+                            name: existing_name,
+                            paths: existing_paths,
+                        } = &action.does
+                        {
+                            let dyn_name = existing_name.clone();
+                            let dyn_paths = existing_paths.clone();
+                            action.does = rg_process::ci_steps::BuiltIn::Upload {
+                                name: dyn_name,
+                                paths: dyn_paths,
+                                if_no_files_found: Default::default(),
+                                retention_days: None,
+                                overwrite: false,
+                                include_hidden_files: true,
+                            };
+                            action.answered_before = false;
+                            upgraded = true;
+                        }
+                    }
+                }
+                if let Some((name, paths)) = promoted_upload.take().filter(|_| !upgraded) {
+                    context.actions.push(rg_process::ci_steps::BuiltInAction {
+                        after: job_config.steps.as_ref().map_or(0, Vec::len),
+                        id: None,
+                        uses: "actions/upload-artifact".to_owned(),
+                        condition: "success()".to_owned(),
+                        env: Default::default(),
+                        matrix: variant.in_conditions(),
+                        does: rg_process::ci_steps::BuiltIn::Upload {
+                            name,
+                            paths,
+                            if_no_files_found: Default::default(),
+                            retention_days: None,
+                            overwrite: false,
+                            include_hidden_files: true,
+                        },
+                        answered_before: false,
+                    });
+                }
                 field_refused = field_refused.or(refused);
                 let context = serde_json::to_string(&context).context("serialize job context")?;
                 let context = paid(context)?;
@@ -4287,7 +4351,12 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
             } else {
                 artifacts
             };
-            if let Err(error) = artifact_spec(name, artifacts) {
+            let check = if of_actions {
+                actions_artifact_spec(name, artifacts)
+            } else {
+                artifact_spec(name, artifacts)
+            };
+            if let Err(error) = check {
                 return Err(rg_core::error::invalid_request(format!(
                     "job '{name}' has an unusable artifacts block: {error}"
                 )));
@@ -4313,6 +4382,18 @@ pub(crate) fn artifact_spec(
         .clone()
         .unwrap_or_else(|| job_name.to_owned());
     rg_process::kept_files::check_artifact(&name, &artifacts.paths)?;
+    Ok((name, artifacts.paths.clone()))
+}
+
+pub(crate) fn actions_artifact_spec(
+    job_name: &str,
+    artifacts: &config::ArtifactsConfig,
+) -> std::result::Result<(String, Vec<String>), String> {
+    let name = artifacts
+        .name
+        .clone()
+        .unwrap_or_else(|| job_name.to_owned());
+    rg_process::kept_files::check_actions_artifact(&name, &artifacts.paths)?;
     Ok((name, artifacts.paths.clone()))
 }
 
@@ -4440,14 +4521,17 @@ fn artifact_of_variant(
             .clone()
             .unwrap_or_else(|| artifacts.paths.clone()),
     };
-    artifact_spec(&variant.name, &artifacts)
-        .map(Some)
-        .map_err(|error| {
-            rg_core::error::invalid_request(format!(
-                "job '{}' has an unusable artifacts block: {error}",
-                variant.name
-            ))
-        })
+    let check = if job_config.steps.is_some() {
+        actions_artifact_spec(&variant.name, &artifacts)
+    } else {
+        artifact_spec(&variant.name, &artifacts)
+    };
+    check.map(Some).map_err(|error| {
+        rg_core::error::invalid_request(format!(
+            "job '{}' has an unusable artifacts block: {error}",
+            variant.name
+        ))
+    })
 }
 
 /// `action`, which the runner decides, as it is stored with this variant of the
@@ -4495,13 +4579,103 @@ fn built_in_action(
         ..job_config.clone()
     };
     let data = JobData::of(rows, &job, variant)?;
-    let paths = read.paths.iter().map(|path| data.fill(path)).collect();
     let does = if is_cache {
+        let paths = read.paths.iter().map(|path| data.fill(path)).collect();
         rg_process::ci_steps::BuiltIn::Cache {
             key: data.cache_key(&read.name),
             paths,
         }
+    } else if let Some(download) = action.download {
+        let name = download
+            .name
+            .as_deref()
+            .map(|text| data.fill(text))
+            .filter(|text| !text.trim().is_empty());
+        let pattern = download
+            .pattern
+            .as_deref()
+            .map(|text| data.fill(text))
+            .filter(|text| !text.trim().is_empty());
+        let path = data.fill(&download.path);
+        let settled = |text: &str| !text.contains("${{");
+        if name.as_deref().is_some_and(settled) && pattern.as_deref().is_some_and(settled) {
+            return Err(rg_core::error::invalid_request(format!(
+                "job '{}': actions/download-artifact inputs 'name' and 'pattern' cannot be used \
+                 together",
+                variant.name
+            )));
+        }
+        if let Some(name) = name.as_deref().filter(|text| settled(text)) {
+            rg_process::kept_files::check_actions_artifact_name(name.trim()).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'name': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if let Some(pattern) = pattern.as_deref().filter(|text| settled(text)) {
+            rg_process::kept_paths::check_artifact_pattern(pattern.trim()).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'pattern': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if settled(&path) {
+            let wanted = rg_process::artifact_files::Wanted {
+                name: None,
+                pattern: None,
+                path: if path.trim().is_empty() {
+                    ".".to_owned()
+                } else {
+                    path.trim().to_owned()
+                },
+                merge: download.merge,
+            };
+            wanted.check().map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'path': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        rg_process::ci_steps::BuiltIn::Download {
+            name,
+            pattern,
+            path,
+            merge: download.merge,
+        }
+    } else if let Some(upload) = action.upload {
+        let name = data.fill(&read.name);
+        let paths: Vec<String> = read.paths.iter().map(|path| data.fill(path)).collect();
+        if !name.contains("${{") {
+            rg_process::kept_files::check_actions_artifact_name(&name).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}' has an unusable artifacts block: {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if paths.iter().all(|path| !path.contains("${{")) {
+            rg_process::kept_files::check_actions_artifact("artifact", &paths).map_err(
+                |error| {
+                    rg_core::error::invalid_request(format!(
+                        "job '{}' has an unusable artifacts block: {error}",
+                        variant.name
+                    ))
+                },
+            )?;
+        }
+        rg_process::ci_steps::BuiltIn::Upload {
+            name,
+            paths,
+            if_no_files_found: upload.if_no_files_found,
+            retention_days: upload.retention_days,
+            overwrite: upload.overwrite,
+            include_hidden_files: upload.include_hidden_files,
+        }
     } else {
+        let paths = read.paths.iter().map(|path| data.fill(path)).collect();
         rg_process::ci_steps::BuiltIn::Artifact {
             name: data.fill(&read.name),
             paths,
@@ -4736,7 +4910,9 @@ fn with_actions_of_variant(
             // The last one is the job's, whoever decides those before it.
             at_run_time.retain(|earlier| {
                 !(action.cache.is_some() && earlier.cache.is_some()
-                    || action.artifacts.is_some() && earlier.artifacts.is_some())
+                    || action.artifacts.is_some()
+                        && earlier.artifacts.is_some()
+                        && earlier.upload.is_none())
             });
             take_action(&mut chosen, action);
         }
@@ -5360,7 +5536,11 @@ fn resolve_action_job_fields(
                 name: name.cloned(),
                 paths: paths.clone(),
             };
-            let rule = artifact_spec(&variant.name, &left).err();
+            let rule = if config.steps.is_some() {
+                actions_artifact_spec(&variant.name, &left).err()
+            } else {
+                artifact_spec(&variant.name, &left).err()
+            };
             artifact_refused = rule
                 .filter(|_| !unset_in_it.is_empty())
                 .map(|rule| unset_in_it.refusal(&format!("actions/upload-artifact: {rule}")));
@@ -15682,6 +15862,9 @@ mod artifact_publication_tests {
         let mut found = Vec::new();
         for entry in archive.entries().unwrap() {
             let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let path = entry.path().unwrap().display().to_string();
             let mut content = String::new();
             std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
@@ -15740,8 +15923,8 @@ mod artifact_publication_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            settled.status, "success",
-            "artifact publication failure must not rewrite the script result"
+            settled.status, "failed",
+            "M6: for Actions workflows an unwritable journal / storage error fails the job"
         );
         assert!(
             settled
@@ -15766,6 +15949,56 @@ mod artifact_publication_tests {
             std::fs::read_dir(&artifact_dir).is_err(),
             "the embedded runner wrote final artifact bytes without durable recovery intent"
         );
+    }
+
+    /// M6 companion: native `.plombir-git-ci.yml` jobs keep their non-fatal
+    /// warning policy when artifact storage fails, unlike Actions jobs.
+    #[tokio::test]
+    async fn native_ci_artifact_storage_failure_keeps_job_successful() {
+        let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
+        // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
+        let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
+        std::fs::remove_file(repo_path.join(".gitea/workflows/build.yml")).unwrap();
+        std::fs::write(repo_path.join(".plombir-git-ci.yml"), native_cfg).unwrap();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "Use native CI config"],
+        ] {
+            assert!(git.run(&args, Some(&repo_path)).unwrap().success());
+        }
+        let sha = git
+            .run(&["rev-parse", "HEAD"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_owned();
+        let pipeline_id = trigger_graph(&db, temp.path(), &repo_path, repo.id, &sha, user.id).await;
+        let job = only_job(&db, pipeline_id).await;
+        assert!(job.steps.is_none(), "native job must not have steps");
+
+        std::fs::create_dir_all(temp.path().join("_deleted")).unwrap();
+        std::fs::write(temp.path().join("_deleted/journal"), b"not a directory").unwrap();
+
+        let mut runner =
+            PipelineRunner::new_local_only(db.clone(), temp.path(), &repo_path, pipeline_id);
+        runner.set_repo_id(repo.id);
+        runner.set_allow_host_runner(true);
+        runner.run().await.unwrap();
+
+        let settled = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.status, "success",
+            "M6: native CI storage error must remain non-fatal: {:?}",
+            settled.log
+        );
+        assert!(settled
+            .log
+            .unwrap_or_default()
+            .contains("was not published"));
     }
 
     /// A job that fails publishes nothing, and a declaration whose paths the
@@ -17672,10 +17905,31 @@ jobs:
                 .unwrap()
                 .into_iter()
                 .map(|job| {
-                    let artifacts: serde_json::Value =
-                        serde_json::from_str(job.artifacts.as_deref().expect("an artifact"))
-                            .unwrap();
-                    (job.name, artifacts["name"].as_str().unwrap().to_owned())
+                    let name = if let Some(raw) = job.artifacts.as_deref() {
+                        let artifacts: serde_json::Value = serde_json::from_str(raw).unwrap();
+                        artifacts["name"].as_str().unwrap().to_owned()
+                    } else {
+                        // M2: runtime env.* artifact names run in-step as `BuiltIn::Upload`
+                        // with `${{ env.VAR }}` resolved from `job.variables` at runtime.
+                        let ctx: serde_json::Value =
+                            serde_json::from_str(job.job_context.as_deref().expect("job_context"))
+                                .unwrap();
+                        let raw_name = ctx["actions"][0]["does"]["upload"]["name"]
+                            .as_str()
+                            .expect("an artifact")
+                            .to_owned();
+                        let vars: std::collections::HashMap<String, String> = job
+                            .variables
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default();
+                        let mut rendered = raw_name.replace("${CI_REF_NAME}", "main");
+                        for (k, v) in vars {
+                            rendered = rendered.replace(&format!("${{{{ env.{k} }}}}"), &v);
+                        }
+                        rendered
+                    };
+                    (job.name, name)
                 })
                 .collect(),
         )
@@ -18384,9 +18638,13 @@ jobs:
             json(&jobs[0].cache_paths),
             serde_json::json!(["a/${LABEL}"])
         );
+        // H3: `upload-artifact` appears before `run:`, so it runs in-step as
+        // `BuiltIn::Upload`, which the runner fills in — therefore `vars.TITLE`
+        // is sealed (`${PLOMBIR_GIT_DOLLAR}{LABEL}`) and `env.JOB` stays an
+        // expression for the runner to read.
         assert_eq!(
-            json(&jobs[0].artifacts)["paths"],
-            serde_json::json!(["a/${LABEL}", "b/${LABEL}"])
+            json(&jobs[0].job_context)["actions"][0]["does"]["upload"]["paths"],
+            serde_json::json!([format!("a/{sealed}"), "b/${{ env.JOB }}"])
         );
         assert_eq!(jobs[0].display_name.as_deref(), Some("of ${LABEL}"));
         assert_eq!(json(&jobs[0].steps)[0]["run"], "echo '${LABEL}'");
@@ -19991,12 +20249,12 @@ jobs:
     /// no step can mend.
     #[tokio::test]
     async fn a_name_no_artifact_may_have_is_refused_before_the_job_runs() {
-        const WORKFLOW: &str = "on: push\njobs:\n  a:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with: { path: \"${{ env.OUT }}\", name: not a name }\n";
+        const WORKFLOW: &str = "on: push\njobs:\n  a:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with: { path: \"${{ env.OUT }}\", name: \"bad:name\" }\n";
         let error = publish_pipeline_on(WORKFLOW, &[], "push", None)
             .await
             .map(|_| ())
             .expect_err("no artifact has such a name");
-        assert!(format!("{error:#}").contains("not a name"), "{error:#}");
+        assert!(format!("{error:#}").contains("bad:name"), "{error:#}");
     }
 
     /// A script the engine loses its way in still runs, and its log says that
@@ -26218,6 +26476,7 @@ mod javascript_action_tests {
                     built_in: &[],
                     caches: None,
                     cache_was_there: false,
+                    artifacts: None,
                     tool_cache: Some(&tool_cache),
                     live: None,
                     uncut: None,

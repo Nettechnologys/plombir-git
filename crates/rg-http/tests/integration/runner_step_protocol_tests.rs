@@ -3389,6 +3389,17 @@ async fn run_within(
     workflow: &str,
     started: Started<'_>,
 ) -> Ran {
+    run_within_options(limits, false, runner, files, workflow, started).await
+}
+
+async fn run_within_options(
+    limits: rg_core::storage_quota::StorageLimits,
+    docker_enabled: bool,
+    runner: &str,
+    files: &[(&str, &str)],
+    workflow: &str,
+    started: Started<'_>,
+) -> Ran {
     use sea_orm::ConnectionTrait;
 
     let external = runner == "external";
@@ -3415,7 +3426,8 @@ async fn run_within(
         },
     );
     state.external_runners = external;
-    state.allow_host_runner = !external;
+    state.allow_host_runner = !external && !docker_enabled;
+    state.docker_enabled = !external && docker_enabled;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = rg_http::create_router_for_test(state);
@@ -3845,12 +3857,12 @@ async fn a_built_in_action_a_step_made_unusable_fails_its_job_on_both_runners() 
         (
             "upload-artifact",
             r#"name: "${{ env.NOBODY }}", path: out"#,
-            "artifact name must contain 1-100 characters",
+            "artifact name must contain 1-255 bytes",
         ),
         (
             "upload-artifact",
-            r#"name: "${{ env.SPACED }}", path: out"#,
-            "artifact name 'not a name' must use only",
+            r#"name: "${{ env.BAD }}", path: out"#,
+            "artifact name 'not:a/name' contains forbidden character",
         ),
         (
             "upload-artifact",
@@ -3886,7 +3898,7 @@ async fn a_built_in_action_a_step_made_unusable_fails_its_job_on_both_runners() 
     steps:
       - run: |
           mkdir -p out && echo built > out/file
-          echo "SPACED=not a name" >> "$GITHUB_ENV"
+          echo "BAD=not:a/name" >> "$GITHUB_ENV"
       - id: built
         uses: actions/{action}@v4
         with: {{ {with} }}
@@ -3998,11 +4010,31 @@ async fn an_artifact_past_the_limit_fails_the_job_and_a_cache_does_not_on_both_r
 }
 
 /// An artifact that does not fit the quota of the repository fails its job as well.
-/// The artifact comes after the steps: none of the job sees that failure, and a job
-/// that needs it does.
+/// A trailing simple upload fails at end-of-job (and a job that needs it sees
+/// `failure()`), while an upload followed by another step runs in place so a
+/// subsequent `if: failure()` step in the same job sees the failure (H3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_artifact_past_the_quota_fails_the_job_on_both_runners() {
-    let workflow = r#"on: push
+    let trailing_workflow = r#"on: push
+jobs:
+  artifact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: { key: "deps", path: small }
+      - run: |
+          mkdir -p small large && echo built > small/file
+          head -c 1000000 /dev/zero > large/file
+      - uses: actions/upload-artifact@v4
+        with: { name: "large", path: large }
+  after:
+    runs-on: ubuntu-latest
+    needs: [artifact]
+    if: failure()
+    steps:
+      - run: echo "next-$((1 + 1))"
+"#;
+    let mid_job_workflow = r#"on: push
 jobs:
   artifact:
     runs-on: ubuntu-latest
@@ -4028,7 +4060,7 @@ jobs:
         ..Default::default()
     };
     for runner in RUNNERS {
-        let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+        let ran = run_within(limits, runner, &[], trailing_workflow, Started::Push).await;
         let ended = ["artifact", "after"].map(|job| &*ran.jobs[job].status);
         let [log, after] = ["artifact", "after"].map(|job| ran.log(job));
         assert_eq!(ended, ["failed", "success"], "{runner}: {log}\n{after}");
@@ -4038,10 +4070,26 @@ jobs:
             log.contains(said) && log.contains("quota"),
             "{runner}: {log}"
         );
-        assert!(!log.contains("same-2"), "{runner}: {log}");
         assert!(after.contains("next-2"), "{runner}: {after}");
         assert!(ran.artifacts().await.is_empty(), "{runner}");
         assert!(!ran.cached("deps").await, "{runner}");
+
+        let ran_mid = run_within(limits, runner, &[], mid_job_workflow, Started::Push).await;
+        let ended_mid = ["artifact", "after"].map(|job| &*ran_mid.jobs[job].status);
+        let [log_mid, after_mid] = ["artifact", "after"].map(|job| ran_mid.log(job));
+        assert_eq!(
+            ended_mid,
+            ["failed", "success"],
+            "{runner}: {log_mid}\n{after_mid}"
+        );
+        assert!(log_mid.contains("quota"), "{runner}: {log_mid}");
+        assert!(
+            log_mid.contains("same-2"),
+            "{runner}: mid-job upload failure must be visible to following if: failure(): {log_mid}"
+        );
+        assert!(after_mid.contains("next-2"), "{runner}: {after_mid}");
+        assert!(ran_mid.artifacts().await.is_empty(), "{runner}");
+        assert!(!ran_mid.cached("deps").await, "{runner}");
     }
 }
 
@@ -6014,6 +6062,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: kept
+          include-hidden-files: true
           path: |
             out/**/*.txt
             ~/.report/*.xml
@@ -7198,4 +7247,2376 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
             ("success".to_string(), Some("success".to_string())),
         ]
     );
+}
+
+/// card_d61ee4bcf922: `python-publish.yml`-style build → download (no `dist/dist`),
+/// multiple uploads in one job, spaced names (`SARIF file`), `${{ github.workspace }}`,
+/// `retention-days`, `include-hidden-files: false` vs default `true`,
+/// `if-no-files-found: warn|ignore`, normal relative symlinks, and public download
+/// `Content-Disposition` — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn python_publish_and_multi_upload_download_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p dist target out/node_modules/.bin out/node_modules/pkg out/lib
+          echo wheel-v1 > dist/pkg-1.0.whl
+          echo hidden-dist > dist/.hidden
+          echo jar-v1 > target/app.jar
+          echo visible-out > out/visible.txt
+          echo hidden-out > out/.env
+          echo cli-body > out/node_modules/pkg/cli.js
+          ln -s ../pkg/cli.js out/node_modules/.bin/cli
+          echo elf-body > out/lib/libfoo.so.1
+          ln -s libfoo.so.1 out/lib/libfoo.so
+      - id: up_dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 5
+          compression-level: 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SARIF file
+          path: ${{ github.workspace }}/target/*.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symlinks-and-hidden
+          path: out/
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: empty-warn
+          path: does-not-exist/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: empty-ignore
+          path: does-not-exist/
+          if-no-files-found: ignore
+      - run: |
+          rm -rf dist target out
+          echo "uploaded-id [${{ steps.up_dist.outputs.artifact-id }}]"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - id: dl_dist
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: ${{ github.workspace }}/dist
+      - id: dl_sarif
+        uses: actions/download-artifact@v4
+        with:
+          name: SARIF file
+          path: sarif
+      - uses: actions/download-artifact@v4
+        with:
+          name: symlinks-and-hidden
+          path: links
+      - run: |
+          test ! -e dist/dist
+          test ! -e dist/.hidden
+          echo "whl [$(cat dist/pkg-1.0.whl)]"
+          echo "jar [$(cat sarif/app.jar)]"
+          echo "hidden [$(cat links/.env)]"
+          echo "link-cli [$(cat links/node_modules/.bin/cli)]"
+          echo "link-so [$(cat links/lib/libfoo.so)]"
+          echo "dl-dist [${{ steps.dl_dist.outputs.download-path }}]"
+          echo "dl-sarif [${{ steps.dl_sarif.outputs.download-path }}]"
+          echo "pwd [$(pwd)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let build_log = ran.log("build");
+        // L1: exactly ONE empty-match warning (from `empty-warn`); `empty-ignore` must not warn.
+        assert_eq!(
+            build_log.matches("warning: nothing was published").count(),
+            1,
+            "{runner}: expected exactly 1 empty-match warning (ignore must not warn):\n{build_log}"
+        );
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let dist_row = rows
+            .iter()
+            .find(|a| a.name == "python-package-distributions")
+            .expect("dist artifact row");
+        // L1: artifact-id output must match the exact DB row id.
+        assert!(
+            build_log.contains(&format!("uploaded-id [{}]", dist_row.id)),
+            "{runner}: artifact-id output must equal DB row id {}:\n{build_log}",
+            dist_row.id
+        );
+        let pub_log = ran.log("publish");
+        for expected in [
+            "whl [wheel-v1]",
+            "jar [jar-v1]",
+            "hidden [hidden-out]",
+            "link-cli [cli-body]",
+            "link-so [elf-body]",
+        ] {
+            assert!(
+                pub_log.contains(expected),
+                "{runner}: missing `{expected}` in:\n{pub_log}"
+            );
+        }
+        // L1: download-path outputs must match the actual workspace subdirectories.
+        let pwd = pub_log
+            .lines()
+            .find_map(|l| l.strip_prefix("pwd [")?.strip_suffix(']'))
+            .expect("pwd line");
+        assert!(
+            pub_log.contains(&format!("dl-dist [{pwd}/dist]")),
+            "{runner}: dl_dist download-path must equal {pwd}/dist:\n{pub_log}"
+        );
+        assert!(
+            pub_log.contains(&format!("dl-sarif [{pwd}/sarif]")),
+            "{runner}: dl_sarif download-path must equal {pwd}/sarif:\n{pub_log}"
+        );
+
+        // L1: verify BOTH lower and upper bounds of retention-days=5 relative to created_at.
+        let expires = chrono::DateTime::<chrono::Utc>::from(dist_row.expires_at.expect("expires"));
+        let created = dist_row.created_at;
+        let expected_expiry = created + chrono::Duration::days(5);
+        assert!(
+            expires >= expected_expiry - chrono::Duration::minutes(2)
+                && expires <= expected_expiry + chrono::Duration::minutes(2),
+            "{runner}: retention-days=5 expiry {expires} out of range around {expected_expiry}"
+        );
+
+        let sarif_row = rows
+            .iter()
+            .find(|a| a.name == "SARIF file")
+            .expect("SARIF file row");
+        let dl = reqwest::Client::new()
+            .get(format!(
+                "{}/api/v1/artifacts/{}/download",
+                ran.base, sarif_row.id
+            ))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK, "{runner}");
+        let disp = dl
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            disp.contains("SARIF%20file"),
+            "{runner}: unexpected Content-Disposition: {disp}"
+        );
+    }
+}
+
+/// card_d61ee4bcf922: matrix with `pattern`, `merge-multiple` (`false` vs `true`),
+/// single-match pattern (directly into `path`, per `actions/download-artifact` v8.0.2),
+/// zero-match pattern (success), missing named artifact (failure),
+/// `if-no-files-found: error` (failure), and `overwrite: false` warning naming the
+/// earlier job vs `overwrite: true` (no warning) — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matrix_pattern_merge_multiple_and_overwrite_warning_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux, mac]
+    steps:
+      - run: |
+          mkdir -p dist
+          echo "from-${{ matrix.os }}" > "dist/${{ matrix.os }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+
+  first_owner:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo v1 > a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-name
+          path: a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-name
+          path: a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overwritten-name
+          path: a.txt
+
+  second_owner:
+    needs: first_owner
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo v2 > a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-name
+          path: a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overwritten-name
+          path: a.txt
+          overwrite: true
+
+  collect:
+    needs: [build, second_owner]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: sep
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: merged
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-linux
+          path: single
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: win-*
+          path: empty
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-name
+          path: latest
+      - run: |
+          echo "sep-linux [$(cat sep/dist-linux/linux.txt)]"
+          echo "sep-mac [$(cat sep/dist-mac/mac.txt)]"
+          echo "merged-linux [$(cat merged/linux.txt)]"
+          echo "merged-mac [$(cat merged/mac.txt)]"
+          echo "single [$(cat single/linux.txt)]"
+          test ! -e single/dist-linux
+          echo "latest [$(cat latest/a.txt)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let first_log = ran.log("first_owner");
+        assert!(
+            first_log
+                .contains("artifact 'shared-name' was already uploaded by job 'ci/first_owner'"),
+            "{runner}: Round 2 6a: same-job duplicate upload with overwrite=false must warn:\n{first_log}"
+        );
+        let second_log = ran.log("second_owner");
+        assert!(
+            second_log
+                .contains("artifact 'shared-name' was already uploaded by job 'ci/first_owner'"),
+            "{runner}: overwrite=false must warn with other job name:\n{second_log}"
+        );
+        assert!(
+            !second_log.contains("artifact 'overwritten-name' was already uploaded"),
+            "{runner}: overwrite=true must not warn:\n{second_log}"
+        );
+        let collect_log = ran.log("collect");
+        for expected in [
+            "sep-linux [from-linux]",
+            "sep-mac [from-mac]",
+            "merged-linux [from-linux]",
+            "merged-mac [from-mac]",
+            "single [from-linux]",
+            "latest [v2]",
+        ] {
+            assert!(
+                collect_log.contains(expected),
+                "{runner}: missing `{expected}` in:\n{collect_log}"
+            );
+        }
+    }
+
+    // Missing named artifact and if-no-files-found: error must fail their jobs.
+    let failing = r#"
+on: push
+jobs:
+  no_files_err:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: missing-files
+          path: nonexistent/
+          if-no-files-found: error
+  missing_dl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: never-uploaded
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, failing).await;
+        assert_eq!(ran.pipeline.status, "failed", "{runner}");
+        assert_eq!(ran.jobs["no_files_err"].status, "failed", "{runner}");
+        assert_eq!(ran.jobs["missing_dl"].status, "failed", "{runner}");
+        assert!(
+            ran.log("missing_dl").contains("never-uploaded"),
+            "{runner}: {}",
+            ran.log("missing_dl")
+        );
+    }
+}
+
+/// card_d61ee4bcf922: a failing job uploads its test report with `if: always()`,
+/// and a downstream job with `if: always()` downloads it — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_job_uploads_report_with_if_always_and_downstream_downloads_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p reports
+          echo "<testsuite failures='1'/>" > reports/junit.xml
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-report
+          path: reports/
+  inspect:
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-report
+          path: fetched
+      - run: echo "report [$(cat fetched/junit.xml)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "failed", "{runner}");
+        assert_eq!(ran.jobs["tests"].status, "failed", "{runner}");
+        assert_eq!(ran.jobs["inspect"].status, "success", "{runner}");
+        let log = ran.log("inspect");
+        assert!(
+            log.contains("report [<testsuite failures='1'/>]"),
+            "{runner}: missing downloaded failure report in:\n{log}"
+        );
+    }
+}
+
+/// card_d61ee4bcf922: a runner below protocol 11 is never handed a job with
+/// `BuiltIn::Upload` or `BuiltIn::Download`, gets the ordinary job behind it
+/// instead, logs why the waiting job waits, and gets 426 when only the
+/// protocol-11 job remains.
+#[tokio::test]
+async fn old_runner_is_refused_protocol_11_artifact_jobs_with_426_and_log_notice() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "p11-gate").await;
+    let p11_job = job(&db, seeded.stage_id, "publish", &["echo hi"]).await;
+    let ordinary_job = job(&db, seeded.stage_id, "lint", &["echo ok"]).await;
+    let context = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/download-artifact@v4",
+            "condition": "success()",
+            "does": { "download": { "name": "dist", "path": "dist", "merge": false } },
+        }],
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p11_job, &context.to_string())
+        .await
+        .unwrap();
+
+    // Protocol 10 runner skips p11_job and takes ordinary_job behind it.
+    let first = poll(&base, &seeded, Some("10")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let body = first.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], ordinary_job);
+
+    // L1: waiting p11_job's log explains BOTH the reason and protocol 11 together.
+    let wait_log = log_of(&db, p11_job).await;
+    assert!(
+        wait_log.contains("downloads artifacts or publishes artifacts between steps")
+            && wait_log.contains("protocol 11"),
+        "waiting job log should name both the reason and protocol 11:\n{wait_log}"
+    );
+
+    // Finish ordinary_job so only p11_job remains.
+    let start = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{ordinary_job}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let finish = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{ordinary_job}/finish",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .json(&serde_json::json!({ "status": "success", "exit_code": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finish.status(), StatusCode::OK);
+
+    // Protocol 10 runner now receives 426 naming p11_job.
+    let refused = poll(&base, &seeded, Some("10")).await;
+    assert_eq!(refused.status(), StatusCode::UPGRADE_REQUIRED);
+    let msg = refused.json::<serde_json::Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        msg.contains(&format!("job #{p11_job}")) && msg.contains("protocol 11"),
+        "{msg}"
+    );
+
+    // Protocol 11 runner receives p11_job.
+    let accepted = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let body = accepted.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], p11_job);
+}
+
+/// card_d61ee4bcf922: runner artifact list and download endpoints stay strictly
+/// within the job's own pipeline — another pipeline of the same repository, an
+/// expired artifact, and a nonexistent id all answer 404.
+#[tokio::test]
+async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "pipe-scope").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+
+    // Pipeline A (seeded) gets one live artifact.
+    let job_a = job(&db, seeded.stage_id, "build-a", &["echo a"]).await;
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let tmp = tempfile::tempdir().unwrap();
+    let f_a = tmp.path().join("a.tar");
+    std::fs::write(&f_a, b"pipeline-a-bytes").unwrap();
+    let art_a = rg_core::artifact::publish_from_file(
+        &db,
+        &storage,
+        repo_id,
+        job_a,
+        "from-a",
+        &f_a,
+        16,
+        None,
+        Some(chrono::Utc::now() + chrono::Duration::days(5)),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    // Pipeline B in the SAME repository gets one live artifact, one expired artifact,
+    // and one active job assigned to the runner.
+    let pipe_b = rg_db::ops::pipeline_ops::create_pipeline(
+        &db,
+        repo_id,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .unwrap();
+    let stage_b = rg_db::ops::pipeline_ops::create_stage(&db, pipe_b.id, "s", 0)
+        .await
+        .unwrap();
+    let job_b_prev = job(&db, stage_b.id, "build-b", &["echo b"]).await;
+    let f_b = tmp.path().join("b.tar");
+    std::fs::write(&f_b, b"pipeline-b-bytes").unwrap();
+    let art_b = rg_core::artifact::publish_from_file(
+        &db,
+        &storage,
+        repo_id,
+        job_b_prev,
+        "from-b",
+        &f_b,
+        16,
+        None,
+        Some(chrono::Utc::now() + chrono::Duration::days(5)),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    let f_exp = tmp.path().join("exp.tar");
+    std::fs::write(&f_exp, b"expired-b-bytes!").unwrap();
+    let art_exp = rg_core::artifact::publish_from_file(
+        &db,
+        &storage,
+        repo_id,
+        job_b_prev,
+        "expired-b",
+        &f_exp,
+        16,
+        None,
+        Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    // Settle earlier jobs so poll picks job_b.
+    for done in [job_a, job_b_prev] {
+        rg_db::ops::pipeline_ops::update_job_result(
+            &db,
+            done,
+            "success",
+            Some(0),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let job_b = job(&db, stage_b.id, "consume-b", &["echo c"]).await;
+    let polled = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    let polled = polled.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(polled["job_id"], job_b);
+    let attempt = polled["attempt"].as_i64().unwrap();
+    let client = reqwest::Client::new();
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_b}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+
+    // List sees ONLY art_b.
+    let listed = rg_runner::api::list_job_artifacts(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_b,
+            attempt: Some(attempt),
+        },
+        &seeded.runner_token,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, art_b.id);
+    assert_eq!(listed[0].name, "from-b");
+
+    // Foreign pipeline artifact, expired artifact, and missing id all answer 404.
+    for blocked_id in [art_a.id, art_exp.id, 999_999_999] {
+        let resp = client
+            .get(format!(
+                "{base}/api/v1/runners/{}/jobs/{job_b}/artifacts/{blocked_id}",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "artifact {blocked_id} should be 404"
+        );
+    }
+
+    // Own pipeline live artifact downloads cleanly.
+    let dl = client
+        .get(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_b}/artifacts/{}",
+            seeded.runner_id, art_b.id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), b"pipeline-b-bytes");
+}
+
+/// card_d61ee4bcf922: a symlink pointing outside the destination inside an
+/// artifact archive fails the `download-artifact` step naming the symlink on
+/// both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escaping_symlink_in_downloaded_artifact_fails_step_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out
+          ln -s ../outside out/escape-link
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evil-link
+          path: out/
+  use_it:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: evil-link
+          path: landed
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "failed", "{runner}");
+        assert_eq!(ran.jobs["make"].status, "success", "{runner}");
+        assert_eq!(ran.jobs["use_it"].status, "failed", "{runner}");
+        let log = ran.log("use_it");
+        assert!(
+            log.contains("escape-link") && log.contains("../outside"),
+            "{runner}: log must name escaping symlink and target:\n{log}"
+        );
+    }
+}
+
+/// card_d61ee4bcf922: live Docker test — `build` and `publish` both run inside
+/// `alpine:3.20` containers, passing artifacts through `upload-artifact` and
+/// `download-artifact` on both the embedded and external runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live Docker daemon with alpine:3.20"]
+async fn docker_live_upload_and_download_between_jobs_in_containers() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:3.20
+    steps:
+      - run: |
+          mkdir -p dist
+          echo "built-in-docker" > dist/pkg.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:3.20
+    steps:
+      - id: dl
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: downloaded-dist/
+      - run: |
+          test ! -e downloaded-dist/dist
+          echo "docker-got [$(cat downloaded-dist/pkg.whl)] at [${{ steps.dl.outputs.download-path }}]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_within_options(
+            Default::default(),
+            true,
+            runner,
+            &[],
+            workflow,
+            Started::Push,
+        )
+        .await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let log = ran.log("publish");
+        assert!(
+            log.contains("docker-got [built-in-docker] at [/workspace/downloaded-dist]"),
+            "{runner}: missing container download output:\n{log}"
+        );
+    }
+}
+
+/// H3: a single `actions/upload-artifact` followed by later steps runs in place
+/// so edits, deletions or failures in later steps cannot alter or drop what it
+/// captured — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_job_single_upload_captures_snapshot_before_edit_delete_or_failure_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  edited:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p dist
+          echo v1 > dist/a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snap-edit
+          path: dist/
+      - run: echo v2 > dist/a.txt
+
+  deleted:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p dist
+          echo kept > dist/b.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snap-del
+          path: dist/
+      - run: rm -rf dist
+
+  fails_after:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p dist
+          echo before-fail > dist/c.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snap-fail
+          path: dist/
+      - run: exit 1
+
+  verify:
+    needs: [edited, deleted, fails_after]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: snap-edit
+          path: got-edit
+      - uses: actions/download-artifact@v4
+        with:
+          name: snap-del
+          path: got-del
+      - uses: actions/download-artifact@v4
+        with:
+          name: snap-fail
+          path: got-fail
+      - run: |
+          echo "edit [$(cat got-edit/a.txt)]"
+          echo "del [$(cat got-del/b.txt)]"
+          echo "fail [$(cat got-fail/c.txt)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.jobs["edited"].status, "success", "{runner}");
+        assert_eq!(ran.jobs["deleted"].status, "success", "{runner}");
+        assert_eq!(ran.jobs["fails_after"].status, "failed", "{runner}");
+        assert_eq!(ran.jobs["verify"].status, "success", "{runner}");
+        let log = ran.log("verify");
+        for expected in ["edit [v1]", "del [kept]", "fail [before-fail]"] {
+            assert!(
+                log.contains(expected),
+                "{runner}: missing `{expected}` in:\n{log}"
+            );
+        }
+    }
+}
+
+/// Push `workflow` into a fresh `external_runners = true` app without starting
+/// any runner, register a runner for `ubuntu-latest`, and wait until at least
+/// one job is queued so callers can test real protocol-10 vs protocol-11 polls.
+async fn push_workflow_for_poll(
+    workflow: &str,
+) -> (
+    String,
+    rg_db::DatabaseConnection,
+    i64,
+    String,
+    tempfile::TempDir,
+) {
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
+        },
+    );
+    state.external_runners = true;
+    state.allow_host_runner = false;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (token, _) = register_full(&base, "poller", "poller@example.com").await;
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "ci" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let pushed = client
+        .post(format!(
+            "{base}/api/v1/repos/poller/ci/contents/.gitea/workflows/ci.yml"
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "branch": "main",
+            "content": workflow,
+            "message": "ci",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(pushed.status().is_success());
+
+    let (registered, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "poller-runner",
+        r#"["ubuntu-latest"]"#,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Wait for the background trigger to persist the pipeline and pending jobs.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (pipelines, _) =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
+                .await
+                .unwrap();
+        if let Some(p) = pipelines.first() {
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, p.id)
+                .await
+                .unwrap();
+            if !jobs.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for workflow pipeline jobs"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    (base, db, registered.id, runner_token, dir)
+}
+
+/// H4: in a workflow containing `actions/download-artifact`, producer jobs with
+/// even a single simple trailing `actions/upload-artifact` require runner
+/// protocol 11 so mixed protocol-10 producers never omit the PAX root header;
+/// and legacy format-10 archives without a PAX header unpack gracefully.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_workflow_requires_protocol_11_on_producers_and_legacy_archive_falls_back() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p dist && echo whl > dist/pkg.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - run: cat dist/pkg.whl
+"#;
+    let (base, _db, runner_id, runner_token, _dir) = push_workflow_for_poll(workflow).await;
+    let client = reqwest::Client::new();
+    let poll_url = format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1");
+
+    // H4: protocol-10 runner must be refused (426) on the `build` producer job
+    // because the workflow uses `actions/download-artifact`.
+    let refused = client
+        .get(&poll_url)
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        StatusCode::UPGRADE_REQUIRED,
+        "H4: producer in a download workflow must not be handed to a protocol-10 runner"
+    );
+
+    // Protocol-11 runner receives `build`.
+    let accepted = client
+        .get(&poll_url)
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let body = accepted.json::<serde_json::Value>().await.unwrap();
+    assert!(
+        body["name"].as_str().unwrap_or_default().ends_with("build"),
+        "{body}"
+    );
+
+    // Part B: real format-10 archive (no global PAX header) published for a
+    // completed job and downloaded by a real protocol-11 consumer job unpacks
+    // cleanly preserving full workspace-relative paths (`dist/dist/pkg.whl`).
+    let wf_legacy = r#"
+on: push
+jobs:
+  seed_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  consume:
+    needs: seed_job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: legacy-dist
+          path: dist/
+      - run: echo "legacy [$(cat dist/dist/pkg.whl)]"
+"#;
+    let (base2, db2, runner_id2, runner_token2, dir2) = push_workflow_for_poll(wf_legacy).await;
+    let polled_seed = client
+        .get(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/poll?timeout=1"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(polled_seed.status(), StatusCode::OK);
+    let seed_body = polled_seed.json::<serde_json::Value>().await.unwrap();
+    let seed_job_id = seed_body["job_id"].as_i64().unwrap();
+    let seed_attempt = seed_body["attempt"].as_i64().unwrap();
+    let seed_claimed = rg_core::ci::ClaimedJob {
+        id: seed_job_id,
+        attempt: Some(seed_attempt),
+    };
+    let start_seed = client
+        .post(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/{seed_job_id}/start"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, seed_attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_seed.status(), StatusCode::OK);
+
+    // Build a genuine format-10 archive with NO global PAX header.
+    let legacy_tar = dir2.path().join("legacy10.tar");
+    {
+        let file = std::fs::File::create(&legacy_tar).unwrap();
+        let mut builder = tar::Builder::new(file);
+        let data = b"legacy-wheel";
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "dist/pkg.whl", &data[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let staged = rg_runner::api::stage_artifact(
+        &client,
+        &base2,
+        runner_id2,
+        seed_claimed,
+        &runner_token2,
+        &legacy_tar,
+    )
+    .await
+    .unwrap();
+    rg_runner::api::publish_artifact(
+        &client,
+        &base2,
+        runner_id2,
+        seed_claimed,
+        &runner_token2,
+        "legacy-dist",
+        &staged,
+    )
+    .await
+    .unwrap();
+    let finish_seed = client
+        .post(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/{seed_job_id}/finish"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, seed_attempt.to_string())
+        .json(&serde_json::json!({ "status": "success", "exit_code": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finish_seed.status(), StatusCode::OK);
+
+    // Now run the real protocol-11 external runner to execute `consume`.
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
+        reqwest::Client::new(),
+        base2.clone(),
+        runner_id2,
+        runner_token2,
+        rg_runner::JobLimits::default(),
+        async {
+            drop(stopped.await);
+        },
+        std::time::Duration::from_millis(200),
+    ));
+    let seed_job_row = rg_db::ops::pipeline_ops::get_job(&db2, seed_job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stage_row = rg_db::ops::pipeline_ops::get_stage_by_id(&db2, seed_job_row.stage_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let consume_job = loop {
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db2, stage_row.pipeline_id)
+            .await
+            .unwrap();
+        let consume = jobs
+            .into_iter()
+            .find(|j| j.name.ends_with("consume"))
+            .expect("consume job");
+        if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&consume.status) {
+            break consume;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for consume job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    stop.send(()).ok();
+    drop(agent.await);
+    assert_eq!(consume_job.status, "success", "{:?}", consume_job.log);
+    assert!(
+        consume_job
+            .log
+            .unwrap_or_default()
+            .contains("legacy [legacy-wheel]"),
+        "format-10 archive must unpack cleanly preserving full relative path"
+    );
+}
+
+/// M1: a single upload whose name comes from `matrix.*` (with spaces) and whose
+/// path reads `${{ env.OUT }}` modified via `GITHUB_ENV` must publish EXACTLY
+/// once using the updated `OUT` directory — never twice — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matrix_non_legacy_name_with_runtime_env_path_uploads_once_with_updated_env_on_both_runners(
+) {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      OUT: old_dir
+    strategy:
+      matrix:
+        label: ["SARIF file"]
+    steps:
+      - run: |
+          mkdir -p old_dir new_dir
+          echo from-old > old_dir/a.txt
+          echo from-new > new_dir/a.txt
+          echo "OUT=new_dir" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: ${{ env.OUT }}
+  check:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SARIF file
+          path: fetched
+      - run: echo "got [$(cat fetched/a.txt)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{runner}: M1 duplicate upload detected: {rows:?}"
+        );
+        assert_eq!(rows[0].name, "SARIF file");
+        let log = ran.log("check");
+        assert!(
+            log.contains("got [from-new]"),
+            "{runner}: upload must use runtime-updated env.OUT:\n{log}"
+        );
+    }
+}
+
+/// M2: a single upload whose `name:` reads an `env.*` variable written to
+/// `$GITHUB_ENV` (e.g. changing `"dist"` to `"SARIF file"`) promotes to
+/// protocol 11 so protocol-10 runners are refused and protocol-11 runners
+/// accept the runtime name with spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_github_env_artifact_name_requires_protocol_11_and_accepts_spaces_on_both_runners()
+{
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ART: dist
+    steps:
+      - run: |
+          mkdir -p out
+          echo payload > out/report.txt
+          echo "ART=SARIF file" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART }}
+          path: out/
+"#;
+    let (base, _db, runner_id, runner_token, _dir) = push_workflow_for_poll(workflow).await;
+    let client = reqwest::Client::new();
+    let poll_url = format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1");
+    let refused = client
+        .get(&poll_url)
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        StatusCode::UPGRADE_REQUIRED,
+        "M2: runtime env artifact name must be refused to protocol-10 runner"
+    );
+    let accepted = client
+        .get(&poll_url)
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{runner}: {rows:?}");
+        assert_eq!(rows[0].name, "SARIF file", "{runner}");
+    }
+}
+
+/// M3: when `environment.url` is the sole reader of `steps.<id>.outputs.artifact-id`
+/// on a single simple upload, the upload runs on protocol 11 and populates the
+/// deployment URL with the actual DB row id — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn environment_url_reads_single_upload_artifact_id_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: site
+      url: https://example.org/builds/${{ steps.up.outputs.artifact-id }}
+    steps:
+      - run: mkdir -p dist && echo ok > dist/a.txt
+      - id: up
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: dist/
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{runner}");
+        let expected_url = format!("https://example.org/builds/{}", rows[0].id);
+        assert_eq!(
+            ran.jobs["deploy"].environment_url.as_deref(),
+            Some(expected_url.as_str()),
+            "{runner}: M3 environment.url lost artifact-id"
+        );
+    }
+}
+
+/// M5: duplicate-name warning fires on the legacy single-upload path (both
+/// runners) AND under concurrent HTTP uploads from two jobs of the same
+/// pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_single_upload_and_concurrent_uploads_emit_duplicate_name_warning_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo v1 > a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: a.txt
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo v2 > a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: a.txt
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        assert!(
+            !ran.log("first").contains("already uploaded by job"),
+            "{runner}: first uploader must not warn:\n{}",
+            ran.log("first")
+        );
+        let second_log = ran.log("second");
+        assert!(
+            second_log.contains("artifact 'bundle' was already uploaded by job 'ci/first'"),
+            "{runner}: M5 legacy single upload must warn on duplicate name:\n{second_log}"
+        );
+    }
+
+    // Concurrent HTTP publish from two active jobs in one pipeline.
+    let (base, db, _repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "m5-race").await;
+    let job_1 = job(&db, seeded.stage_id, "first-race", &["echo 1"]).await;
+    let job_2 = job(&db, seeded.stage_id, "second-race", &["echo 2"]).await;
+    let client = reqwest::Client::new();
+    let mut claimed = Vec::new();
+    for expected_id in [job_1, job_2] {
+        let polled = poll(&base, &seeded, Some("11")).await;
+        assert_eq!(polled.status(), StatusCode::OK);
+        let body = polled.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["job_id"], expected_id);
+        let attempt = body["attempt"].as_i64().unwrap();
+        let start = client
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{expected_id}/start",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        claimed.push((expected_id, attempt));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut staged_paths = Vec::new();
+    for (jid, attempt) in &claimed {
+        let f = tmp.path().join(format!("{jid}.tar"));
+        std::fs::write(&f, b"race-bytes").unwrap();
+        let staged = rg_runner::api::stage_artifact(
+            &client,
+            &base,
+            seeded.runner_id,
+            rg_core::ci::ClaimedJob {
+                id: *jid,
+                attempt: Some(*attempt),
+            },
+            &seeded.runner_token,
+            &f,
+        )
+        .await
+        .unwrap();
+        staged_paths.push((*jid, *attempt, staged));
+    }
+    let publish_one = |(jid, attempt, staged): (i64, i64, String)| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = seeded.runner_token.clone();
+        let runner_id = seeded.runner_id;
+        async move {
+            let resp = client
+                .post(format!(
+                    "{base}/api/v1/runners/{runner_id}/jobs/{jid}/artifacts"
+                ))
+                .bearer_auth(&token)
+                .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+                .json(&serde_json::json!({
+                    "name": "race-bundle",
+                    "file_path": staged,
+                    "overwrite": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            resp.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let (r1, r2) = tokio::join!(
+        publish_one(staged_paths[0].clone()),
+        publish_one(staged_paths[1].clone())
+    );
+    let warnings: Vec<&str> = [r1["warning"].as_str(), r2["warning"].as_str()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        !warnings.is_empty(),
+        "M5: concurrent uploads of the same name must emit at least one duplicate warning: r1={r1}, r2={r2}"
+    );
+}
+
+/// H2 end-to-end on HTTP runner routes: after 128 live artifacts on attempt 1,
+/// a 129th publish fails 400; handing the interrupted job back retires attempt
+/// 1's rows so attempt 2 starts at 0/128, publishes a fresh artifact cleanly,
+/// and downstream listing sees ONLY attempt 2's artifact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn artifact_limit_128_and_retry_after_interrupt_behave_consistently_on_both_runners() {
+    let (base, db, _repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "m7-h2").await;
+    let polled_j = job(&db, seeded.stage_id, "many-ext", &["echo ok"]).await;
+    let polled = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    let body = polled.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], polled_j);
+    let attempt = body["attempt"].as_i64().unwrap();
+    let client = reqwest::Client::new();
+    let claimed = rg_core::ci::ClaimedJob {
+        id: polled_j,
+        attempt: Some(attempt),
+    };
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{polled_j}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+
+    // Seed 128 live artifacts published during running attempt 1.
+    let future = Some(chrono::Utc::now() + chrono::Duration::days(5));
+    for i in 0..rg_core::ci::MAX_ARTIFACTS_PER_JOB {
+        rg_db::ops::artifact_ops::create_artifact(
+            &db,
+            polled_j,
+            &format!("art-{i}"),
+            &format!("artifacts/jobs/{polled_j}/{i}.tar"),
+            10,
+            None,
+            future,
+        )
+        .await
+        .unwrap();
+    }
+
+    // 129th non-empty upload is refused 400 with the 128-artifact cap.
+    let tmp = tempfile::tempdir().unwrap();
+    let tar_path = tmp.path().join("payload.tar");
+    std::fs::write(&tar_path, b"payload-bytes").unwrap();
+    let staged = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        claimed,
+        &seeded.runner_token,
+        &tar_path,
+    )
+    .await
+    .unwrap();
+    let over_cap = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{polled_j}/artifacts",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .json(&serde_json::json!({
+            "name": "one-too-many",
+            "file_path": staged,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
+    let over_body = over_cap.text().await.unwrap();
+    assert!(over_body.contains("128"), "{over_body}");
+
+    // H2: hand back `polled_j` (simulating interruption after 128 uploads);
+    // attempt 2 sees 0 artifacts and can publish a fresh artifact cleanly.
+    let handed = rg_db::ops::pipeline_ops::hand_back_active_job(&db, polled_j)
+        .await
+        .unwrap();
+    assert!(matches!(handed, rg_db::ops::pipeline_ops::HandBack::Queued));
+    assert_eq!(
+        rg_db::ops::artifact_ops::count_by_job(&db, polled_j)
+            .await
+            .unwrap(),
+        0
+    );
+    let polled2 = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled2.status(), StatusCode::OK);
+    let body2 = polled2.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body2["job_id"], polled_j);
+    let attempt2 = body2["attempt"].as_i64().unwrap();
+    assert!(attempt2 > attempt);
+    let claimed2 = rg_core::ci::ClaimedJob {
+        id: polled_j,
+        attempt: Some(attempt2),
+    };
+    let start2 = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{polled_j}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt2.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start2.status(), StatusCode::OK);
+    let staged2 = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        claimed2,
+        &seeded.runner_token,
+        &tar_path,
+    )
+    .await
+    .unwrap();
+    let fresh = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{polled_j}/artifacts",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt2.to_string())
+        .json(&serde_json::json!({
+            "name": "fresh-on-retry",
+            "file_path": staged2,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::CREATED);
+    let live_on_polled = rg_db::ops::artifact_ops::list_by_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap();
+    assert!(
+        live_on_polled.iter().any(|a| a.name == "fresh-on-retry"),
+        "fresh artifact must be listed"
+    );
+    assert!(
+        !live_on_polled
+            .iter()
+            .any(|a| a.job_id == polled_j && a.name.starts_with("art-")),
+        "H2: prior-attempt artifacts of polled_j must not be listed after retry"
+    );
+}
+
+/// `retention-days: 0` + L1 short repository policy clamping: when a repository
+/// policy is 2 days, both `retention-days: 0` (default) and `retention-days: 5`
+/// (clamped to min(5, 2) = 2) expire in 2 days — on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_days_zero_and_short_repo_policy_clamp_expiry_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok > a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zero-days
+          path: a.txt
+          retention-days: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clamped-days
+          path: a.txt
+          retention-days: 5
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let zero = rows.iter().find(|r| r.name == "zero-days").unwrap();
+        let clamped = rows.iter().find(|r| r.name == "clamped-days").unwrap();
+        let z_exp = chrono::DateTime::<chrono::Utc>::from(zero.expires_at.unwrap());
+        let c_exp = chrono::DateTime::<chrono::Utc>::from(clamped.expires_at.unwrap());
+        assert!(
+            z_exp > zero.created_at + chrono::Duration::days(20),
+            "{runner}: retention-days=0 should use repository default retention (~30d), got {z_exp}"
+        );
+        let expected_c = clamped.created_at + chrono::Duration::days(5);
+        assert!(
+            c_exp >= expected_c - chrono::Duration::minutes(2)
+                && c_exp <= expected_c + chrono::Duration::minutes(2),
+            "{runner}: retention-days=5 out of bounds: {c_exp} vs {expected_c}"
+        );
+    }
+
+    // Clamping when the repository policy (2 days) is SHORTER than retention-days (5).
+    let (base, db, _repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "short-ret").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+    rg_db::ops::ci_retention_ops::upsert_policy(&db, None, repo_id, 2, 7, None)
+        .await
+        .unwrap();
+    let j = job(&db, seeded.stage_id, "pack", &["echo ok"]).await;
+    let polled = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    let body = polled.json::<serde_json::Value>().await.unwrap();
+    let attempt = body["attempt"].as_i64().unwrap();
+    let client = reqwest::Client::new();
+    let claimed = rg_core::ci::ClaimedJob {
+        id: j,
+        attempt: Some(attempt),
+    };
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{j}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let tmp = tempfile::tempdir().unwrap();
+    let tar_path = tmp.path().join("a.tar");
+    std::fs::write(&tar_path, b"hello").unwrap();
+    for (name, days) in [("zero-short", 0), ("five-short", 5)] {
+        let staged = rg_runner::api::stage_artifact(
+            &client,
+            &base,
+            seeded.runner_id,
+            claimed,
+            &seeded.runner_token,
+            &tar_path,
+        )
+        .await
+        .unwrap();
+        let resp = client
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{j}/artifacts",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .json(&serde_json::json!({
+                "name": name,
+                "file_path": staged,
+                "retention_days": days,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
+    }
+    let rows = rg_db::ops::artifact_ops::list_by_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap();
+    for name in ["zero-short", "five-short"] {
+        let row = rows.iter().find(|r| r.name == name).unwrap();
+        let exp = chrono::DateTime::<chrono::Utc>::from(row.expires_at.unwrap());
+        let expected = row.created_at + chrono::Duration::days(2);
+        assert!(
+            exp >= expected - chrono::Duration::minutes(2)
+                && exp <= expected + chrono::Duration::minutes(2),
+            "{name}: expected 2d clamped expiry around {expected}, got {exp}"
+        );
+    }
+}
+
+/// M7 on BOTH runners: 128 live artifacts + empty uploads with
+/// `if-no-files-found: ignore` and `warn` succeed on both runners, while a
+/// 129th non-empty upload fails on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runner_128_limit_allows_empty_ignore_and_warn_and_fails_129th_on_both_runners() {
+    let mut steps = String::from("      - run: echo ok > a.txt\n");
+    for i in 0..128 {
+        steps.push_str(&format!(
+            "      - uses: actions/upload-artifact@v4\n        with:\n          name: a-{i}\n          path: a.txt\n"
+        ));
+    }
+    let wf_ok = format!(
+        "on: push\njobs:\n  pack:\n    runs-on: ubuntu-latest\n    steps:\n{steps}      - uses: actions/upload-artifact@v4\n        with:\n          name: empty-129\n          path: missing/\n          if-no-files-found: ignore\n      - uses: actions/upload-artifact@v4\n        with:\n          name: empty-130\n          path: missing/\n          if-no-files-found: warn\n"
+    );
+    let wf_fail = format!(
+        "on: push\njobs:\n  pack:\n    runs-on: ubuntu-latest\n    steps:\n{steps}      - uses: actions/upload-artifact@v4\n        with:\n          name: over-129\n          path: a.txt\n"
+    );
+    for runner in RUNNERS {
+        let ran_ok = run_on(runner, &wf_ok).await;
+        assert_eq!(
+            ran_ok.pipeline.status, "success",
+            "{runner}: {:?}",
+            ran_ok.jobs
+        );
+        assert_eq!(ran_ok.artifacts().await.len(), 128, "{runner}");
+        let log_ok = ran_ok.log("pack");
+        assert_eq!(
+            log_ok.matches("warning: nothing was published").count(),
+            1,
+            "{runner}: only empty-130 (warn) should warn:\n{log_ok}"
+        );
+
+        let ran_fail = run_on(runner, &wf_fail).await;
+        assert_eq!(
+            ran_fail.pipeline.status, "failed",
+            "{runner}: {:?}",
+            ran_fail.jobs
+        );
+        assert!(
+            ran_fail.log("pack").contains("128"),
+            "{runner}: {}",
+            ran_fail.log("pack")
+        );
+    }
+}
+
+/// M6 on external runner: a single trailing Actions upload fails its job when
+/// artifact publication hits a storage/HTTP error (matching multi-upload), while
+/// a native `.plombir-git-ci.yml` job keeps its non-fatal warning policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_runner_single_actions_upload_fails_on_storage_error_while_native_ci_stays_success(
+) {
+    for (config_path, config_body, expected_status) in [
+        (
+            ".gitea/workflows/ci.yml",
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p out && echo hi > out/report.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          path: out/report.txt\n",
+            "failed",
+        ),
+        (
+            ".plombir-git-ci.yml",
+            "stages: [build]\nbuild:\n  stage: build\n  tags: [ubuntu-latest]\n  script:\n    - mkdir -p out && echo hi > out/report.txt\n  artifacts:\n    name: report\n    paths:\n      - out/report.txt\n",
+            "success",
+        ),
+    ] {
+        let (db, dir) = crate::common::setup_test_db().await;
+        let repo_root = dir.path().join("repos");
+        std::fs::create_dir_all(&repo_root).unwrap();
+
+        let mut state = crate::common::build_test_app_state_with(
+            db.clone(),
+            repo_root.clone(),
+            StateOverrides {
+                ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+                ..StateOverrides::default()
+            },
+        );
+        state.external_runners = true;
+        state.allow_host_runner = false;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = rg_http::create_router_for_test(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (token, _) = register_full(&base, "m6ext", "m6ext@example.com").await;
+        let client = reqwest::Client::new();
+        let created = client
+            .post(format!("{base}/api/v1/repos"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "name": "ci" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let pushed = client
+            .post(format!("{base}/api/v1/repos/m6ext/ci/contents/{config_path}"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "branch": "main",
+                "content": config_body,
+                "message": "ci",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(pushed.status().is_success(), "{config_path}");
+
+        // Sabotage the deletion recovery journal so artifact publication fails
+        // with a storage error on the server.
+        let journal = repo_root.join("_deleted/journal");
+        if journal.is_dir() {
+            std::fs::remove_dir_all(&journal).unwrap();
+        }
+        std::fs::create_dir_all(repo_root.join("_deleted")).unwrap();
+        std::fs::write(&journal, b"not a directory").unwrap();
+
+        let (registered, runner_token) = rg_db::ops::runner_ops::register_runner(
+            &db,
+            None,
+            repo_id,
+            "m6-ext-runner",
+            r#"["ubuntu-latest"]"#,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
+            reqwest::Client::new(),
+            base.clone(),
+            registered.id,
+            runner_token,
+            rg_runner::JobLimits::default(),
+            async {
+                drop(stopped.await);
+            },
+            std::time::Duration::from_millis(200),
+        ));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (pipeline, jobs) = loop {
+            let (pipelines, _) =
+                rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
+                    .await
+                    .unwrap();
+            if let Some(p) = pipelines.first() {
+                if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&p.status) {
+                    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, p.id)
+                        .await
+                        .unwrap();
+                    break (p.clone(), jobs);
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{config_path}: timed out waiting for pipeline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        stop.send(()).ok();
+        drop(agent.await);
+
+        assert_eq!(
+            pipeline.status, expected_status,
+            "{config_path}: jobs={jobs:?}"
+        );
+        let log = jobs[0].log.clone().unwrap_or_default();
+        assert!(
+            log.contains("was not published"),
+            "{config_path}: expected publish refusal in log:\n{log}"
+        );
+    }
+}
+
+/// Round 2 6e: in-step `BuiltIn::Upload` fails when exceeding `[limits].repo_quota_mb`
+/// on both embedded and external runners and leaves no artifact row behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_step_upload_past_repo_quota_fails_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p small large
+          echo ok > small/a.txt
+          head -c 1000000 /dev/zero > large/big.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: small
+          path: small/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: large
+          path: large/
+      - run: echo "should-not-$((1 + 1))"
+"#;
+    let limits = rg_core::storage_quota::StorageLimits {
+        repo_quota_bytes: Some(512 * 1024),
+        ..Default::default()
+    };
+    for runner in RUNNERS {
+        let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+        assert_eq!(ran.jobs["build"].status, "failed", "{runner}");
+        let log = ran.log("build");
+        assert!(
+            log.contains("quota") && !log.contains("should-not-2"),
+            "{runner}: expected quota failure stopping subsequent step:\n{log}"
+        );
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{runner}: only the small artifact should remain: {rows:?}"
+        );
+        assert_eq!(rows[0].name, "small");
+    }
+}
+
+/// Round 2 6c + 6e: `GET /runners/{id}/jobs/{job_id}/artifacts*` enforces:
+/// - missing `x-plombir-git-job-attempt` header → 400
+/// - stale attempt → 404
+/// - foreign runner → 404
+/// - renamed repository → 200 (lookup by `repo_id`)
+/// - deleted repository → 404
+/// - canceled/settled job → 409
+#[tokio::test]
+async fn runner_artifact_routes_enforce_attempt_ownership_cancellation_and_repo_lifecycle() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let seeded = seed(&base, &db, "route-acl").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+
+    // Seed one live artifact on this pipeline.
+    let producer = job(&db, seeded.stage_id, "build", &["echo ok"]).await;
+    rg_db::ops::pipeline_ops::update_job_result(
+        &db,
+        producer,
+        "success",
+        Some(0),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("ok.tar");
+    std::fs::write(&archive, b"artifact-payload").unwrap();
+    let art = rg_core::artifact::publish_from_file(
+        &db,
+        &storage,
+        repo_id,
+        producer,
+        "bundle",
+        &archive,
+        16,
+        None,
+        Some(chrono::Utc::now() + chrono::Duration::days(5)),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+
+    // Register a second (foreign) runner on the same repo.
+    let (other_runner, other_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "foreign-runner",
+        r#"["ubuntu-latest"]"#,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Poll and start the consumer job on the primary runner.
+    let consumer = job(&db, seeded.stage_id, "consume", &["echo c"]).await;
+    let polled = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled.status(), StatusCode::OK);
+    let polled = polled.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(polled["job_id"], consumer);
+    let attempt = polled["attempt"].as_i64().unwrap();
+    let client = reqwest::Client::new();
+    let start = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+
+    let list_url = format!(
+        "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts",
+        seeded.runner_id
+    );
+    let dl_url = format!("{list_url}/{}", art.id);
+
+    // 1. Missing x-plombir-git-job-attempt header → 400 on both routes.
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "missing attempt header must return 400 on {url}"
+        );
+    }
+
+    // 2. Stale attempt → 404 on both routes.
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, (attempt + 99).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "stale attempt must return 404 on {url}"
+        );
+    }
+
+    // 3. Foreign runner → 404 on both routes.
+    for url in [
+        format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts",
+            other_runner.id
+        ),
+        format!(
+            "{base}/api/v1/runners/{}/jobs/{consumer}/artifacts/{}",
+            other_runner.id, art.id
+        ),
+    ] {
+        let resp = client
+            .get(&url)
+            .bearer_auth(&other_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "foreign runner must return 404 on {url}"
+        );
+    }
+
+    // 4. Renamed repository → still 200 on both routes (scoped by repo_id).
+    let repo_row = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.name = Set("route-acl-renamed".to_string());
+    let repo_row = active_repo.update(&db).await.unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "renamed repo must keep returning 200 on {url}"
+        );
+    }
+
+    // 5. Soft-deleted repository → refused before serving any artifacts
+    // (`authenticate_runner` rejects credentials bound to a soft-deleted repo
+    // with 401; `repo_is_live` provides defense-in-depth inside the handler).
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.deleted_at = Set(Some(chrono::Utc::now()));
+    let repo_row = active_repo.update(&db).await.unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "deleted repo must refuse runner artifact requests on {url}"
+        );
+    }
+
+    // Restore repo, then cancel the consumer job → 409 on both routes.
+    let mut active_repo = repo_row.into_active_model();
+    active_repo.deleted_at = Set(None);
+    active_repo.update(&db).await.unwrap();
+    rg_db::ops::pipeline_ops::update_job_result(
+        &db,
+        consumer,
+        "canceled",
+        Some(-1),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "canceled job must return 409 on {url}"
+        );
+    }
+}
+
+/// Round 2 6b + 6d + 6e:
+/// - Unicode artifact name (`сборка 1.0`) end-to-end: upload → DB → download-artifact
+///   → public HTTP download `Content-Disposition` (RFC 5987)
+/// - `!` negation in `path:` (including `! ${{ github.workspace }}/...`)
+/// - Actions default `include-hidden-files: false` excludes `.env` and `.git/` on
+///   both single trailing uploads and protocol-11 uploads, while explicit
+///   `include-hidden-files: true` includes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unicode_name_negated_path_and_default_hidden_exclusion_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  single_default:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p box .hidden_dir
+          echo visible > box/ok.txt
+          echo secret > box/.env
+          echo h2 > .hidden_dir/secret
+      - uses: actions/upload-artifact@v4
+        with:
+          name: single-no-hidden
+          path: .
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out
+          echo keep-body > out/keep.txt
+          echo skip-body > out/skip.txt
+          echo ws-skip > out/ws-skip.txt
+          echo hidden-body > out/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: сборка 1.0
+          path: |
+            out/**
+            !out/skip.txt
+            ! ${{ github.workspace }}/out/ws-skip.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: with-hidden
+          path: out/
+          include-hidden-files: true
+
+  verify:
+    needs: [single_default, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: сборка 1.0
+          path: uni
+      - uses: actions/download-artifact@v4
+        with:
+          name: single-no-hidden
+          path: single
+      - uses: actions/download-artifact@v4
+        with:
+          name: with-hidden
+          path: hid
+      - run: |
+          echo "uni-keep [$(cat uni/keep.txt)]"
+          test ! -e uni/skip.txt
+          test ! -e uni/ws-skip.txt
+          test ! -e uni/.env
+          echo "single-ok [$(cat single/box/ok.txt)]"
+          test ! -e single/box/.env
+          test ! -e single/.hidden_dir
+          test ! -e single/.git
+          echo "hid-env [$(cat hid/.env)]"
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let log = ran.log("verify");
+        for expected in [
+            "uni-keep [keep-body]",
+            "single-ok [visible]",
+            "hid-env [hidden-body]",
+        ] {
+            assert!(
+                log.contains(expected),
+                "{runner}: missing `{expected}` in:\n{log}"
+            );
+        }
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let uni = rows
+            .iter()
+            .find(|row| row.name == "сборка 1.0")
+            .expect("unicode artifact row");
+        let resp = reqwest::Client::new()
+            .get(format!("{}/api/v1/artifacts/{}/download", ran.base, uni.id))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{runner}");
+        let disp = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            disp.contains("filename*=UTF-8''")
+                && disp.contains("%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0%201.0"),
+            "{runner}: expected RFC 5987 UTF-8 Content-Disposition, got: {disp}"
+        );
+    }
+}
+
+/// Round 2 6b: native `.plombir-git-ci.yml` `artifacts:` continues to include
+/// hidden files unchanged (only Actions `upload-artifact` defaults to `false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_ci_artifacts_continue_to_include_hidden_files() {
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
+        },
+    );
+    state.allow_host_runner = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (token, _) = register_full(&base, "nathid", "nathid@example.com").await;
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "ci" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let native_yml = "build:\n  script:\n    - mkdir -p out && echo hi > out/.env && echo ok > out/a.txt\n  artifacts:\n    name: native-out\n    paths:\n      - out\n";
+    let pushed = client
+        .post(format!(
+            "{base}/api/v1/repos/nathid/ci/contents/.plombir-git-ci.yml"
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "branch": "main",
+            "content": native_yml,
+            "message": "native ci",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(pushed.status().is_success());
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pipeline = loop {
+        let (pipelines, _) =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
+                .await
+                .unwrap();
+        if let Some(p) = pipelines.first() {
+            if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&p.status) {
+                break p.clone();
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(pipeline.status, "success");
+    let rows = rg_db::ops::artifact_ops::list_by_pipeline(&db, pipeline.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let dl = client
+        .get(format!("{base}/api/v1/artifacts/{}/download", rows[0].id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    let bytes = dl.bytes().await.unwrap();
+    let mut ar = tar::Archive::new(std::io::Cursor::new(bytes));
+    let paths: Vec<String> = ar
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p == "out/.env"),
+        "native CI artifact must still include hidden files: {paths:?}"
+    );
+}
+
+/// Round 2 #3 end-to-end: a cross-artifact symlink chain (`pivot -> ../../..`
+/// + `escape -> pivot/../../../..`) fails both `merge-multiple: true` and two
+/// sequential `download-artifact` steps on both runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_artifact_symlink_chain_fails_download_on_both_runners() {
+    let workflow = r#"
+on: push
+jobs:
+  make:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p d1/a/b/c d2/a/b/c
+          ln -s ../../.. d1/a/b/c/pivot
+          ln -s pivot/../../../.. d2/a/b/c/escape
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-1
+          path: d1/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-2
+          path: d2/
+
+  merge_step:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: art-*
+          path: .
+          merge-multiple: true
+
+  two_steps:
+    needs: make
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-1
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-2
+          path: .
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.jobs["make"].status, "success", "{runner}");
+        assert_eq!(ran.jobs["merge_step"].status, "failed", "{runner}");
+        assert_eq!(ran.jobs["two_steps"].status, "failed", "{runner}");
+        assert!(
+            ran.log("merge_step").contains("escape"),
+            "{runner}: {}",
+            ran.log("merge_step")
+        );
+        assert!(
+            ran.log("two_steps").contains("escape"),
+            "{runner}: {}",
+            ran.log("two_steps")
+        );
+    }
 }

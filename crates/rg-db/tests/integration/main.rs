@@ -61,3 +61,4 @@ mod write_pool_readers;
 
 mod notification_channels_schema;
 mod notification_due_order;
+mod pipeline_artifact_queries;

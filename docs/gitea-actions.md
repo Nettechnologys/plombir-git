@@ -1072,8 +1072,10 @@ skipped. `matrix.NAME` is the value of the job's own variant, with the
 [type](#if) the matrix gives it: `if: matrix.os == 'linux'` leaves the step
 out of the other variants. Only the `if:` of `actions/checkout`, which is done
 for every job, may not read it. A status function other than `success()` on
-`actions/cache` or `actions/upload-artifact` is refused: they run once, after a
-job that succeeded, not in the sequence.
+`actions/cache` is refused: a cache is saved once, after a job that succeeded,
+not in the sequence. `actions/upload-artifact` and `actions/download-artifact`
+support `always()`, `failure()` and `!cancelled()` and run at their position
+between steps.
 
 **A failure stops the job.** After a step fails, the steps after it are
 skipped, unless their condition asks for `failure()` or `always()`. A failing
@@ -1105,7 +1107,18 @@ would read a `${NAME}` in the output as a variable of the job. One below protoco
 10 is not handed a job with a step whose `if:` it cannot read — a number, `null`,
 `<`, a filter such as `needs.*.result`, an index, `format`, `join`, `fromJSON` or
 `case` — or that spells the `id` of a step or of a needed job in another case than
-it is declared in. The log of a job that waits for a newer runner says so. Every
+it is declared in. One below protocol 11 is not handed a job that uses
+`actions/download-artifact`, multiple `actions/upload-artifact` steps, an
+`actions/upload-artifact` followed by later steps, any `actions/upload-artifact`
+in a workflow that also uses `actions/download-artifact`,
+`if-no-files-found: error|ignore`, `retention-days` (other than `0`),
+`overwrite: true`, `include-hidden-files: true`, `if: always()` / `failure()`
+on an upload, a runtime-evaluated or non-legacy artifact name, or reads
+`steps.<id>.outputs.artifact-id` (including in `environment.url`); a job whose
+only `actions/upload-artifact` is a simple trailing step in a workflow with no
+downloads still runs on older runners (which pack workspace-relative paths
+without a global PAX root header).
+The log of a job that waits for a newer runner says so. Every
 other job of steps goes to runners of protocols 7, 8 and 9 as it did before the
 server was upgraded, and runs there as it did. That is not always what the workflow
 says, and the job's log then names what was different:
@@ -1236,7 +1249,7 @@ jobs:
 
 ## Actions
 
-A `uses:` step runs a **composite action**, or one of three actions this engine
+A `uses:` step runs a **composite action**, or one of four actions this engine
 implements itself.
 
 ### Built-in actions
@@ -1245,9 +1258,10 @@ implements itself.
 |---------|--------------|
 | `actions/checkout@…` | Nothing — the workspace already holds the pipeline's commit, so the step is skipped. Only a host job on the embedded runner can run `git` against it; in a container, and on an external runner, the workspace is files without a usable `.git` (see [What the job sees](ci.md#what-the-job-sees)). |
 | `actions/cache@…` | Translated into the native [cache](ci.md#cache). |
-| `actions/upload-artifact@…` | Translated into the native [artifacts](ci.md#artifacts) block. |
+| `actions/upload-artifact@…` | Publishes files as a pipeline artifact (native [artifacts](ci.md#artifacts) store; multiple per job and in-step execution from runner protocol 11). |
+| `actions/download-artifact@…` | Downloads and unpacks artifacts published by jobs of the **same pipeline** into the workspace (requires runner protocol 11). |
 
-These three are never loaded from a repository, whatever the version after
+These four are never loaded from a repository, whatever the version after
 the `@`.
 
 The `key`, `name` and `path` of a cache and of an artifact read `env.NAME` as it
@@ -1541,7 +1555,7 @@ anywhere it is missing:
 
 ### Inputs of the built-in actions
 
-An input the three built-in actions do not implement fails the workflow.
+An input the four built-in actions do not implement fails the workflow.
 `actions/checkout` accepts exactly:
 
 <!-- inventory: checkout-inputs -->
@@ -1587,30 +1601,89 @@ the opposite of what the workflow asked for.
 ```text
 name
 path
+if-no-files-found
+retention-days
+overwrite
+include-hidden-files
+compression-level
 ```
 
-`path` takes one path or [pattern](ci.md#paths-and-patterns) per line, `!` and `~`
-included, as the real action does. Unlike there, the archive has every file under its path from
-the workspace, not from the directory that the patterns have in common, and hidden
-files are in it. `name`
-defaults to `artifact`, as on GitHub. Both may read `matrix.NAME`, `github.*`,
-`inputs.NAME`, `github.event.inputs.NAME` and `env.NAME` — an `env.NAME` that
-itself reads the matrix included — and are resolved for each matrix variant, so
-`name: dist-${{ matrix.os }}` with `path: out-${{ matrix.os }}` publishes
-`dist-linux` from `out-linux` and `dist-mac` from `out-mac`; any other
-expression is refused by name, and so is a resolved name outside ASCII letters,
-digits, `.`, `-` and `_`, and a path that leaves the workspace — as written
-(`/${{ matrix.os }}`) or once resolved (a matrix value `../up`). A path line that
-resolves empty is no path. The rest change behaviour this artifact store
-does not implement: `retention-days` would override a policy the repository
-owns, `if-no-files-found`, `overwrite` and `include-hidden-files` each decide
-what an empty or partial match means, and `compression-level` picks an archive
-format that is not the `tar` this engine writes.
+- `path` is required and takes one path or [pattern](ci.md#paths-and-patterns)
+  per line, `!`, `~` and a leading `${{ github.workspace }}` /
+  `${{ github.workspace }}/...` prefix included. The stored `tar` archive keeps
+  workspace-relative paths for human downloads and records the common upload
+  directory in a global PAX `comment` header so `actions/download-artifact`
+  unpacks from that common root (avoiding `dist/dist`). Archives saved before
+  this upgrade (or by a protocol-10 runner without that PAX header) have no
+  recorded root, so `actions/download-artifact` unpacks them preserving their
+  full workspace-relative paths.
+- `name` defaults to `artifact` and follows GitHub's artifact naming rules: 1–255
+  bytes, no leading or trailing whitespace, not `.` or `..`, and none of
+  `" : < > | * ? \ /`, CR, LF or control characters (spaces such as `SARIF file`
+  are accepted). Both `name` and `path` may read `matrix.NAME`, `github.*`,
+  `inputs.NAME`, `github.event.inputs.NAME` and `env.NAME`.
+- `if-no-files-found` takes `warn` (default: logs a warning and succeeds),
+  `error` (fails the step) or `ignore` (succeeds without a warning).
+- `retention-days` takes a whole number from `0` to `90` (`0` means use the
+  repository's default retention policy, as on GitHub; `1`–`90` clamps expiry to
+  the minimum of `retention-days` and the repository's configured artifact
+  retention policy).
+- `overwrite` takes `true` or `false` (default `false`). **Difference from
+  GitHub:** Plombir Git keeps uploaded artifacts append-only and downloads pick
+  the latest non-expired upload. When `overwrite` is `false` and the same name
+  was already uploaded in the pipeline (by another job or by an earlier step in
+  the same job), Plombir Git logs a warning naming the earlier job instead of
+  failing; `overwrite: true` suppresses the warning without deleting the earlier
+  row, so if a newer upload has a shorter `retention-days` and expires first, an
+  older still-live upload with the same name becomes visible again.
+- `include-hidden-files` takes `true` or `false` (default `false`, matching
+  GitHub Actions: files and directories whose names start with `.`, including
+  `.git/` and `.env`, are excluded unless `include-hidden-files: true` is set;
+  native `.plombir-git-ci.yml` `artifacts:` keeps including hidden files).
+- `compression-level` takes `0`–`9` (accepted as a no-op; archives stay `tar`).
+- A job may have multiple `actions/upload-artifact` steps (up to 128 artifacts
+  per job) and may use `if: always()` or `if: failure()` to publish reports
+  after a failed step. With an `id:`, `steps.<id>.outputs.artifact-id` holds the
+  published artifact's numeric ID.
 
-**One `actions/upload-artifact` step per job.** A second one is refused by name.
-The translation keeps one artifact per job, so a second step would silently
-replace the first and the workflow would show two uploads where only the last
-one ever existed.
+`actions/download-artifact` accepts exactly:
+
+<!-- inventory: download-artifact-inputs -->
+```text
+name
+pattern
+path
+merge-multiple
+```
+
+- Downloads are strictly scoped to non-expired artifacts of the **same pipeline**
+  (no GitHub token is used). Cross-pipeline and GitHub-API inputs (`run-id`,
+  `github-token`, `repository`, `artifact-ids`) are refused by name.
+- `name` downloads the latest artifact with that exact name directly into `path`,
+  failing the step if no such artifact exists in the pipeline.
+- `pattern` matches artifact names with a linear glob (`*`, `?`, `[…]`, up to
+  1024 bytes); zero matches succeed with no files downloaded. `name` and
+  `pattern` cannot be used together.
+- `path` defaults to the workspace root (`.`), accepts a leading
+  `${{ github.workspace }}` prefix, and must stay inside the workspace. With an
+  `id:`, `steps.<id>.outputs.download-path` holds the resolved destination path.
+- `merge-multiple` takes `true` or `false` (default `false`). When a single
+  artifact is downloaded (by `name` or a `pattern`/unfiltered download matching
+  one artifact) or `merge-multiple: true`, files unpack directly into `path`
+  (matching `actions/download-artifact` v8.0.2); multiple artifacts with
+  `merge-multiple: false` unpack into `path/<artifact-name>`. On Windows runners,
+  reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`)
+  and trailing dots are refused for destination subdirectories and `path`
+  components. On case-insensitive filesystems (macOS APFS, Windows NTFS), two
+  artifacts whose names differ only in letter case (for example `dist` and
+  `Dist`) map to the same `path/<artifact-name>` directory when
+  `merge-multiple: false`, and later downloads overwrite colliding files.
+- Unpacking treats archives as untrusted: SHA-256 digests are verified, symlinks
+  pointing outside the destination or to absolute paths fail the step naming the
+  symlink (normal relative symlinks inside the tree pass), hard links may target
+  only regular files from the same archive, special files are refused, and hard
+  limits apply (128 artifacts and 200 000 entries per step, 100 000 entries per
+  archive, unpacked bytes capped by `[ci].archive_max_mb` or 4 GiB when unlimited).
 
 ## Expressions
 

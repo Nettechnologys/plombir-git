@@ -1019,6 +1019,142 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
     }
 }
 
+/// The artifacts of a job's `actions/upload-artifact` and
+/// `actions/download-artifact` steps, over the runner API.
+pub(crate) struct HttpArtifacts<'a> {
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) server: &'a str,
+    pub(crate) runner_id: i64,
+    pub(crate) job: ClaimedJob,
+    pub(crate) token: &'a str,
+    pub(crate) workspace: &'a std::path::Path,
+    pub(crate) archive_max_bytes: Option<u64>,
+}
+
+impl rg_process::ci_steps::BuiltInArtifacts for HttpArtifacts<'_> {
+    fn publish<'a>(
+        &'a self,
+        request: rg_process::ci_steps::UploadRequest<'a>,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, rg_process::ci_steps::Uploaded> {
+        Box::pin(async move {
+            let archive = crate::workspace::job_artifact_path(self.workspace);
+            let ws = self.workspace.to_path_buf();
+            let paths = request.paths.to_vec();
+            let archive_pack = archive.clone();
+            let most = self.archive_max_bytes;
+            let include_hidden = request.include_hidden_files;
+            let packing = rg_process::packing::StopOnDrop::default();
+            let stop = packing.stop();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::executor::pack_artifact_with_options(
+                    &ws,
+                    &paths,
+                    &archive_pack,
+                    most,
+                    &stop,
+                    include_hidden,
+                )
+            })
+            .await
+            .map_err(|error| format!("artifact packing task failed: {error}"))?
+            .map_err(|error| format!("{error:#}"))?;
+            if let crate::executor::PackOutcome::NoFiles(why) = outcome {
+                remove_spool_if_present(&archive).await;
+                return Ok(rg_process::ci_steps::Uploaded::NoFiles(why));
+            }
+            let staged = stage_artifact(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                &archive,
+            )
+            .await;
+            remove_spool_if_present(&archive).await;
+            let staged = staged.map_err(|error| format!("{error:#}"))?;
+            let published = publish_artifact_with_options(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+                request.name,
+                &staged,
+                request.retention_days,
+                request.overwrite,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+            Ok(rg_process::ci_steps::Uploaded::Published {
+                id: published.id,
+                warning: published.warning,
+            })
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        wanted: &'a rg_process::artifact_files::Wanted,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, Vec<String>> {
+        Box::pin(async move {
+            let listed = list_job_artifacts(
+                self.client,
+                self.server,
+                self.runner_id,
+                self.job,
+                self.token,
+            )
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+            let selected = wanted.select(&listed)?;
+            let mut budget =
+                rg_process::artifact_files::UnpackBudget::for_step(self.archive_max_bytes);
+            let download_cap = self
+                .archive_max_bytes
+                .unwrap_or(rg_process::artifact_files::DEFAULT_MAX_UNPACKED_BYTES);
+            let spool = crate::workspace::artifact_download_spool_path(self.workspace);
+            let mut downloaded_names = Vec::with_capacity(selected.len());
+            for (artifact, into) in selected {
+                download_job_artifact(
+                    self.client,
+                    self.server,
+                    self.runner_id,
+                    self.job,
+                    self.token,
+                    artifact.id,
+                    &spool,
+                    download_cap,
+                    artifact.sha256.as_deref(),
+                )
+                .await
+                .map_err(|error| format!("artifact '{}': {error:#}", artifact.name))?;
+                let spool_read = spool.clone();
+                let ws = self.workspace.to_path_buf();
+                let packing = rg_process::packing::StopOnDrop::default();
+                let stop = packing.stop();
+                let unpacked = tokio::task::spawn_blocking(move || {
+                    rg_process::artifact_files::lay_within(
+                        &spool_read,
+                        &ws,
+                        &into,
+                        &mut budget,
+                        &stop,
+                    )?;
+                    Ok::<_, std::io::Error>(budget)
+                })
+                .await;
+                remove_spool_if_present(&spool).await;
+                budget = unpacked
+                    .map_err(|error| format!("artifact unpack task failed: {error}"))?
+                    .map_err(|error| format!("artifact '{}': {error}", artifact.name))?;
+                downloaded_names.push(artifact.name);
+            }
+            Ok(downloaded_names)
+        })
+    }
+}
+
 impl HttpActionArchives<'_> {
     /// Spool the archive named `key` to `into`.
     pub async fn download(&self, key: &str, into: &std::path::Path) -> Result<(), String> {
@@ -1575,6 +1711,12 @@ pub async fn stage_artifact(
     Ok(staged.file_path)
 }
 
+/// Outcome of publishing one staged artifact on the server.
+pub(crate) struct PublishedArtifact {
+    pub(crate) id: i64,
+    pub(crate) warning: Option<String>,
+}
+
 /// Publish the metadata row that names an already-staged archive, which is what
 /// makes the artifact appear on the pipeline.
 pub async fn publish_artifact(
@@ -1586,20 +1728,192 @@ pub async fn publish_artifact(
     name: &str,
     staged_path: &str,
 ) -> Result<()> {
+    publish_artifact_with_options(
+        client,
+        server,
+        runner_id,
+        job,
+        token,
+        name,
+        staged_path,
+        None,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_artifact_with_options(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: impl Into<ClaimedJob>,
+    token: &str,
+    name: &str,
+    staged_path: &str,
+    retention_days: Option<u32>,
+    overwrite: bool,
+) -> Result<PublishedArtifact> {
     let job = job.into();
     let job_id = job.id;
+    let mut payload = serde_json::json!({
+        "name": name,
+        "file_path": staged_path,
+        "overwrite": overwrite,
+    });
+    if let Some(days) = retention_days {
+        payload["retention_days"] = serde_json::json!(days);
+    }
     let response = client
         .post(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts"
         ))
         .about(job, token)
-        .json(&serde_json::json!({ "name": name, "file_path": staged_path }))
+        .json(&payload)
         .send()
         .await?;
     if !response.status().is_success() {
         return Err(artifact_refusal("artifact publication", response).await);
     }
+    #[derive(serde::Deserialize)]
+    struct Created {
+        id: i64,
+        #[serde(default)]
+        warning: Option<String>,
+    }
+    let created: Created = response
+        .json()
+        .await
+        .context("artifact publication answered a body this runner cannot read")?;
+    Ok(PublishedArtifact {
+        id: created.id,
+        warning: created.warning,
+    })
+}
+
+/// List non-expired artifacts belonging to the same pipeline as `job`.
+pub async fn list_job_artifacts(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: impl Into<ClaimedJob>,
+    token: &str,
+) -> Result<Vec<rg_process::artifact_files::ListedArtifact>> {
+    let job = job.into();
+    let job_id = job.id;
+    let response = client
+        .get(format!(
+            "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts"
+        ))
+        .about(job, token)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "listing pipeline artifacts failed ({status}): {}",
+            body_excerpt(&body)
+        );
+    }
+    response
+        .json()
+        .await
+        .context("listing pipeline artifacts answered a body this runner cannot read")
+}
+
+/// Stream an artifact of `job`'s pipeline into `into`, enforcing `max_bytes`
+/// and verifying `expected_sha256` if provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_job_artifact(
+    client: &reqwest::Client,
+    server: &str,
+    runner_id: i64,
+    job: impl Into<ClaimedJob>,
+    token: &str,
+    artifact_id: i64,
+    into: &std::path::Path,
+    max_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    use sha2::Digest as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let job = job.into();
+    let job_id = job.id;
+    let mut response = client
+        .get(format!(
+            "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts/{artifact_id}"
+        ))
+        .about(job, token)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "downloading artifact #{artifact_id} failed ({status}): {}",
+            body_excerpt(&body)
+        );
+    }
+    if let Some(len) = response.content_length() {
+        if len > max_bytes {
+            anyhow::bail!(
+                "artifact #{artifact_id} ({len} bytes) exceeds the {max_bytes}-byte limit"
+            );
+        }
+    }
+    let write_result: Result<()> = async {
+        let mut file = tokio::fs::File::create(into).await.with_context(|| {
+            format!(
+                "failed to create artifact download file `{}`",
+                into.display()
+            )
+        })?;
+        let mut hasher = sha2::Sha256::new();
+        let mut written = 0_u64;
+        while let Some(chunk) = response.chunk().await? {
+            written = written
+                .checked_add(chunk.len() as u64)
+                .filter(|total| *total <= max_bytes)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "artifact #{artifact_id} exceeds the {max_bytes}-byte download limit"
+                    )
+                })?;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        if let Some(expected) = expected_sha256 {
+            let actual = format!("{:x}", hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected) {
+                anyhow::bail!(
+                    "artifact #{artifact_id} digest mismatch (expected {expected}, got {actual})"
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = write_result {
+        remove_spool_if_present(into).await;
+        return Err(error);
+    }
     Ok(())
+}
+
+async fn remove_spool_if_present(path: &std::path::Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove temporary artifact spool"
+            );
+        }
+    }
 }
 
 /// How a job ended, kept until the server has taken it.

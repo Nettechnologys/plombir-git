@@ -88,9 +88,133 @@ pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Resu
                 .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
         )
         .order_by_desc(Column::CreatedAt)
+        .order_by_desc(Column::Id)
         .all(db)
         .await
         .context("db: list artifacts by pipeline")
+}
+
+/// Count non-expired artifacts published by `job_id`.
+pub async fn count_by_job(db: &DatabaseConnection, job_id: i64) -> Result<u64> {
+    ArtifactEntity::find()
+        .filter(Column::JobId.eq(job_id))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
+        .count(db)
+        .await
+        .context("db: count artifacts of a job")
+}
+
+/// Immediately expire every still-live artifact published by an interrupted
+/// attempt of `job_id`.
+///
+/// Called inside the same transaction that hands a job back to the queue (and
+/// when steps reset before a new attempt starts) so the retry starts with an
+/// empty artifact slate and full per-job quota while leaving the rows in place
+/// for the existing expired-artifact retention sweep to retire their blobs
+/// safely. Completed jobs (including failed ones whose artifacts downstream
+/// `if: always()` jobs read) never call this.
+pub async fn expire_by_job(db: &impl ConnectionTrait, job_id: i64) -> Result<u64> {
+    let now = FarDate::bound(db.get_database_backend(), Utc::now());
+    let updated = ArtifactEntity::update_many()
+        .filter(Column::JobId.eq(job_id))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(now)),
+        )
+        .col_expr(
+            Column::ExpiresAt,
+            sea_query::Expr::value(Some(FarDate::LOST)),
+        )
+        .exec(db)
+        .await
+        .context("db: expire artifacts of an interrupted job attempt")?;
+    Ok(updated.rows_affected)
+}
+
+/// Name of a job in `pipeline_id` that already published a non-expired artifact
+/// named `name`, excluding the newly committed row `exclude_artifact_id`.
+///
+/// Covers both another job and an earlier `actions/upload-artifact` step in the
+/// same job so `overwrite: false` warns consistently on every duplicate name in
+/// the pipeline.
+pub async fn existing_job_with_artifact_name(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+    exclude_artifact_id: i64,
+    name: &str,
+) -> Result<Option<String>> {
+    use crate::entities::{pipeline_job, pipeline_stage};
+
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let jobs = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .into_query();
+    let existing = ArtifactEntity::find()
+        .filter(Column::JobId.in_subquery(jobs))
+        .filter(Column::Id.ne(exclude_artifact_id))
+        .filter(Column::Name.eq(name))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
+        .order_by_desc(Column::CreatedAt)
+        .order_by_desc(Column::Id)
+        .one(db)
+        .await
+        .context("db: check existing artifact name in pipeline")?;
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    let job_name: Option<String> = pipeline_job::Entity::find_by_id(existing.job_id)
+        .select_only()
+        .column(pipeline_job::Column::Name)
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: fetch name of job owning duplicate artifact")?;
+    Ok(job_name)
+}
+
+/// Get a single non-expired artifact by ID, only if it belongs to `pipeline_id`.
+pub async fn get_in_pipeline(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+    artifact_id: i64,
+) -> Result<Option<Artifact>> {
+    use crate::entities::{pipeline_job, pipeline_stage};
+
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let jobs = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .into_query();
+    ArtifactEntity::find_by_id(artifact_id)
+        .filter(Column::JobId.in_subquery(jobs))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
+        .one(db)
+        .await
+        .context("db: get artifact in pipeline")
 }
 
 /// How many artifacts `repo_id`'s pipelines published, and how many bytes they

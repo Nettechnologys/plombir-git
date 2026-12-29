@@ -153,6 +153,19 @@ pub struct StageArtifactResponse {
 pub struct UploadArtifactResponse {
     id: i64,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+/// One pipeline artifact returned to an active runner job downloading
+/// artifacts within its own pipeline.
+#[derive(Serialize, ToSchema)]
+pub struct RunnerArtifactResponse {
+    id: i64,
+    name: String,
+    size: i64,
+    created_at: String,
+    sha256: Option<String>,
 }
 
 // ── Handlers ───────────────────────────────────────────
@@ -452,19 +465,42 @@ pub async fn upload_artifact(
         Err(error) => return error.into_response(),
     };
 
-    let repo_id = match repo_id_for_job(&state, &job).await {
-        Ok(repo_id) => repo_id,
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
         Err(error) => return error.into_response(),
     };
     let policy = match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo_id).await {
         Ok(policy) => policy,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let effective_retention_days = match request.retention_days {
+        Some(0) | None => policy.artifact_retention_days,
+        Some(days) if (1..=90).contains(&days) => policy.artifact_retention_days.min(days),
+        Some(days) => {
+            return AppError::bad_request(format!(
+                "retention_days must be between 0 and 90, got {days}"
+            ))
+            .into_response();
+        }
+    };
+    let overwrite = request.overwrite;
 
     let upload = match persist_artifact_upload(&state, job_id, request).await {
         Ok(upload) => upload,
         Err(e) => return e.into_response(),
     };
+    match rg_db::ops::artifact_ops::count_by_job(&state.db, job_id).await {
+        Ok(count) if count >= rg_core::ci::MAX_ARTIFACTS_PER_JOB as u64 => {
+            upload.discard().await;
+            return AppError::bad_request(format!(
+                "job has reached the limit of {} artifacts",
+                rg_core::ci::MAX_ARTIFACTS_PER_JOB
+            ))
+            .into_response();
+        }
+        Ok(_) => {}
+        Err(error) => return AppError::from(error).into_response(),
+    }
     // Reading a gigabyte for its digest takes its time, as receiving it did.
     if let Err(error) = still_its_job().await {
         // Whether it still is may be what could not be read. The bytes are here
@@ -488,23 +524,187 @@ pub async fn upload_artifact(
         upload.size,
         upload.sha256,
         Some(rg_db::ops::ci_retention_ops::expires_after(
-            policy.artifact_retention_days,
+            effective_retention_days,
         )),
         &state.storage_limits,
     )
     .await;
 
     match published {
-        Ok(artifact) => (
-            StatusCode::CREATED,
-            Json(UploadArtifactResponse {
-                id: artifact.id,
-                message: "Artifact created successfully".to_string(),
-            }),
-        )
-            .into_response(),
+        Ok(artifact) => {
+            // M5 & Round 2 6a: check after commit so concurrent uploads from
+            // two jobs or two steps in the same job warn when overwrite=false.
+            let warning = if overwrite {
+                None
+            } else {
+                match rg_db::ops::artifact_ops::existing_job_with_artifact_name(
+                    &state.db,
+                    pipeline_id,
+                    artifact.id,
+                    &upload.name,
+                )
+                .await
+                {
+                    Ok(Some(other_job)) => Some(format!(
+                        "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                         latest upload",
+                        upload.name, other_job
+                    )),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id,
+                            pipeline_id,
+                            artifact = %upload.name,
+                            error = %format!("{error:#}"),
+                            "failed to check duplicate artifact names after publish"
+                        );
+                        None
+                    }
+                }
+            };
+            (
+                StatusCode::CREATED,
+                Json(UploadArtifactResponse {
+                    id: artifact.id,
+                    message: "Artifact created successfully".to_string(),
+                    warning,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => AppError::from(e).into_response(),
     }
+}
+
+/// GET /api/v1/runners/:id/jobs/:job_id/artifacts
+/// List non-expired artifacts belonging to the same pipeline as this runner's
+/// active job.
+#[utoipa::path(
+    get,
+    path = "/runners/{id}/jobs/{job_id}/artifacts",
+    tag = "Artifacts",
+    params(
+        ("id" = i64, Path, description = "Runner ID"),
+        ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
+    ),
+    responses(
+        (status = 200, description = "Artifacts in this job's pipeline", body = Vec<RunnerArtifactResponse>),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
+        (status = 404, description = "Job not found", body = serde_json::Value),
+        (status = 409, description = "The job is no longer active", body = serde_json::Value),
+    ),
+)]
+pub async fn list_runner_job_artifacts(
+    State(state): State<AppState>,
+    Path((runner_id, job_id)): Path<(i64, i64)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
+        Err(error) => return error.into_response(),
+    };
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
+    }
+    match rg_db::ops::artifact_ops::list_by_pipeline(&state.db, pipeline_id).await {
+        Ok(artifacts) => {
+            let resp: Vec<RunnerArtifactResponse> = artifacts
+                .into_iter()
+                .map(|a| RunnerArtifactResponse {
+                    id: a.id,
+                    name: a.name,
+                    size: a.size,
+                    created_at: a.created_at.to_string(),
+                    sha256: a.sha256,
+                })
+                .collect();
+            (StatusCode::OK, Json(resp)).into_response()
+        }
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
+/// GET /api/v1/runners/:id/jobs/:job_id/artifacts/:artifact_id
+/// Download an artifact belonging to the same pipeline as this runner's active
+/// job. Any artifact outside this pipeline, expired, or absent answers 404.
+#[utoipa::path(
+    get,
+    path = "/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
+    tag = "Artifacts",
+    params(
+        ("id" = i64, Path, description = "Runner ID"),
+        ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
+        ("artifact_id" = i64, Path, description = "Artifact ID in the same pipeline"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
+    ),
+    responses(
+        (status = 200, description = "Artifact archive stream", content_type = "application/octet-stream"),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
+        (status = 404, description = "Job or artifact not found in this pipeline", body = serde_json::Value),
+        (status = 409, description = "The job is no longer active", body = serde_json::Value),
+    ),
+)]
+pub async fn download_runner_job_artifact(
+    State(state): State<AppState>,
+    Path((runner_id, job_id, artifact_id)): Path<(i64, i64, i64)>,
+    headers: HeaderMap,
+    asked: Asked,
+) -> impl IntoResponse {
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
+    let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
+        Ok(ids) => ids,
+        Err(error) => return error.into_response(),
+    };
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
+    }
+    let artifact = match artifact_in_pipeline(&state, pipeline_id, artifact_id).await {
+        Ok(artifact) => artifact,
+        Err(error) => return error.into_response(),
+    };
+    serve_artifact_bytes(&state, artifact, &asked).await
+}
+
+/// Resolve an artifact strictly within `pipeline_id`, masking foreign, expired
+/// or absent ids as one 404.
+async fn artifact_in_pipeline(
+    state: &AppState,
+    pipeline_id: i64,
+    artifact_id: i64,
+) -> Result<rg_db::entities::artifact::Model, AppError> {
+    rg_db::ops::artifact_ops::get_in_pipeline(&state.db, pipeline_id, artifact_id)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| AppError::not_found("artifact not found"))
+}
+
+async fn repo_is_live(state: &AppState, repo_id: i64) -> Result<bool, AppError> {
+    let repo = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .one(&state.db)
+        .await
+        .map_err(AppError::from)?;
+    Ok(repo.is_some_and(|repo| repo.deleted_at.is_none()))
 }
 
 /// GET /api/v1/repos/:owner/:name/pipelines/:id/artifacts
@@ -617,7 +817,15 @@ pub async fn download_artifact(
     }: ArtifactRead,
     asked: Asked,
 ) -> impl IntoResponse {
-    let source = match resolve_artifact_source(&state, &artifact.file_path).await {
+    serve_artifact_bytes(&state, artifact, &asked).await
+}
+
+async fn serve_artifact_bytes(
+    state: &AppState,
+    artifact: rg_db::entities::artifact::Model,
+    asked: &Asked,
+) -> axum::response::Response {
+    let source = match resolve_artifact_source(state, &artifact.file_path).await {
         Ok(source) => source,
         Err(error) => return error.into_response(),
     };
@@ -634,12 +842,12 @@ pub async fn download_artifact(
             };
             state
                 .checked_files
-                .send(file, &asked, idle_secs)
+                .send(file, asked, idle_secs)
                 .await
                 .map_err(|error| (Some(path), error))
         }
         ArtifactSource::Buffered(bytes) => {
-            stored_file::send_bytes(bytes, artifact.sha256.as_deref(), &what, &asked, idle_secs)
+            stored_file::send_bytes(bytes, artifact.sha256.as_deref(), &what, asked, idle_secs)
                 .map_err(|error| (None, error))
         }
     };
@@ -743,6 +951,10 @@ pub struct UploadArtifactRequest {
     pub name: String,
     pub file_path: String,
     pub size: Option<i64>,
+    #[serde(default)]
+    pub retention_days: Option<i32>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 struct ParsedArtifactUpload {
@@ -810,7 +1022,10 @@ async fn persist_artifact_upload(
         .await
         .map_err(unreadable)?;
     let size = file.metadata().await.map_err(unreadable)?.len() as i64;
-    let name = sanitize_artifact_name(&request.name);
+    if let Err(reason) = rg_core::ci::check_actions_artifact_name(&request.name) {
+        return Err(AppError::bad_request(reason));
+    }
+    let name = request.name;
     // Stream the digest over the referenced file instead of buffering it in
     // memory — the metadata path exists precisely to avoid loading the whole
     // artifact into the request body. It is what `download_artifact` checks the
@@ -1230,18 +1445,6 @@ fn artifact_root(state: &AppState) -> PathBuf {
     state.repo_root.join("_artifacts")
 }
 
-fn sanitize_artifact_name(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    if sanitized.is_empty() {
-        "artifact.bin".to_string()
-    } else {
-        sanitized
-    }
-}
-
 fn is_path_under(path: &FsPath, root: &FsPath) -> bool {
     match (path.canonicalize(), root.canonicalize()) {
         (Ok(path), Ok(root)) => path.starts_with(root),
@@ -1249,10 +1452,10 @@ fn is_path_under(path: &FsPath, root: &FsPath) -> bool {
     }
 }
 
-async fn repo_id_for_job(
+async fn repo_and_pipeline_for_job(
     state: &AppState,
     job: &rg_db::entities::pipeline_job::Model,
-) -> Result<i64, AppError> {
+) -> Result<(i64, i64), AppError> {
     let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, job.stage_id)
         .await
         .map_err(AppError::from)?
@@ -1261,7 +1464,7 @@ async fn repo_id_for_job(
         .await
         .map_err(AppError::from)?
         .ok_or_else(|| AppError::not_found("pipeline not found"))?;
-    Ok(pipeline.repo_id)
+    Ok((pipeline.repo_id, pipeline.id))
 }
 
 #[cfg(test)]

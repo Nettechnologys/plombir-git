@@ -546,9 +546,10 @@ pub(crate) struct ActionJobTemplates {
     pub(crate) deployment: Option<String>,
 }
 
-/// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
-/// `matrix.*` value, or a variable that takes one, so that each variant answers
-/// for itself — or what only the runner has, which then answers.
+/// An `actions/cache`, `actions/upload-artifact` or `actions/download-artifact`
+/// whose `if:` reads a `matrix.*` value, or a variable that takes one, so that
+/// each variant answers for itself — or what only the runner has, which then
+/// answers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VariantAction {
     pub(crate) condition: String,
@@ -566,6 +567,40 @@ pub(crate) struct VariantAction {
     pub(crate) artifacts: Option<ArtifactsConfig>,
     pub(crate) artifact_name: Option<ActionTemplate>,
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
+    /// Protocol-11 in-step `actions/upload-artifact` options. When `Some`, the
+    /// action becomes [`rg_process::ci_steps::BuiltIn::Upload`].
+    #[serde(default)]
+    pub(crate) upload: Option<UploadActionOptions>,
+    /// Protocol-11 in-step `actions/download-artifact` declaration. When `Some`,
+    /// the action becomes [`rg_process::ci_steps::BuiltIn::Download`].
+    #[serde(default)]
+    pub(crate) download: Option<DownloadActionSpec>,
+}
+
+/// Options for a protocol-11 in-step `actions/upload-artifact`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UploadActionOptions {
+    #[serde(default)]
+    pub(crate) if_no_files_found: rg_process::ci_steps::IfNoFilesFound,
+    #[serde(default)]
+    pub(crate) retention_days: Option<u32>,
+    #[serde(default)]
+    pub(crate) overwrite: bool,
+    #[serde(default)]
+    pub(crate) include_hidden_files: bool,
+}
+
+/// Declaration of a protocol-11 in-step `actions/download-artifact`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DownloadActionSpec {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) pattern: Option<String>,
+    #[serde(default)]
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) merge: bool,
 }
 
 /// A [`VariantAction`] as the runner reads it, after the steps before it.

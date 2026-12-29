@@ -40,26 +40,33 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
     artifact_of(name, paths).map(Some)
 }
 
-/// [`resolved_artifacts`] of an artifact on its own.
+/// [`resolved_artifacts`] of a native artifact on its own.
 pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
     rg_process::kept_files::check_artifact(name, paths).map_err(anyhow::Error::msg)?;
     Ok((name.to_owned(), paths.to_vec()))
 }
 
+/// [`resolved_artifacts`] of an Actions artifact on its own (GitHub name rules).
+pub(crate) fn actions_artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
+    rg_process::kept_files::check_actions_artifact(name, paths).map_err(anyhow::Error::msg)?;
+    Ok((name.to_owned(), paths.to_vec()))
+}
+
+pub(crate) enum PackOutcome {
+    Packed,
+    NoFiles(String),
+}
+
 /// Pack the declared paths, resolved inside `workspace`, into a `tar` at
-/// `archive`.
-///
-/// A declaration that matched no file at all fails instead of producing an
-/// empty archive: publishing one would show an artifact on the pipeline whose
-/// emptiness is only discovered by whoever unpacks it. The writing stops at
-/// `most` bytes ([`rg_process::archive_limit`]).
-pub(crate) fn pack_artifact(
+/// `archive`, writing the common-directory PAX header first.
+pub(crate) fn pack_artifact_with_options(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
     stop: &rg_process::packing::Stop,
-) -> Result<()> {
+    include_hidden_files: bool,
+) -> Result<PackOutcome> {
     use anyhow::Context;
 
     let file = std::fs::File::create(archive).with_context(|| {
@@ -69,8 +76,10 @@ pub(crate) fn pack_artifact(
         )
     })?;
     let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .stopped_by(stop)
+        .include_hidden_files(include_hidden_files)
+        .of_an_artifact(paths)?;
     let kept = builder
         .append_declared(paths)
         .context("failed to pack the declared paths")?;
@@ -78,9 +87,54 @@ pub(crate) fn pack_artifact(
         .finish()
         .context("failed to finalize the artifact archive")?;
     if let Some(why) = kept.is_no_artifact(paths) {
-        anyhow::bail!(why);
+        return Ok(PackOutcome::NoFiles(why));
     }
-    Ok(())
+    Ok(PackOutcome::Packed)
+}
+
+/// Typed empty-match outcome so callers can separate "no files matched"
+/// (default `if-no-files-found: warn`) from real I/O or HTTP errors (M6).
+#[derive(Debug)]
+pub(crate) struct NoArtifactFiles(pub(crate) String);
+
+impl std::fmt::Display for NoArtifactFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoArtifactFiles {}
+
+/// Pack the declared paths, resolved inside `workspace`, into a `tar` at
+/// `archive`.
+///
+/// A declaration that matched no file at all fails instead of producing an
+/// empty archive: publishing one would show an artifact on the pipeline whose
+/// emptiness is only discovered by whoever unpacks it. The writing stops at
+/// `most` bytes ([`rg_process::archive_limit`]).
+#[cfg(test)]
+pub(crate) fn pack_artifact(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &rg_process::packing::Stop,
+) -> Result<()> {
+    pack_artifact_with_hidden(workspace, paths, archive, most, stop, true)
+}
+
+pub(crate) fn pack_artifact_with_hidden(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &rg_process::packing::Stop,
+    include_hidden_files: bool,
+) -> Result<()> {
+    match pack_artifact_with_options(workspace, paths, archive, most, stop, include_hidden_files)? {
+        PackOutcome::Packed => Ok(()),
+        PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
+    }
 }
 
 /// Execute a job script locally via platform-appropriate shell.
@@ -713,7 +767,13 @@ mod tests {
         let entries: Vec<String> = unpacked
             .entries()
             .unwrap()
-            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                if entry.header().entry_type().is_pax_global_extensions() {
+                    return None;
+                }
+                Some(entry.path().unwrap().display().to_string())
+            })
             .collect();
         assert_eq!(entries, vec!["out/report.txt".to_string()]);
 

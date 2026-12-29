@@ -79,7 +79,6 @@ pub(crate) fn steps_beside(workspace: &Path) -> PathBuf {
     beside(workspace, STEPS)
 }
 
-#[cfg(unix)]
 pub(crate) fn unpacked_beside(directory: &Path) -> PathBuf {
     beside(directory, UNPACKED)
 }
@@ -216,6 +215,42 @@ pub(crate) mod unix {
             open_directory(rustix::fs::CWD, path.as_os_str())
                 .map_err(io::Error::from)
                 .map(Self)
+        }
+
+        /// Open the directory at `path`, raising its owner permissions to `0o700`
+        /// first if `open` answers `EACCES` (e.g. a `0o000`/`0o111` directory in
+        /// the runner's private `.unpacked` staging area).
+        pub(crate) fn open_unpacked(path: &Path) -> io::Result<Self> {
+            open_closed(rustix::fs::CWD, path.as_os_str(), |_| Ok(false))
+        }
+
+        /// Move `from` (which may be a read-only or `0o000` directory inside the
+        /// runner's private staging area) to `to`, restoring its original mode
+        /// afterwards.
+        pub(crate) fn rename_directory(from: &Path, to: &Path) -> io::Result<()> {
+            let original = Mode::from_raw_mode(
+                rustix::fs::statat(rustix::fs::CWD, from.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?
+                    .st_mode,
+            );
+            let (directory, restore) = match Self::open(from) {
+                Ok(directory) => {
+                    let closed = directory.open_up()?;
+                    (directory, closed)
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let directory = open_closed(rustix::fs::CWD, from.as_os_str(), |_| Ok(false))?;
+                    (directory, Some(original))
+                }
+                Err(error) => return Err(error),
+            };
+            let moved = std::fs::rename(from, to);
+            if let Some(mode) = restore {
+                let restored = rustix::fs::fchmod(&directory.0, mode);
+                if moved.is_ok() {
+                    restored?;
+                }
+            }
+            moved
         }
 
         pub(super) fn open_file(&self, name: &str) -> io::Result<Option<File>> {
@@ -484,9 +519,19 @@ pub(crate) mod unix {
         if kind != FileType::Directory {
             return Ok(from.rename(name, to, name)?);
         }
-        let directory = from.directory(name)?;
-        // A directory that changes its parent is written to.
-        let closed = directory.open_up()?;
+        let original_mode = Mode::from_raw_mode(from.stat(name)?.st_mode);
+        let (directory, closed) = match from.directory(name) {
+            Ok(directory) => {
+                // A directory that changes its parent is written to.
+                let closed = directory.open_up()?;
+                (directory, closed)
+            }
+            Err(Errno::ACCESS) => {
+                let directory = open_closed(&from.0, name, |_| Ok(false))?;
+                (directory, Some(original_mode))
+            }
+            Err(error) => return Err(error.into()),
+        };
         let moved = from.rename(name, to, name);
         if let (Ok(()), Some(mode)) = (moved, closed) {
             rustix::fs::fchmod(&directory.0, mode)?;
