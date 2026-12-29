@@ -2146,10 +2146,17 @@ fn git(cwd: &Path, args: &[&str]) -> (bool, String) {
                 ("GIT_COMMITTER_NAME", OWNER),
                 ("GIT_COMMITTER_EMAIL", "mover@example.com"),
                 ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_TRACE_CURL", &requests_of(cwd).to_string_lossy()),
+                ("GIT_TRACE_CURL_NO_DATA", "1"),
             ],
         )
         .unwrap();
     (output.success(), output.stderr_str().to_string())
+}
+
+/// Where the git that works in `cwd` writes down the requests it makes.
+fn requests_of(cwd: &Path) -> std::path::PathBuf {
+    cwd.join("requests.log")
 }
 
 impl Fixture {
@@ -2189,14 +2196,24 @@ async fn a_push_goes_to_the_repository_whose_access_was_checked() {
     let cleaning = take(root, Subject::Objects(app)).await.unwrap();
     let work = commit_to_push();
     let push = fixture.push(&work);
-    for _ in 0..100 {
-        let free = take_if_free(root, Subject::Repository(app)).await.unwrap();
-        if free.is_none() {
+    // The first request of a push only asks for the refs, and a rename may come after
+    // it. The pack is the second one.
+    let sends_the_pack = || {
+        std::fs::read_to_string(requests_of(work.path()))
+            .is_ok_and(|requests| requests.contains("POST "))
+    };
+    let mut holds_the_name = false;
+    for _ in 0..600 {
+        if sends_the_pack() {
+            let free = take_if_free(root, Subject::Repository(app)).await.unwrap();
+            holds_the_name = free.is_none();
+        }
+        if holds_the_name || push.is_finished() {
             break;
         }
-        drop(free);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(holds_the_name, "the pack does not hold the name");
 
     let moved = fixture.moves_away_for_another().await;
     drop(cleaning);
