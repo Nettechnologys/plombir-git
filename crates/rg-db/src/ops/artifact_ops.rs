@@ -39,7 +39,7 @@ pub async fn create_artifact(
     Ok(created)
 }
 
-/// Create a new artifact record only if `job_id` is still active at
+/// Create a new artifact record only if `job_id` is still running at
 /// `expected_attempt` — verified under an exclusive lock on the `pipeline_jobs`
 /// row inside the same transaction as the insert.
 ///

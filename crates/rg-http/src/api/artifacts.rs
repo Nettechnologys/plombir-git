@@ -442,7 +442,7 @@ async fn discard_stale_staging(directory: &FsPath) {
         (status = 400, description = "Invalid artifact metadata", body = serde_json::Value),
         (status = 413, description = "Artifact metadata exceeds 64 KiB, or the repository's `[limits].repo_quota_mb` budget has no room for the artifact"),
         (status = 404, description = "Job not found", body = serde_json::Value),
-        (status = 409, description = "The job is no longer active (canceled or settled); nothing was published", body = serde_json::Value),
+        (status = 409, description = "The job is not running on this attempt. Nothing was published", body = serde_json::Value),
     ),
 )]
 pub async fn upload_artifact(
@@ -1034,14 +1034,6 @@ fn artifact_metadata_file_error(path: &FsPath, error: &std::io::Error) -> AppErr
     }
 }
 
-/// One actionable line for a filesystem failure on a legacy artifact file.
-///
-/// Artifacts uploaded before the blob-storage migration keep an absolute path
-/// in `artifacts.file_path`, so these branches bypass the storage backend and
-/// touch the file directly. The path comes out of the database and is never
-/// echoed back, so a bare `io::Error` reaching the download response — or the
-/// retention loop's `refused to clean expired artifact` log line — is an errno
-/// against a file under `_artifacts/` that only the server can name.
 /// Where an artifact's bytes come from, resolved before the download handler
 /// decides how to serve them.
 ///

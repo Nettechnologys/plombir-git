@@ -62,7 +62,7 @@ pub async fn publish_from_file(
 }
 
 /// Same as [`publish_from_file`], but atomically verifies under an exclusive
-/// `pipeline_jobs` row lock that `job_id` is still active at `expected_attempt`
+/// `pipeline_jobs` row lock that `job_id` is still running at `expected_attempt`
 /// in the same transaction as the artifact insert. On mismatch, rolls back and
 /// removes the just-written blob, returning [`JobNotRunning`].
 #[allow(clippy::too_many_arguments)]
@@ -402,6 +402,14 @@ async fn cleanup_uncommitted_artifact(
     }
 }
 
+/// One actionable line for a filesystem failure on a legacy artifact file.
+///
+/// Artifacts uploaded before the blob-storage migration keep an absolute path
+/// in `artifacts.file_path`, so these branches bypass the storage backend and
+/// touch the file directly. The path comes out of the database and is never
+/// echoed back, so a bare `io::Error` reaching the download response — or the
+/// retention loop's `refused to clean expired artifact` log line — is an errno
+/// against a file under `_artifacts/` that only the server can name.
 pub fn artifact_path_error(what: &str, path: &Path, error: &std::io::Error) -> String {
     crate::platform::fs::describe_path_error(
         what,
