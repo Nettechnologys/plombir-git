@@ -2957,17 +2957,45 @@ fn release_forwarded_outputs(
             wildcard |= referenced_output_steps(value, &mut still_needed);
         }
         match &action.does {
-            BuiltIn::Cache { key, paths } => {
+            BuiltIn::Cache { key, paths } | BuiltIn::CacheSave { key, paths } => {
                 wildcard |= referenced_output_steps(key, &mut still_needed);
                 for path in paths {
                     wildcard |= referenced_output_steps(path, &mut still_needed);
                 }
             }
-            BuiltIn::Artifact { name, paths } => {
+            BuiltIn::CacheRestore {
+                key,
+                restore_keys,
+                paths,
+                ..
+            } => {
+                wildcard |= referenced_output_steps(key, &mut still_needed);
+                for rk in restore_keys {
+                    wildcard |= referenced_output_steps(rk, &mut still_needed);
+                }
+                for path in paths {
+                    wildcard |= referenced_output_steps(path, &mut still_needed);
+                }
+            }
+            BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
                 wildcard |= referenced_output_steps(name, &mut still_needed);
                 for path in paths {
                     wildcard |= referenced_output_steps(path, &mut still_needed);
                 }
+            }
+            BuiltIn::Download {
+                name,
+                pattern,
+                path,
+                ..
+            } => {
+                if let Some(name) = name {
+                    wildcard |= referenced_output_steps(name, &mut still_needed);
+                }
+                if let Some(pattern) = pattern {
+                    wildcard |= referenced_output_steps(pattern, &mut still_needed);
+                }
+                wildcard |= referenced_output_steps(path, &mut still_needed);
             }
             BuiltIn::Decided { .. } => {}
         }
