@@ -207,8 +207,8 @@ const REMOVAL_BATCH: usize = 100;
 /// slow store can take longer than that over a hundred objects.
 const REMOVAL_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long it leaves them. Whoever waits for the lock asks every 10 ms.
-const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long it leaves them: whoever waits for the lock asks several times.
+const PAUSE: std::time::Duration = crate::operation_lock::ASKS_EVERY.saturating_mul(5);
 
 /// How often [`prune`] reads the history again because the refs moved.
 const PRUNE_ATTEMPTS: usize = 3;
