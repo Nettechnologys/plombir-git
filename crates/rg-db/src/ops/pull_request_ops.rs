@@ -633,7 +633,8 @@ pub struct OpenHeadShaRefresh {
     pub moved: std::collections::HashMap<i64, Option<String>>,
 }
 
-/// The head SHA and timestamp committed by a conditional open-PR head update.
+/// The head SHA, timestamp, and auto-merge state change committed by a
+/// conditional open-PR head update.
 ///
 /// Returned directly from the write so callers can emit `pull_request.synchronize`
 /// and update their in-memory snapshot without re-reading the row after COMMIT.
@@ -641,6 +642,9 @@ pub struct OpenHeadShaRefresh {
 pub struct HeadMove {
     pub head_sha: Option<String>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// `true` when this head move also disarmed `auto_merge` in the same
+    /// transaction ([`move_open_head_without_consent`]).
+    pub auto_merge_disarmed: bool,
 }
 
 /// Replace one open PR head only while it still has the observed value.
@@ -695,12 +699,15 @@ pub async fn move_open_head_without_consent(
     reason: &str,
 ) -> Result<Option<WithdrawnConsent>> {
     let transaction = db.begin().await.context("db: begin a PR head move")?;
-    let Some(moved) = swap_open_head(&transaction, pr_id, expected_head, head_sha).await? else {
+    let Some(mut moved) = swap_open_head(&transaction, pr_id, expected_head, head_sha).await?
+    else {
         return Ok(None);
     };
+    let auto_merge = disarm_auto_merge(&transaction, pr_id).await?;
+    moved.auto_merge_disarmed = auto_merge;
     let withdrawn = WithdrawnConsent {
         moved,
-        auto_merge: disarm_auto_merge(&transaction, pr_id).await?,
+        auto_merge,
         queue_entry: super::merge_queue_ops::withdraw_in_transaction(&transaction, pr_id, reason)
             .await?,
     };
@@ -742,6 +749,7 @@ async fn swap_open_head(
         Ok(Some(HeadMove {
             head_sha: head_sha.map(str::to_string),
             updated_at,
+            auto_merge_disarmed: false,
         }))
     } else {
         Ok(None)

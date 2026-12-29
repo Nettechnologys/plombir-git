@@ -1382,11 +1382,18 @@ where
                 updated.head_sha = Some(head_sha);
             }
             Ok(super::held_commits::FollowOpened::Moved(moved)) => {
-                // Adopt only the head movement committed by `follow_opened`,
-                // keeping this request's committed title/body/metadata intact
-                // without re-reading the PR row after COMMIT.
+                // Adopt only the head movement (and any co-committed auto-merge
+                // disarmament) performed by `follow_opened`, keeping this
+                // request's committed title/body/metadata intact without
+                // re-reading the PR row after COMMIT.
                 updated.head_sha = moved.head_sha;
                 updated.updated_at = moved.updated_at;
+                if moved.auto_merge_disarmed {
+                    updated.auto_merge_enabled = false;
+                    updated.auto_merge_strategy = None;
+                    updated.auto_merge_enabled_by_id = None;
+                    updated.auto_merge_enabled_at = None;
+                }
                 if let Some(head) = updated.head_sha.as_deref() {
                     if let Err(error) = crate::webhook::service::trigger_pr_synchronize(
                         &pools,

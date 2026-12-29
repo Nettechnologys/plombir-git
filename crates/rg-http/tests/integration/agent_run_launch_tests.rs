@@ -679,8 +679,58 @@ async fn an_assignment_made_with_an_agent_run_token_starts_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assigner_without_write_access_starts_nothing() {
     let f = fixture().await;
-    f.assert_refused(f.bob_id, "assigner_cannot_write", "@bob has none")
-        .await;
+    let launcher = f.state.agent_run_launcher();
+    // Since card_35abacde86c4, `update_issue` enforces write access inside its
+    // write transaction: an actor without write permission cannot assign an
+    // issue at all, even when calling the core service directly.
+    let err = rg_core::issue::service::update_issue(
+        &f.state.db_pools(),
+        f.repo_id,
+        1,
+        None,
+        None,
+        None,
+        None,
+        Some(Some(f.bot.id)),
+        None,
+        Some(f.bob_id),
+        Some(&launcher),
+    )
+    .await
+    .expect_err("assigner without write access must be refused by update_issue");
+    assert!(
+        err.downcast_ref::<rg_core::error::Forbidden>().is_some(),
+        "expected Forbidden (403), got {err:#}"
+    );
+    assert_eq!(f.issue_model("app", 1).await.assignee_id, None);
+    assert!(f.ci.take().is_empty());
+    assert!(f.runs().await.is_empty());
+
+    // Defence-in-depth: `agent::run::plan_assignment` still refuses an actor
+    // without write access with `assigner_cannot_write`.
+    let issue = f.issue_model("app", 1).await;
+    let plan = rg_core::agent::run::plan_assignment(
+        &f.state.db_pools(),
+        &launcher,
+        &issue,
+        f.bot.id,
+        Some(f.bob_id),
+    )
+    .await;
+    rg_core::agent::run::launch(&f.state.db_pools(), &launcher, &issue, plan, None).await;
+    assert!(f.ci.take().is_empty());
+    assert!(f.runs().await.is_empty());
+    let refused = f.audited("agent.run_refused").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], "assigner_cannot_write", "{refused:?}");
+    assert_eq!(refused[0]["bot"], BOT);
+    let comments = f.bot_comments().await;
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(
+        comments[0].contains("@bob has none"),
+        "the bot's comment does not say why (assigner_cannot_write): {}",
+        comments[0]
+    );
 }
 
 /// The phase's own words: a bot with no profile starts nothing and says so.
