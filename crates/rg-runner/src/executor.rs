@@ -40,10 +40,56 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
     artifact_of(name, paths).map(Some)
 }
 
-/// [`resolved_artifacts`] of an artifact on its own.
+/// [`resolved_artifacts`] of a native artifact on its own.
 pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
     rg_process::kept_files::check_artifact(name, paths).map_err(anyhow::Error::msg)?;
     Ok((name.to_owned(), paths.to_vec()))
+}
+
+/// [`resolved_artifacts`] of an Actions artifact on its own (GitHub name rules).
+pub(crate) fn actions_artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
+    rg_process::kept_files::check_actions_artifact(name, paths).map_err(anyhow::Error::msg)?;
+    Ok((name.to_owned(), paths.to_vec()))
+}
+
+pub(crate) enum PackOutcome {
+    Packed,
+    NoFiles(String),
+}
+
+/// Pack the declared paths, resolved inside `workspace`, into a `tar` at
+/// `archive`, writing the common-directory PAX header first.
+pub(crate) fn pack_artifact_with_options(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &rg_process::packing::Stop,
+    include_hidden_files: bool,
+) -> Result<PackOutcome> {
+    use anyhow::Context;
+
+    let file = std::fs::File::create(archive).with_context(|| {
+        format!(
+            "failed to create the artifact archive `{}`",
+            archive.display()
+        )
+    })?;
+    let file = rg_process::archive_limit::Limited::new(file, most);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .stopped_by(stop)
+        .include_hidden_files(include_hidden_files)
+        .of_an_artifact(paths)?;
+    let kept = builder
+        .append_declared(paths)
+        .context("failed to pack the declared paths")?;
+    builder
+        .finish()
+        .context("failed to finalize the artifact archive")?;
+    if let Some(why) = kept.is_no_artifact(paths) {
+        return Ok(PackOutcome::NoFiles(why));
+    }
+    Ok(PackOutcome::Packed)
 }
 
 /// Pack the declared paths, resolved inside `workspace`, into a `tar` at
@@ -60,27 +106,10 @@ pub(crate) fn pack_artifact(
     most: Option<u64>,
     stop: &rg_process::packing::Stop,
 ) -> Result<()> {
-    use anyhow::Context;
-
-    let file = std::fs::File::create(archive).with_context(|| {
-        format!(
-            "failed to create the artifact archive `{}`",
-            archive.display()
-        )
-    })?;
-    let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
-    let kept = builder
-        .append_declared(paths)
-        .context("failed to pack the declared paths")?;
-    builder
-        .finish()
-        .context("failed to finalize the artifact archive")?;
-    if let Some(why) = kept.is_no_artifact(paths) {
-        anyhow::bail!(why);
+    match pack_artifact_with_options(workspace, paths, archive, most, stop, true)? {
+        PackOutcome::Packed => Ok(()),
+        PackOutcome::NoFiles(why) => anyhow::bail!(why),
     }
-    Ok(())
 }
 
 /// Execute a job script locally via platform-appropriate shell.
@@ -713,7 +742,13 @@ mod tests {
         let entries: Vec<String> = unpacked
             .entries()
             .unwrap()
-            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                if entry.header().entry_type().is_pax_global_extensions() {
+                    return None;
+                }
+                Some(entry.path().unwrap().display().to_string())
+            })
             .collect();
         assert_eq!(entries, vec!["out/report.txt".to_string()]);
 

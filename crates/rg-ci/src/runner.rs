@@ -138,6 +138,40 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
     }
 }
 
+/// The artifacts of a job's own `actions/upload-artifact` and
+/// `actions/download-artifact` steps, backed directly by this server's DB and
+/// blob storage.
+struct ServerArtifacts<'a> {
+    runner: &'a PipelineRunner,
+    job_id: i64,
+}
+
+impl rg_process::ci_steps::BuiltInArtifacts for ServerArtifacts<'_> {
+    fn publish<'a>(
+        &'a self,
+        request: rg_process::ci_steps::UploadRequest<'a>,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, rg_process::ci_steps::Uploaded> {
+        Box::pin(async move {
+            self.runner
+                .publish_step_artifact(self.job_id, request)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+
+    fn download<'a>(
+        &'a self,
+        wanted: &'a rg_process::artifact_files::Wanted,
+    ) -> rg_process::ci_steps::ArtifactAnswer<'a, Vec<String>> {
+        Box::pin(async move {
+            self.runner
+                .download_step_artifacts(wanted)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        })
+    }
+}
+
 /// Outcome of running one pipeline stage.
 enum StageOutcome {
     /// The stage finished, and this is what it came to.
@@ -2567,7 +2601,7 @@ impl PipelineRunner {
                     name: Some(name),
                     paths,
                 };
-                let spec = crate::artifact_spec("", &declared);
+                let spec = crate::actions_artifact_spec("", &declared);
                 Some(spec.map_err(|error| anyhow::anyhow!(error)))
             }
             (true, None) => artifact_spec(artifacts).transpose(),
@@ -2785,6 +2819,10 @@ impl PipelineRunner {
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
         let caches = ServerCaches { runner: self };
+        let artifacts = ServerArtifacts {
+            runner: self,
+            job_id,
+        };
         let tool_cache = rg_core::ci::tool_caches::of_pipeline(
             &self.db,
             self.storage_root(),
@@ -2820,6 +2858,7 @@ impl PipelineRunner {
                 actions: Some(&archives),
                 built_in: &job_context.actions,
                 caches: Some(&caches),
+                artifacts: Some(&artifacts),
                 cache_was_there,
                 tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                 live: Some(&live),
@@ -3559,13 +3598,13 @@ impl PipelineRunner {
     async fn pack_artifact(
         &self,
         job_id: i64,
-        name: &str,
+        _name: &str,
         paths: &[String],
     ) -> Result<PackedArtifact> {
         let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
         let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
             uuid::Uuid::new_v4(),
-            Some(name),
+            None,
         )));
         let workspace = self.workspace_path();
         let pack_paths = paths.to_vec();
@@ -3579,6 +3618,215 @@ impl PipelineRunner {
             Ok(packed)
         })
         .await
+    }
+
+    /// Publish one in-step `actions/upload-artifact` directly into blob storage
+    /// and the `artifacts` table.
+    async fn publish_step_artifact(
+        &self,
+        job_id: i64,
+        request: rg_process::ci_steps::UploadRequest<'_>,
+    ) -> Result<rg_process::ci_steps::Uploaded> {
+        match pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            true => {}
+            false => anyhow::bail!("job is no longer running (canceled or settled)"),
+        }
+        let existing_count = rg_db::ops::artifact_ops::count_by_job(&self.db, job_id).await?;
+        if existing_count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 {
+            anyhow::bail!(
+                "job has reached the limit of {} artifacts",
+                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
+            );
+        }
+
+        let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
+        let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
+            uuid::Uuid::new_v4(),
+            None,
+        )));
+        let workspace = self.workspace_path();
+        let pack_paths = request.paths.to_vec();
+        let most = self.storage_limits.ci_archive_max_bytes;
+        let include_hidden = request.include_hidden_files;
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
+        let outcome = run_blocking_archive_work("packing CI artifact archive", move || {
+            let outcome = pack_archive_with_options(
+                &workspace,
+                &pack_paths,
+                &packed.0,
+                most,
+                &stop,
+                include_hidden,
+            )?;
+            Ok((packed, outcome))
+        })
+        .await?;
+        let (packed, outcome) = outcome;
+        if let PackOutcome::NoFiles(why) = outcome {
+            return Ok(rg_process::ci_steps::Uploaded::NoFiles(why));
+        }
+
+        let archive_for_hash = packed.0.clone();
+        let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
+            let size = std::fs::metadata(&archive_for_hash)
+                .map_err(|error| {
+                    artifact_path_error("CI artifact archive", &archive_for_hash, &error)
+                })?
+                .len() as i64;
+            let sha256 = hash_archive(&archive_for_hash, &Stop::default()).map_err(|error| {
+                artifact_path_error("CI artifact archive", &archive_for_hash, &error)
+            })?;
+            Ok((size, sha256))
+        })
+        .await?;
+
+        match pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
+            true => {}
+            false => anyhow::bail!("job is no longer running (canceled or settled)"),
+        }
+
+        let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
+        let effective_days = match request.retention_days {
+            Some(days) => policy.artifact_retention_days.min(days as i32),
+            None => policy.artifact_retention_days,
+        };
+        let expires_at = Some(rg_db::ops::ci_retention_ops::expires_after(effective_days));
+
+        let warning = if request.overwrite {
+            None
+        } else {
+            rg_db::ops::artifact_ops::other_job_with_artifact_name(
+                &self.db,
+                self.pipeline_id,
+                job_id,
+                request.name,
+            )
+            .await?
+            .map(|other_job| {
+                format!(
+                    "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                     latest upload",
+                    request.name, other_job
+                )
+            })
+        };
+
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        let created = rg_core::artifact::publish_from_file(
+            &self.db,
+            &storage,
+            self.repo_id,
+            job_id,
+            request.name,
+            &packed.0,
+            size,
+            Some(sha256),
+            expires_at,
+            &self.storage_limits,
+        )
+        .await?;
+        Ok(rg_process::ci_steps::Uploaded::Published {
+            id: created.id,
+            warning,
+        })
+    }
+
+    /// Download and unpack artifacts from the current pipeline into this job's
+    /// workspace.
+    async fn download_step_artifacts(
+        &self,
+        wanted: &rg_process::artifact_files::Wanted,
+    ) -> Result<Vec<String>> {
+        use rg_core::blob_storage::BlobStorage as _;
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&self.db, self.pipeline_id).await?;
+        let listed: Vec<rg_process::artifact_files::ListedArtifact> = rows
+            .into_iter()
+            .map(|row| rg_process::artifact_files::ListedArtifact {
+                id: row.id,
+                name: row.name,
+                size: row.size,
+                sha256: row.sha256,
+            })
+            .collect();
+        let selected = wanted.select(&listed).map_err(anyhow::Error::msg)?;
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+            self.storage_limits.ci_archive_max_bytes,
+        );
+        let max_archive = self
+            .storage_limits
+            .ci_archive_max_bytes
+            .unwrap_or(rg_process::artifact_files::DEFAULT_MAX_UNPACKED_BYTES);
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        let workspace = self.workspace_path();
+        let mut downloaded_names = Vec::with_capacity(selected.len());
+
+        for (artifact, into) in selected {
+            let row =
+                rg_db::ops::artifact_ops::get_in_pipeline(&self.db, self.pipeline_id, artifact.id)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("artifact '{}' is no longer available", artifact.name)
+                    })?;
+            let archive_path = match rg_core::blob_storage::BlobKey::new(&row.file_path) {
+                Ok(key) => storage
+                    .local_path(&key)
+                    .ok_or_else(|| anyhow::anyhow!("artifact blob path unavailable"))?,
+                Err(_) => {
+                    let legacy = std::path::PathBuf::from(&row.file_path);
+                    let root = self.storage_root().join("_artifacts");
+                    let canonical = legacy.canonicalize().with_context(|| {
+                        format!("artifact '{}' file could not be resolved", artifact.name)
+                    })?;
+                    let canonical_root = root.canonicalize().with_context(|| {
+                        format!("artifact storage root `{}` unavailable", root.display())
+                    })?;
+                    if !canonical.starts_with(&canonical_root) {
+                        anyhow::bail!("artifact '{}' path is outside storage root", artifact.name);
+                    }
+                    canonical
+                }
+            };
+            let expected_sha = row.sha256.clone();
+            let ws = workspace.clone();
+            let packing = StopOnDrop::default();
+            let stop = packing.stop();
+            let artifact_name = artifact.name.clone();
+            budget = run_blocking_archive_work("unpacking CI artifact archive", move || {
+                let len = std::fs::metadata(&archive_path)
+                    .map_err(|error| artifact_path_error("CI artifact", &archive_path, &error))?
+                    .len();
+                if len > max_archive {
+                    anyhow::bail!(
+                        "artifact '{artifact_name}' archive ({len} bytes) exceeds the \
+                         {max_archive}-byte limit"
+                    );
+                }
+                if let Some(expected) = expected_sha {
+                    let actual = hash_archive(&archive_path, &stop).map_err(|error| {
+                        artifact_path_error("CI artifact", &archive_path, &error)
+                    })?;
+                    if actual != expected {
+                        anyhow::bail!(
+                            "artifact '{artifact_name}' digest mismatch (expected {expected}, \
+                             got {actual})"
+                        );
+                    }
+                }
+                rg_process::artifact_files::lay_within(
+                    &archive_path,
+                    &ws,
+                    &into,
+                    &mut budget,
+                    &stop,
+                )
+                .with_context(|| format!("failed to unpack artifact '{artifact_name}'"))?;
+                Ok(budget)
+            })
+            .await?;
+            downloaded_names.push(artifact.name);
+        }
+        Ok(downloaded_names)
     }
 
     /// Copy a packed archive into blob storage and record the row that names
@@ -3835,18 +4083,21 @@ fn artifact_spec(stored: Option<&str>) -> Result<Option<(String, Vec<String>)>> 
     Ok(Some((spec.name, spec.paths)))
 }
 
-/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`.
-///
-/// Shares the cache packer's shape deliberately — same relative-path entries,
-/// same silent skip of a path the job never produced — so an artifact and a
-/// cache of the same directory unpack the same way.
-fn pack_archive_from(
+enum PackOutcome {
+    Packed,
+    NoFiles(String),
+}
+
+/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`,
+/// writing the common-directory PAX header first.
+fn pack_archive_with_options(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
     stop: &Stop,
-) -> Result<()> {
+    include_hidden_files: bool,
+) -> Result<PackOutcome> {
     if let Some(parent) = archive.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| artifact_path_error("CI artifact directory", parent, &error))?;
@@ -3854,22 +4105,34 @@ fn pack_archive_from(
     let file = std::fs::File::create(archive)
         .map_err(|error| artifact_path_error("CI artifact archive", archive, &error))?;
     let file = Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .stopped_by(stop)
+        .include_hidden_files(include_hidden_files)
+        .of_an_artifact(paths)?;
     let kept = builder
         .append_declared(paths)
         .context("failed to add to the CI artifact archive")?;
     builder
         .finish()
         .context("failed to finalize CI artifact archive")?;
-    // An artifact that matched nothing is the author's mistake, and publishing
-    // an empty archive hides it behind a downloadable file: the pipeline shows
-    // an artifact, and only whoever unpacks it finds out the build produced no
-    // such path.
     if let Some(why) = kept.is_no_artifact(paths) {
-        anyhow::bail!(why);
+        return Ok(PackOutcome::NoFiles(why));
     }
-    Ok(())
+    Ok(PackOutcome::Packed)
+}
+
+/// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`.
+fn pack_archive_from(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &Stop,
+) -> Result<()> {
+    match pack_archive_with_options(workspace, paths, archive, most, stop, true)? {
+        PackOutcome::Packed => Ok(()),
+        PackOutcome::NoFiles(why) => anyhow::bail!(why),
+    }
 }
 
 /// The archive of a cache that is not saved yet; it goes with this value.

@@ -35,7 +35,7 @@ use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus
 use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
-use crate::kept_files::{check_artifact, check_cache};
+use crate::kept_files::{check_actions_artifact, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -115,8 +115,13 @@ pub const HELD_JOBS_PROTOCOL: u32 = 9;
 /// log.
 pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
 
+/// The protocol in which a runner publishes and downloads artifacts between the
+/// steps of a job ([`BuiltIn::Upload`], [`BuiltIn::Download`]). A runner below it
+/// does not know of them, so it is never handed a job that has one.
+pub const ARTIFACTS_PROTOCOL: u32 = 11;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONDITIONS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = ARTIFACTS_PROTOCOL;
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -289,6 +294,29 @@ pub enum BuiltIn {
     /// Publish the artifact after the job. Its name and its paths are written as
     /// a step's `env:` is, with `${{ env.NAME }}` in them.
     Artifact { name: String, paths: Vec<String> },
+    /// Publish the artifact now, between steps, whatever comes of the steps
+    /// after it.
+    Upload {
+        name: String,
+        paths: Vec<String>,
+        if_no_files_found: IfNoFilesFound,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        overwrite: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        include_hidden_files: bool,
+    },
+    /// Put artifacts of the pipeline into the workspace now
+    /// ([`crate::artifact_files::Wanted`]), its texts written as a step's `env:` is.
+    Download {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
+        path: String,
+        merge: bool,
+    },
     /// Nothing: whether it is `taken` was known before the job started. `cache`
     /// when it is the one the job was handed with
     /// ([`JobSupport::cache_was_there`]).
@@ -299,6 +327,68 @@ pub enum BuiltIn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// What becomes of an `actions/upload-artifact` that finds no file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfNoFilesFound {
+    /// The log says so.
+    #[default]
+    Warn,
+    /// The action fails, and the job with it.
+    Error,
+    /// The log says so, and calls it no warning.
+    Ignore,
+}
+
+/// Parameters for one in-step `actions/upload-artifact` publication.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadRequest<'a> {
+    pub name: &'a str,
+    pub paths: &'a [String],
+    pub retention_days: Option<u32>,
+    pub overwrite: bool,
+    pub include_hidden_files: bool,
+}
+
+/// What became of an artifact that was to be published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Uploaded {
+    Published {
+        id: i64,
+        /// Present when `overwrite` is `false` and another job in the same
+        /// pipeline already uploaded an artifact with the same name.
+        warning: Option<String>,
+    },
+    /// There was no file to publish, and why.
+    NoFiles(String),
+}
+
+/// What one of [`BuiltInArtifacts`] answers with.
+pub type ArtifactAnswer<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Where a runner publishes the artifacts of [`BuiltInAction`]s and downloads
+/// them from.
+pub trait BuiltInArtifacts: Sync {
+    /// Publish what `request.paths` name in the workspace under `request.name`.
+    fn publish<'a>(&'a self, request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded>;
+
+    /// Put the artifacts of the job's pipeline that are `wanted` into the workspace;
+    /// returns their names.
+    fn download<'a>(
+        &'a self,
+        wanted: &'a crate::artifact_files::Wanted,
+    ) -> ArtifactAnswer<'a, Vec<String>>;
 }
 
 /// Where a runner restores the cache of a [`BuiltInAction`] from.
@@ -341,6 +431,7 @@ pub struct JobSupport<'a> {
     /// [`JobContext::actions`].
     pub built_in: &'a [BuiltInAction],
     pub caches: Option<&'a dyn BuiltInCaches>,
+    pub artifacts: Option<&'a dyn BuiltInArtifacts>,
     /// Whether the cache the job was handed with was found under its key.
     pub cache_was_there: bool,
     /// `RUNNER_TOOL_CACHE`: a directory that outlives the job, on this runner,
@@ -382,8 +473,10 @@ impl JobSupport<'_> {
         };
         let names_home = self.built_in.iter().any(|action| {
             let paths = match &action.does {
-                BuiltIn::Cache { paths, .. } | BuiltIn::Artifact { paths, .. } => paths,
-                BuiltIn::Decided { .. } => return false,
+                BuiltIn::Cache { paths, .. }
+                | BuiltIn::Artifact { paths, .. }
+                | BuiltIn::Upload { paths, .. } => paths,
+                BuiltIn::Download { .. } | BuiltIn::Decided { .. } => return false,
             };
             let none = BTreeMap::new();
             let env = action.env.iter();
@@ -1964,8 +2057,37 @@ impl BuiltInRun {
                     });
                     Some((key, paths_of(paths)))
                 }
-                BuiltIn::Artifact { name, paths } => Some((filled(name), paths_of(paths))),
-                BuiltIn::Decided { .. } => None,
+                BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
+                    Some((filled(name), paths_of(paths)))
+                }
+                BuiltIn::Download { .. } | BuiltIn::Decided { .. } => None,
+            };
+            let wanted = match &action.does {
+                BuiltIn::Download {
+                    name,
+                    pattern,
+                    path,
+                    merge,
+                } if taken => {
+                    // An input that comes out empty is one that is not there.
+                    let given = |text: &Option<String>| {
+                        let text = text.as_deref().map(&filled);
+                        text.map(|text| text.trim().to_owned())
+                            .filter(|text| !text.is_empty())
+                    };
+                    let resolved_path = filled(path).trim().to_owned();
+                    Some(crate::artifact_files::Wanted {
+                        name: given(name),
+                        pattern: given(pattern),
+                        path: if resolved_path.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            resolved_path
+                        },
+                        merge: *merge,
+                    })
+                }
+                _ => None,
             };
             // A name or a key past what a step may read is none, as one past its
             // own limit is.
@@ -1974,15 +2096,54 @@ impl BuiltInRun {
                 failure = refused.or(failure);
             }
             let with = with.filter(|_| failure.is_none());
+            let wanted = wanted.filter(|_| failure.is_none());
             // The server refuses the same before the job starts, unless it takes a
             // step to tell.
             let usable = match (&action.does, &with) {
-                (BuiltIn::Artifact { .. }, Some((name, paths))) => check_artifact(name, paths),
+                (BuiltIn::Artifact { .. } | BuiltIn::Upload { .. }, Some((name, paths))) => {
+                    check_actions_artifact(name, paths)
+                }
                 (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),
                 _ => Ok(()),
             };
             let with = with.filter(|_| usable.is_ok());
             failure = failure.or(usable.err());
+            if let (
+                BuiltIn::Upload {
+                    if_no_files_found,
+                    retention_days,
+                    overwrite,
+                    include_hidden_files,
+                    ..
+                },
+                Some((name, paths)),
+            ) = (&action.does, &with)
+            {
+                let request = UploadRequest {
+                    name,
+                    paths,
+                    retention_days: *retention_days,
+                    overwrite: *overwrite,
+                    include_hidden_files: *include_hidden_files,
+                };
+                match self.upload(run, action, request, *if_no_files_found).await {
+                    Ok(Some(id)) => {
+                        outputs.insert("artifact-id".to_owned(), id.to_string());
+                    }
+                    Ok(None) => {}
+                    Err(why) => failure = Some(why),
+                }
+            }
+            if let Some(wanted) = &wanted {
+                match download(run, wanted).await {
+                    Ok(names) => {
+                        self.say(action, &downloaded(&names));
+                        let path = workspace_path(run, &wanted.path);
+                        outputs.insert("download-path".to_owned(), path);
+                    }
+                    Err(why) => failure = Some(why),
+                }
+            }
             if let Some(reason) = &failure {
                 self.say(action, &format!("failed: {reason}"));
                 self.failed = true;
@@ -2017,6 +2178,7 @@ impl BuiltInRun {
                 BuiltIn::Artifact { .. } => {
                     self.taken.artifact = with.or(self.taken.artifact.take());
                 }
+                BuiltIn::Upload { .. } | BuiltIn::Download { .. } => {}
                 BuiltIn::Decided { cache, .. } => found = *cache && run.support.cache_was_there,
             }
             let Some(id) = &action.id else {
@@ -2045,11 +2207,82 @@ impl BuiltInRun {
         }
     }
 
+    /// Publish an artifact now; returns `Ok(Some(artifact_id))` when published,
+    /// `Ok(None)` when no files matched under `warn`/`ignore`, or `Err(reason)`
+    /// when the action failed.
+    async fn upload(
+        &mut self,
+        run: &StepRun<'_>,
+        action: &BuiltInAction,
+        request: UploadRequest<'_>,
+        if_no_files_found: IfNoFilesFound,
+    ) -> Result<Option<i64>, String> {
+        let name = request.name;
+        let published = match run.support.artifacts {
+            Some(artifacts) => artifacts.publish(request).await,
+            None => Err("this runner publishes no artifacts".to_owned()),
+        };
+        match (published, if_no_files_found) {
+            (Ok(Uploaded::Published { id, warning }), _) => {
+                self.say(action, &format!("published the artifact '{name}'"));
+                if let Some(warning) = warning {
+                    self.say(action, &format!("warning: {warning}"));
+                }
+                Ok(Some(id))
+            }
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Error) => Err(why),
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Warn) => {
+                self.say(action, &format!("warning: nothing was published: {why}"));
+                Ok(None)
+            }
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Ignore) => {
+                self.say(action, &format!("nothing was published: {why}"));
+                Ok(None)
+            }
+            (Err(why), _) => Err(format!("the artifact '{name}' was not published: {why}")),
+        }
+    }
+
     /// Put what became of `action` in the job's log.
     fn say(&mut self, action: &BuiltInAction, what: &str) {
         self.notices
             .push(format!("[plombir-git-runner] {} {what}", action.uses));
     }
+}
+
+/// Have the artifacts that are `wanted` put into the workspace; returns their names.
+async fn download(
+    run: &StepRun<'_>,
+    wanted: &crate::artifact_files::Wanted,
+) -> Result<Vec<String>, String> {
+    wanted.check()?;
+    match run.support.artifacts {
+        Some(artifacts) => artifacts.download(wanted).await,
+        None => Err("this runner downloads no artifacts".to_owned()),
+    }
+}
+
+/// What the log says of the artifacts `names`.
+fn downloaded(names: &[String]) -> String {
+    match names {
+        [] => "no artifact fits; nothing was downloaded".to_owned(),
+        names => format!("downloaded {}", names.join(", ")),
+    }
+}
+
+/// `path` in the workspace, as a step has it.
+fn workspace_path(run: &StepRun<'_>, path: &str) -> String {
+    let workspace = match run.backend {
+        StepBackend::Docker { .. } => Path::new(CONTAINER_WORKSPACE),
+        _ => run.workspace,
+    };
+    let mut whole = workspace.to_path_buf();
+    whole.extend(
+        Path::new(path)
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_))),
+    );
+    whole.to_string_lossy().into_owned()
 }
 
 /// Why a [`BuiltInAction`] is not run where it stands.

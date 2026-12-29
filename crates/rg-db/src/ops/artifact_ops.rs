@@ -88,9 +88,96 @@ pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Resu
                 .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
         )
         .order_by_desc(Column::CreatedAt)
+        .order_by_desc(Column::Id)
         .all(db)
         .await
         .context("db: list artifacts by pipeline")
+}
+
+/// Count artifacts already published by `job_id`.
+pub async fn count_by_job(db: &DatabaseConnection, job_id: i64) -> Result<u64> {
+    ArtifactEntity::find()
+        .filter(Column::JobId.eq(job_id))
+        .count(db)
+        .await
+        .context("db: count artifacts of a job")
+}
+
+/// Name of another job in `pipeline_id` that already published a non-expired
+/// artifact named `name`, if any. Re-uploads by the same `job_id` are ignored.
+pub async fn other_job_with_artifact_name(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+    job_id: i64,
+    name: &str,
+) -> Result<Option<String>> {
+    use crate::entities::{pipeline_job, pipeline_stage};
+
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let other_jobs = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .filter(pipeline_job::Column::Id.ne(job_id))
+        .into_query();
+    let existing = ArtifactEntity::find()
+        .filter(Column::JobId.in_subquery(other_jobs))
+        .filter(Column::Name.eq(name))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
+        .order_by_desc(Column::CreatedAt)
+        .order_by_desc(Column::Id)
+        .one(db)
+        .await
+        .context("db: check existing artifact name in pipeline")?;
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    let job_name: Option<String> = pipeline_job::Entity::find_by_id(existing.job_id)
+        .select_only()
+        .column(pipeline_job::Column::Name)
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: fetch name of job owning duplicate artifact")?;
+    Ok(job_name)
+}
+
+/// Get a single non-expired artifact by ID, only if it belongs to `pipeline_id`.
+pub async fn get_in_pipeline(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+    artifact_id: i64,
+) -> Result<Option<Artifact>> {
+    use crate::entities::{pipeline_job, pipeline_stage};
+
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let jobs = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .into_query();
+    ArtifactEntity::find_by_id(artifact_id)
+        .filter(Column::JobId.in_subquery(jobs))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
+        .one(db)
+        .await
+        .context("db: get artifact in pipeline")
 }
 
 /// How many artifacts `repo_id`'s pipelines published, and how many bytes they
