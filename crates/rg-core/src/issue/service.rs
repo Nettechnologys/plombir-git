@@ -98,37 +98,13 @@ pub async fn issues_with_labels(
         .collect()
 }
 
-/// Create a new issue in the given repo.
-pub async fn create_issue(
-    db: &impl crate::db::DbPools,
-    repo_id: i64,
-    author_id: i64,
-    title: String,
-    body: Option<String>,
-    labels: Option<Vec<String>>,
-    milestone_id: Option<i64>,
-) -> Result<Issue> {
-    create_issue_with_assignee(
-        db,
-        repo_id,
-        author_id,
-        title,
-        body,
-        labels,
-        milestone_id,
-        None,
-        None,
-    )
-    .await
-}
-
 /// Create a new issue in the given repo, optionally assigning it on the way in.
 ///
 /// `agent_runs` is how an assignment to a bot starts an agent run
 /// ([`crate::agent::run`]), matching [`update_issue`]; `None` for a caller with
 /// no CI wiring.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_issue_with_assignee(
+pub async fn create_issue(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     author_id: i64,
@@ -1378,6 +1354,8 @@ mod number_allocation_tests {
                 None,
                 None,
                 milestone_id,
+                None,
+                None,
             )
         };
         let planned = create("planned", Some(milestone.id)).await.expect("create");

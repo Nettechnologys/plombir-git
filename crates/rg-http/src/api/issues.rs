@@ -732,7 +732,7 @@ pub async fn create_issue(
         (labels, _) => labels,
     };
 
-    match rg_core::issue::create_issue_with_assignee(
+    match rg_core::issue::create_issue(
         &state.db_pools(),
         repo_model.id,
         user_id,

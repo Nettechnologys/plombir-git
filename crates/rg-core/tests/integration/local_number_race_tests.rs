@@ -81,6 +81,8 @@ async fn eight_simultaneous_filings_take_eight_consecutive_numbers() {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
         }));
@@ -186,6 +188,8 @@ async fn a_write_lock_held_by_someone_else_does_not_burn_the_attempt_budget() {
                 repo_id,
                 author_id,
                 "filed while the write lock was held".to_string(),
+                None,
+                None,
                 None,
                 None,
                 None,

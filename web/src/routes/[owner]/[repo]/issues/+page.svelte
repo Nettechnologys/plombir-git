@@ -58,7 +58,7 @@
   let creating = $state(false);
   const issueListRequests = new LatestRepositoryResourceRequestFence<string>();
   const labelListRequests = new LatestRepositoryRequestFence();
-  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number | undefined>();
+  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
 
   $effect(() => {
@@ -106,11 +106,11 @@
     const claim = milestoneTitleRequests.begin(expectedOwner, expectedRepo, expectedMilestoneId);
     try {
       const m = await milestones.get(expectedOwner, expectedRepo, expectedMilestoneId);
-      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+      if (filterMilestoneId === expectedMilestoneId && milestoneTitleRequests.owns(claim, owner, repo, expectedMilestoneId)) {
         filterMilestoneTitle = m?.title ?? null;
       }
     } catch {
-      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+      if (filterMilestoneId === expectedMilestoneId && milestoneTitleRequests.owns(claim, owner, repo, expectedMilestoneId)) {
         filterMilestoneTitle = null;
       }
     }

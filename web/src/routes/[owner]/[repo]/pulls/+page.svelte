@@ -52,7 +52,7 @@
   let creating = $state(false);
   const pullListRequests = new LatestRepositoryResourceRequestFence<string>();
   const branchRequests = new LatestRepositoryRequestFence();
-  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number | undefined>();
+  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
 
   // The head of a pull request may live in a fork (card_87f9b1c97489). The
@@ -152,11 +152,11 @@
     const claim = milestoneTitleRequests.begin(expectedOwner, expectedRepo, expectedMilestoneId);
     try {
       const m = await milestones.get(expectedOwner, expectedRepo, expectedMilestoneId);
-      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+      if (filterMilestoneId === expectedMilestoneId && milestoneTitleRequests.owns(claim, owner, repo, expectedMilestoneId)) {
         filterMilestoneTitle = m?.title ?? null;
       }
     } catch {
-      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+      if (filterMilestoneId === expectedMilestoneId && milestoneTitleRequests.owns(claim, owner, repo, expectedMilestoneId)) {
         filterMilestoneTitle = null;
       }
     }
