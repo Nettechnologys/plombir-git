@@ -5522,28 +5522,27 @@ mod tests {
             let mut reporter = SharedEnds::default();
             let observed = reporter.0.clone();
 
-            let work = run_steps(
-                &StepRun {
-                    steps: &steps,
-                    job_env: &env,
-                    workspace: root.path(),
-                    temp: root.path(),
-                    actions: root.path(),
-                    fetched: root.path(),
-                    backend: StepBackend::Local,
-                    mask: &mask,
-                    minute: MINUTE,
-                    needs: &BTreeMap::new(),
-                    outputs: &declared,
-                    secrets: None,
-                    support: JobSupport {
-                        built_in: &built_in,
-                        artifacts: Some(&artifacts),
-                        ..JobSupport::default()
-                    },
+            let needs = BTreeMap::new();
+            let step_run = StepRun {
+                steps: &steps,
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: MINUTE,
+                needs: &needs,
+                outputs: &declared,
+                secrets: None,
+                support: JobSupport {
+                    built_in: &built_in,
+                    artifacts: Some(&artifacts),
+                    ..JobSupport::default()
                 },
-                &mut reporter,
-            );
+            };
+            let work = run_steps(&step_run, &mut reporter);
 
             let result = tokio::join!(work, async {
                 entered.notified().await;
