@@ -544,7 +544,7 @@ jobs:
         )
         .unwrap();
         bare.validate_supported_triggers().unwrap();
-        let empty = crate::gitea_actions::ChangedPaths::default();
+        let empty = crate::gitea_actions::ChangedPaths::unknown();
         assert!(bare.matches_event_action(
             "pull_request",
             Some("opened"),

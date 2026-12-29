@@ -21546,7 +21546,7 @@ jobs:
     fn a_matrix_held_before_values_had_types_is_read_as_it_was() {
         let spec = matrix::MatrixSpec::parse(&serde_json::json!({ "on": [true] })).unwrap();
         let job = serde_json::from_str::<config::JobConfig>(r#"{ "script": ["true"] }"#).unwrap();
-        let mut held = serde_json::to_value(DeferredMatrixJob::of(&job, &spec)).unwrap();
+        let mut held = serde_json::to_value(DeferredMatrixJob::of(&job, &spec, None)).unwrap();
         for (typed, holds) in [(true, false), (false, true)] {
             if !typed {
                 held.as_object_mut().unwrap().remove("typed").unwrap();
