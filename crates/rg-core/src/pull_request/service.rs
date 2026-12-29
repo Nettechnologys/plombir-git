@@ -100,46 +100,6 @@ pub async fn create_pr(
     labels: Option<Vec<String>>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
-    create_pr_with_write_check_hook(
-        db,
-        repo_root,
-        repo_id,
-        author_id,
-        title,
-        body,
-        head_branch,
-        base_branch,
-        head_repo_id,
-        is_draft,
-        milestone_id,
-        labels,
-        delivery_tracker,
-        || std::future::ready(()),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn create_pr_with_write_check_hook<W, WFut>(
-    db: &impl crate::db::DbPools,
-    repo_root: &std::path::Path,
-    repo_id: i64,
-    author_id: i64,
-    title: String,
-    body: Option<String>,
-    head_branch: String,
-    base_branch: String,
-    head_repo_id: Option<i64>,
-    is_draft: bool,
-    milestone_id: Option<i64>,
-    labels: Option<Vec<String>>,
-    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-    after_write_check: W,
-) -> Result<PullRequest>
-where
-    W: Fn() -> WFut,
-    WFut: std::future::Future<Output = ()>,
-{
     let pools = db.owned();
     let db = pools.read();
     // The two things the caller can get wrong here carry `InvalidRequest`;
@@ -327,15 +287,8 @@ where
             return Err(error);
         }
     };
-    let inserted = insert_with_repo_number_with_labels(
-        db,
-        repo_id,
-        author_id,
-        model,
-        labels.as_deref(),
-        after_write_check,
-    )
-    .await;
+    let inserted =
+        insert_with_repo_number_with_labels(db, repo_id, author_id, model, labels.as_deref()).await;
     drop(base);
     let pr = match inserted {
         Ok(pr) => pr,
@@ -498,33 +451,19 @@ pub(crate) async fn insert_with_repo_number(
     model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
     let author_id = model.author_id.try_as_ref().copied().unwrap_or_default();
-    insert_with_repo_number_with_labels(db, repo_id, author_id, model, None, || {
-        std::future::ready(())
-    })
-    .await
+    insert_with_repo_number_with_labels(db, repo_id, author_id, model, None).await
 }
 
-async fn insert_with_repo_number_with_labels<W, WFut>(
+async fn insert_with_repo_number_with_labels(
     db: &DatabaseConnection,
     repo_id: i64,
     actor_id: i64,
     model: pull_request::ActiveModel,
     label_names: Option<&[String]>,
-    after_write_check: W,
-) -> Result<PullRequest>
-where
-    W: Fn() -> WFut,
-    WFut: std::future::Future<Output = ()>,
-{
-    let pr = insert_with_repo_number_gated_with_write_check(
-        db,
-        repo_id,
-        actor_id,
-        model,
-        label_names,
-        |_| std::future::ready(()),
-        after_write_check,
-    )
+) -> Result<PullRequest> {
+    let pr = insert_with_repo_number_gated(db, repo_id, actor_id, model, label_names, |_| {
+        std::future::ready(())
+    })
     .await?;
     count_opened(&pr);
     Ok(pr)
@@ -577,7 +516,6 @@ pub(crate) fn count_opened(pr: &PullRequest) {
 /// the number has been read but before it is written: production supplies a
 /// ready future, while the regression test can hold two creates on the same
 /// read without depending on scheduler timing.
-#[cfg(test)]
 async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -589,34 +527,6 @@ async fn insert_with_repo_number_gated<F, Fut>(
 where
     F: Fn(usize) -> Fut,
     Fut: std::future::Future<Output = ()>,
-{
-    insert_with_repo_number_gated_with_write_check(
-        db,
-        repo_id,
-        actor_id,
-        model,
-        label_names,
-        after_allocate,
-        || std::future::ready(()),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_with_repo_number_gated_with_write_check<F, Fut, W, WFut>(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    actor_id: i64,
-    model: pull_request::ActiveModel,
-    label_names: Option<&[String]>,
-    after_allocate: F,
-    after_write_check: W,
-) -> Result<PullRequest>
-where
-    F: Fn(usize) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-    W: Fn() -> WFut,
-    WFut: std::future::Future<Output = ()>,
 {
     let mut budget = rg_db::contention::ContentionBudget::for_request_write();
 
@@ -636,7 +546,6 @@ where
                 label_names,
                 model.clone(),
                 || after_allocate(attempt),
-                &after_write_check,
             )
             .await
         } else {
@@ -713,6 +622,8 @@ async fn lock_repo_and_require_write(
     if !crate::repo::service::can_write_repo_in(txn, &repo, actor_id).await? {
         return Err(crate::error::forbidden(reason));
     }
+    #[cfg(test)]
+    pr_labels_round1_tests::run_after_write_check_hook().await;
     Ok(())
 }
 
@@ -737,8 +648,7 @@ where
 /// locking the repository and re-checking write access, holding the milestone,
 /// inserting the row, locking label rows in ascending `id` order, and writing
 /// `pr_labels` commit together or roll back together.
-#[allow(clippy::too_many_arguments)]
-async fn insert_with_milestone_and_labels<Fut, W, WFut>(
+async fn insert_with_milestone_and_labels<Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
     actor_id: i64,
@@ -746,12 +656,9 @@ async fn insert_with_milestone_and_labels<Fut, W, WFut>(
     label_names: Option<&[String]>,
     model: pull_request::ActiveModel,
     after_allocate: impl FnOnce() -> Fut,
-    after_write_check: &W,
 ) -> Result<PullRequest>
 where
     Fut: std::future::Future<Output = ()>,
-    W: Fn() -> WFut,
-    WFut: std::future::Future<Output = ()>,
 {
     let org_id = rg_db::ops::administration_ops::organization_of(db, repo_id).await?;
     let write_reason = if milestone.is_some() {
@@ -765,7 +672,6 @@ where
         .context("db: begin pull request create transaction")?;
     let written = async {
         lock_repo_and_require_write(&txn, repo_id, org_id, actor_id, write_reason).await?;
-        after_write_check().await;
         hold_milestone(&txn, milestone).await?;
         let pr = insert_with_next_number(&txn, repo_id, model, after_allocate).await?;
         if let Some(names) = label_names {
@@ -1281,48 +1187,6 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    update_pr_with_hooks(
-        db,
-        repo_root,
-        repo_id,
-        number,
-        title,
-        body,
-        state,
-        is_draft,
-        milestone_id,
-        labels,
-        actor_id,
-        delivery_tracker,
-        before_write_tx,
-        || std::future::ready(()),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn update_pr_with_hooks<F, Fut, W, WFut>(
-    db: &impl crate::db::DbPools,
-    repo_root: &std::path::Path,
-    repo_id: i64,
-    number: i64,
-    title: Option<String>,
-    body: Option<String>,
-    state: Option<String>,
-    is_draft: Option<bool>,
-    milestone_id: Option<Option<i64>>,
-    labels: Option<Vec<String>>,
-    actor_id: i64,
-    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-    before_write_tx: F,
-    after_write_check: W,
-) -> Result<PullRequestUpdate>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-    W: Fn() -> WFut,
-    WFut: std::future::Future<Output = ()>,
-{
     crate::text_limits::check_optional(
         "title",
         title.as_deref(),
@@ -1421,7 +1285,6 @@ where
 
     let tx_outcome = {
         let mut org_retries = 0u8;
-        let after_write_check = &after_write_check;
         loop {
             let result =
                 rg_db::contention::retry_transaction("update pull request metadata", || {
@@ -1446,7 +1309,6 @@ where
                                     write_reason,
                                 )
                                 .await?;
-                                after_write_check().await;
                             }
                             hold_milestone(&txn, milestone_to_hold).await?;
                             let Some(current) =
@@ -12189,22 +12051,34 @@ mod pr_labels_round1_tests {
         }
     }
 
+    type AfterWriteCheckHook = Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >;
+
+    tokio::task_local! {
+        static AFTER_WRITE_CHECK_HOOK: AfterWriteCheckHook;
+    }
+
+    pub(super) async fn run_after_write_check_hook() {
+        let hook = AFTER_WRITE_CHECK_HOOK.try_with(Arc::clone).ok();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Two-step barrier placed immediately after `lock_repo_and_require_write`
     /// returns (so `can_write_repo_in`'s plain collaborator `SELECT` has
     /// finished and opened InnoDB's REPEATABLE READ snapshot) and before the
     /// competitor transaction commits. Zero `sleep`.
     fn write_check_barrier() -> (
-        impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-            + Send
-            + Sync
-            + 'static,
+        AfterWriteCheckHook,
         Arc<tokio::sync::Notify>,
         Arc<tokio::sync::Notify>,
     ) {
         let write_check_done = Arc::new(tokio::sync::Notify::new());
         let allow_proceed = Arc::new(tokio::sync::Notify::new());
         let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hook = {
+        let hook: AfterWriteCheckHook = Arc::new({
             let done = Arc::clone(&write_check_done);
             let proceed = Arc::clone(&allow_proceed);
             let once = Arc::clone(&once);
@@ -12219,7 +12093,7 @@ mod pr_labels_round1_tests {
                     }
                 })
             }
-        };
+        });
         (hook, write_check_done, allow_proceed)
     }
 
@@ -12266,8 +12140,8 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let opening = tokio::spawn(async move {
-            create_pr_with_write_check_hook(
+        let opening = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
+            create_pr(
                 &db,
                 &root,
                 repo_id,
@@ -12281,10 +12155,9 @@ mod pr_labels_round1_tests {
                 Some(gone_open),
                 None,
                 None,
-                hook,
             )
             .await
-        });
+        }));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12324,8 +12197,8 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let putting = tokio::spawn(async move {
-            update_pr_with_hooks(
+        let putting = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
+            update_pr(
                 &db,
                 &root,
                 repo_id,
@@ -12338,11 +12211,9 @@ mod pr_labels_round1_tests {
                 None,
                 writer_id,
                 None,
-                || std::future::ready(()),
-                hook,
             )
             .await
-        });
+        }));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12417,8 +12288,8 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let task_b = tokio::spawn(async move {
-            update_pr_with_hooks(
+        let task_b = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
+            update_pr(
                 &db,
                 &root,
                 repo_id,
@@ -12431,11 +12302,9 @@ mod pr_labels_round1_tests {
                 Some(vec!["bug".to_string()]),
                 writer_id,
                 None,
-                || std::future::ready(()),
-                hook,
             )
             .await
-        });
+        }));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12474,8 +12343,8 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let task_b2 = tokio::spawn(async move {
-            update_pr_with_hooks(
+        let task_b2 = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
+            update_pr(
                 &db,
                 &root,
                 repo_id,
@@ -12488,11 +12357,9 @@ mod pr_labels_round1_tests {
                 Some(vec!["bug".to_string()]),
                 writer_id,
                 None,
-                || std::future::ready(()),
-                hook,
             )
             .await
-        });
+        }));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await

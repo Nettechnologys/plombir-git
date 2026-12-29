@@ -919,70 +919,131 @@ async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
     use sea_orm::{ActiveModelTrait, QueryOrder, Set};
     use sea_orm_migration::MigratorTrait;
 
-    let f = Fixture::create().await;
-    f.branch("labowner/app", &f.owner, "long-one").await;
-    f.branch("labowner/app", &f.owner, "long-both").await;
+    // Single-connection SQLite pool: required when driving `Migrator::down`/`up`
+    // directly so no second pooled connection holds a stale schema cache.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("long-labels-roundtrip.db");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = rg_db::connect_with_pool(&db_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect single-connection sqlite");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).expect("create repo root");
+    let state = crate::common::build_test_app_state(db.clone(), repo_root);
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve test app");
+    });
+    let base = format!("http://{addr}");
+
+    let (owner, _) = register_full(&base, "labowner", "labowner@example.com").await;
+    let repo_id = create_initialised_repo(&base, &owner, "app").await;
+
+    let http = reqwest::Client::new();
+    let call_api = |method: Method, path: String, body: Option<Value>| {
+        let http = http.clone();
+        let base = base.clone();
+        let owner = owner.clone();
+        async move {
+            let mut req = http
+                .request(method, format!("{base}/api/v1/repos/labowner/{path}"))
+                .bearer_auth(&owner);
+            if let Some(body) = body {
+                req = req.json(&body);
+            }
+            let resp = req.send().await.expect("HTTP request");
+            let status = resp.status().as_u16();
+            let text = resp.text().await.expect("HTTP body");
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(json!(text));
+            (status, parsed)
+        }
+    };
+
+    for branch in ["long-one", "long-both"] {
+        let (s, body) = call_api(
+            Method::POST,
+            format!("app/contents/{branch}.txt"),
+            Some(json!({
+                "content": format!("{branch}\n"),
+                "message": branch,
+                "branch": branch,
+                "from": "main",
+            })),
+        )
+        .await;
+        assert!(s == 200 || s == 201, "{s}: {body}");
+    }
 
     let long_255 = "a".repeat(255);
     let long_256 = format!("{long_255}b");
     let now = chrono::Utc::now();
     let id_255 = rg_db::entities::label::ActiveModel {
         id: sea_orm::NotSet,
-        repo_id: Set(f.repo_id),
+        repo_id: Set(repo_id),
         name: Set(long_255.clone()),
         color: Set("#111111".to_string()),
         description: Set(Some("255 chars".to_string())),
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&f.db)
+    .insert(&db)
     .await
     .expect("insert 255-char label")
     .id;
     let id_256 = rg_db::entities::label::ActiveModel {
         id: sea_orm::NotSet,
-        repo_id: Set(f.repo_id),
+        repo_id: Set(repo_id),
         name: Set(long_256.clone()),
         color: Set("#222222".to_string()),
         description: Set(Some("256 chars".to_string())),
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&f.db)
+    .insert(&db)
     .await
     .expect("insert 256-char legacy label")
     .id;
 
-    let (s, pr1) = f
-        .call(
-            Method::POST,
-            "app/pulls",
-            &f.owner,
-            opened("long-one", json!({})),
-        )
-        .await;
+    let (s, pr1) = call_api(
+        Method::POST,
+        "app/pulls".to_string(),
+        Some(opened("long-one", json!({}))),
+    )
+    .await;
     assert_eq!(s, 201, "{pr1}");
     let pr1_id = pr1["id"].as_i64().unwrap();
 
-    let (s, pr2) = f
-        .call(
-            Method::POST,
-            "app/pulls",
-            &f.owner,
-            opened("long-both", json!({})),
-        )
-        .await;
+    let (s, pr2) = call_api(
+        Method::POST,
+        "app/pulls".to_string(),
+        Some(opened("long-both", json!({}))),
+    )
+    .await;
     assert_eq!(s, 201, "{pr2}");
     let pr2_id = pr2["id"].as_i64().unwrap();
 
     // Assign only the 256-char label to PR #1 and both labels to PR #2 via HTTP PATCH.
-    let (s, patched1) = f.patch(1, &f.owner, json!({ "labels": [&long_256] })).await;
+    let (s, patched1) = call_api(
+        Method::PATCH,
+        "app/pulls/1".to_string(),
+        Some(json!({ "labels": [&long_256] })),
+    )
+    .await;
     assert_eq!(s, 200, "{patched1}");
     assert_eq!(parse_labels(&patched1), vec![long_256.clone()]);
 
-    let (s, patched2) = f
-        .patch(2, &f.owner, json!({ "labels": [&long_255, &long_256] }))
-        .await;
+    let (s, patched2) = call_api(
+        Method::PATCH,
+        "app/pulls/2".to_string(),
+        Some(json!({ "labels": [&long_255, &long_256] })),
+    )
+    .await;
     assert_eq!(s, 200, "{patched2}");
     assert_eq!(
         parse_labels(&patched2).into_iter().collect::<BTreeSet<_>>(),
@@ -990,7 +1051,7 @@ async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
     );
 
     let linked_ids = |pr_id: i64| {
-        let db = f.db.clone();
+        let db = db.clone();
         async move {
             rg_db::entities::pr_label::Entity::find()
                 .filter(rg_db::entities::pr_label::Column::PrId.eq(pr_id))
@@ -1007,21 +1068,25 @@ async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
     assert_eq!(linked_ids(pr2_id).await, vec![id_255, id_256]);
 
     // Roll migration 000075 down and back up on the standard SQLite schema.
-    rg_db::migrations::Migrator::down(&f.db, Some(1))
+    rg_db::migrations::Migrator::down(&db, Some(1))
         .await
         .expect("down migration 000075");
-    rg_db::migrations::Migrator::up(&f.db, Some(1))
+    rg_db::migrations::Migrator::up(&db, Some(1))
         .await
         .expect("up migration 000075");
 
     // Exact label IDs and HTTP responses must match after down -> up.
     assert_eq!(linked_ids(pr1_id).await, vec![id_256]);
     assert_eq!(linked_ids(pr2_id).await, vec![id_255, id_256]);
-    assert_eq!(parse_labels(&f.pr(1).await), vec![long_256.clone()]);
+    let (s, got1) = call_api(Method::GET, "app/pulls/1".to_string(), None).await;
+    assert_eq!(s, 200, "{got1}");
+    assert_eq!(parse_labels(&got1), vec![long_256.clone()]);
+    let (s, got2) = call_api(Method::GET, "app/pulls/2".to_string(), None).await;
+    assert_eq!(s, 200, "{got2}");
     assert_eq!(
-        parse_labels(&f.pr(2).await)
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
+        parse_labels(&got2).into_iter().collect::<BTreeSet<_>>(),
         BTreeSet::from([long_255, long_256])
     );
+
+    server.abort();
 }
