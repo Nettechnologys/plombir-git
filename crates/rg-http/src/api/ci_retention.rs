@@ -205,7 +205,7 @@ async fn clean_up(
                 continue;
             }
         }
-        rg_core::storage_work::recorded(delete_expired_artifact(state, &artifact, summary)).await;
+        delete_expired_artifact(state, &artifact, summary).await;
     }
     for cache in rg_db::ops::ci_retention_ops::list_expired_cache(&state.db).await? {
         if state.stopping.is_cancelled() {
