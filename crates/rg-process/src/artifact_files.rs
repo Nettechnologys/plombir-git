@@ -1020,27 +1020,32 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         assert!(err.to_string().contains("unsupported file type"), "{err}");
 
-        // 2. GNU sparse bomb: small tar on disk declaring a 1 GiB real size.
+        // 2. GNU sparse bomb: valid ~2 KiB GNU sparse tar declaring a 1 GiB
+        // real size (1 real byte at offset 1 GiB - 1).
         let sparse_tar = temp.path().join("sparse.tar");
         {
-            let mut raw = vec![0u8; 512 * 3]; // 1 header block + 2 zero EOF blocks
+            let mut raw = vec![0u8; 512 * 4]; // header + 1 data block + 2 zero EOF blocks
             let hdr = &mut raw[..512];
             hdr[..10].copy_from_slice(b"bomb.bin\0\0");
             hdr[100..108].copy_from_slice(b"0000644\0");
             hdr[108..116].copy_from_slice(b"0000000\0");
             hdr[116..124].copy_from_slice(b"0000000\0");
-            hdr[124..136].copy_from_slice(b"00000000000\0"); // 0 data bytes in tar
+            hdr[124..136].copy_from_slice(b"00000000001\0"); // 1 data byte in tar
             hdr[136..148].copy_from_slice(b"00000000000\0");
             hdr[156] = b'S'; // GNU sparse entry type
             hdr[257..263].copy_from_slice(b"ustar ");
             hdr[263..265].copy_from_slice(b" \0");
-            // GNU sparse `realsize` at offset 483..495: 1 GiB = 010000000000 octal
+            // First GNU sparse descriptor at offset 386: offset (12 bytes) + numbytes (12 bytes).
+            // Offset = 1 GiB - 1 = 0o7777777777, numbytes = 1.
+            hdr[386..398].copy_from_slice(b"07777777777\0");
+            hdr[398..410].copy_from_slice(b"00000000001\0");
+            // GNU sparse `realsize` at offset 483..495: 1 GiB = 010000000000 octal.
             hdr[483..495].copy_from_slice(b"10000000000\0");
-            // Compute tar header checksum with spaces in [148..156].
             hdr[148..156].fill(b' ');
             let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
             let chk = format!("{sum:06o}\0 ");
             hdr[148..156].copy_from_slice(chk.as_bytes());
+            raw[512] = b'Z'; // the single real byte
             std::fs::write(&sparse_tar, &raw).unwrap();
         }
         let mut budget = UnpackBudget::for_step(Some(1024 * 1024));

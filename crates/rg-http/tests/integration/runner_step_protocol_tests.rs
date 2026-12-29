@@ -8806,7 +8806,7 @@ jobs:
         with:
           name: large
           path: large/
-      - run: echo "should-not-run"
+      - run: echo "should-not-$((1 + 1))"
 "#;
     let limits = rg_core::storage_quota::StorageLimits {
         repo_quota_bytes: Some(512 * 1024),
@@ -8817,7 +8817,7 @@ jobs:
         assert_eq!(ran.jobs["build"].status, "failed", "{runner}");
         let log = ran.log("build");
         assert!(
-            log.contains("quota") && !log.contains("should-not-run"),
+            log.contains("quota") && !log.contains("should-not-2"),
             "{runner}: expected quota failure stopping subsequent step:\n{log}"
         );
         let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
@@ -9003,7 +9003,9 @@ async fn runner_artifact_routes_enforce_attempt_ownership_cancellation_and_repo_
         );
     }
 
-    // 5. Soft-deleted repository → 404 on both routes.
+    // 5. Soft-deleted repository: a repo-scoped runner loses auth (401) at the
+    // runner-auth middleware, while an instance-scoped runner reaches the handler
+    // and gets 404 from `repo_is_live`. Verify both!
     let mut active_repo = repo_row.into_active_model();
     active_repo.deleted_at = Set(Some(chrono::Utc::now()));
     let repo_row = active_repo.update(&db).await.unwrap();
@@ -9017,10 +9019,37 @@ async fn runner_artifact_routes_enforce_attempt_ownership_cancellation_and_repo_
             .unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::NOT_FOUND,
-            "deleted repo must return 404 on {url}"
+            StatusCode::UNAUTHORIZED,
+            "repo-scoped runner on deleted repo must be rejected at auth on {url}"
         );
     }
+    // Promote the runner to instance-scoped (`repo_id = None`) so it passes
+    // runner auth and exercises `repo_is_live` directly → 404.
+    let runner_row = rg_db::entities::runner::Entity::find_by_id(seeded.runner_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active_runner = runner_row.into_active_model();
+    active_runner.repo_id = Set(None);
+    let runner_row = active_runner.update(&db).await.unwrap();
+    for url in [&list_url, &dl_url] {
+        let resp = client
+            .get(url)
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "instance-scoped runner on deleted repo must return 404 from repo_is_live on {url}"
+        );
+    }
+    let mut active_runner = runner_row.into_active_model();
+    active_runner.repo_id = Set(Some(repo_id));
+    active_runner.update(&db).await.unwrap();
 
     // Restore repo, then cancel the consumer job → 409 on both routes.
     let mut active_repo = repo_row.into_active_model();

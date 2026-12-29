@@ -4082,22 +4082,15 @@ pub(crate) async fn assigned_active_job(
     Ok(job)
 }
 
-/// [`assigned_active_job`] for protocol-11 routes that always require the
-/// `x-plombir-git-job-attempt` header rather than accepting an omitted header
-/// for pre-protocol-9 compatibility.
-pub(crate) async fn assigned_active_job_with_attempt(
-    state: &AppState,
-    runner_id: i64,
-    job_id: i64,
-    headers: &HeaderMap,
-) -> Result<rg_db::entities::pipeline_job::Model, AppError> {
-    if attempt_header(headers)?.is_none() {
-        return Err(AppError::bad_request(format!(
+/// Require `x-plombir-git-job-attempt` to be present and valid on protocol-11
+/// routes that do not need pre-protocol-9 compatibility.
+pub(crate) fn require_attempt_header(headers: &HeaderMap) -> Result<i64, AppError> {
+    attempt_header(headers)?.ok_or_else(|| {
+        AppError::bad_request(format!(
             "missing {} header",
             rg_core::ci::JOB_ATTEMPT_HEADER
-        )));
-    }
-    assigned_active_job(state, runner_id, job_id, headers).await
+        ))
+    })
 }
 
 /// [`assigned_job`] at the attempt the report is for. The request was let in on

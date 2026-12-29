@@ -601,14 +601,14 @@ pub async fn list_runner_job_artifacts(
     Path((runner_id, job_id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let job = match crate::api::runners::assigned_active_job_with_attempt(
-        &state, runner_id, job_id, &headers,
-    )
-    .await
-    {
-        Ok(job) => job,
-        Err(error) => return error.into_response(),
-    };
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
     let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
         Ok(ids) => ids,
         Err(error) => return error.into_response(),
@@ -662,14 +662,14 @@ pub async fn download_runner_job_artifact(
     headers: HeaderMap,
     asked: Asked,
 ) -> impl IntoResponse {
-    let job = match crate::api::runners::assigned_active_job_with_attempt(
-        &state, runner_id, job_id, &headers,
-    )
-    .await
-    {
-        Ok(job) => job,
-        Err(error) => return error.into_response(),
-    };
+    if let Err(error) = crate::api::runners::require_attempt_header(&headers) {
+        return error.into_response();
+    }
+    let job =
+        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
+            Ok(job) => job,
+            Err(error) => return error.into_response(),
+        };
     let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
         Ok(ids) => ids,
         Err(error) => return error.into_response(),
