@@ -6,7 +6,7 @@ use chrono::{Duration, Utc};
 use rg_db::entities::repository;
 use rg_db::ops::ci_retention_ops::{
     self, find_latest_cache_by_prefix, next_bytes_prefix, next_utf8_prefix,
-    replace_cache_entry_with_meta, CacheKeyMeta,
+    replace_cache_entry_for_job, CacheKeyMeta,
 };
 use rg_db::ops::{repo_ops, user_ops};
 use rg_db::sea_orm::{
@@ -102,7 +102,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
         let ver = ver.to_owned();
         let key = key.to_owned();
         async move {
-            replace_cache_entry_with_meta(
+            replace_cache_entry_for_job(
                 &db,
                 repo.id,
                 &key_hash,
@@ -116,6 +116,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
                     version_hash: &ver,
                     cache_key: &key,
                 }),
+                None,
             )
             .await
             .expect("insert cache entry")
@@ -123,7 +124,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
     };
 
     // Case sensitivity, `-`, `_`, `/`, trailing spaces, non-ASCII, surrogate-edge, max-codepoint.
-    let legacy = replace_cache_entry_with_meta(
+    let legacy = replace_cache_entry_for_job(
         &db,
         repo.id,
         &"9".repeat(64),
@@ -132,6 +133,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
         4096,
         None,
         7,
+        None,
         None,
     )
     .await

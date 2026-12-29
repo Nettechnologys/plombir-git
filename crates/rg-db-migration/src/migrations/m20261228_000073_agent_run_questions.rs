@@ -11,7 +11,10 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::{add_column_if_absent, create_index_if_absent, create_table_if_absent};
+use super::resumable::{
+    add_column_if_absent, create_index_if_absent, create_table_if_absent, has_this_column,
+    has_this_index, has_this_table,
+};
 
 const ATTEMPT_INDEX: &str = "idx_agent_run_questions_attempt";
 const RUN_INDEX: &str = "idx_agent_run_questions_run";
@@ -23,72 +26,85 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        create_table_if_absent(
-            manager,
-            &Table::create()
-                .table(AgentRunQuestions::Table)
-                .col(
-                    ColumnDef::new(AgentRunQuestions::Id)
-                        .big_integer()
-                        .not_null()
-                        .auto_increment()
-                        .primary_key(),
-                )
-                .col(
-                    ColumnDef::new(AgentRunQuestions::RunId)
-                        .big_integer()
-                        .not_null(),
-                )
-                .col(
-                    ColumnDef::new(AgentRunQuestions::AttemptId)
-                        .big_integer()
-                        .not_null(),
-                )
-                .col(ColumnDef::new(AgentRunQuestions::Body).text().not_null())
-                .col(
-                    ColumnDef::new(AgentRunQuestions::CommentId)
-                        .big_integer()
-                        .null(),
-                )
-                .col(ColumnDef::new(AgentRunQuestions::Posted).text().null())
-                .foreign_key(
-                    ForeignKey::create()
-                        .name("fk_agent_run_questions_run_id")
-                        .from(AgentRunQuestions::Table, AgentRunQuestions::RunId)
-                        .to(AgentRuns::Table, AgentRuns::Id)
-                        .on_delete(ForeignKeyAction::Cascade),
-                )
-                .foreign_key(
-                    ForeignKey::create()
-                        .name("fk_agent_run_questions_attempt_id")
-                        .from(AgentRunQuestions::Table, AgentRunQuestions::AttemptId)
-                        .to(AgentRunAttempts::Table, AgentRunAttempts::Id)
-                        .on_delete(ForeignKeyAction::Cascade),
-                )
-                .foreign_key(
-                    ForeignKey::create()
-                        .name("fk_agent_run_questions_comment_id")
-                        .from(AgentRunQuestions::Table, AgentRunQuestions::CommentId)
-                        .to(IssueComments::Table, IssueComments::Id)
-                        .on_delete(ForeignKeyAction::SetNull),
-                )
-                .to_owned(),
-        )
-        .await?;
-        for (name, column, is_unique) in [
+        let table = Table::create()
+            .table(AgentRunQuestions::Table)
+            .col(
+                ColumnDef::new(AgentRunQuestions::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(AgentRunQuestions::RunId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AgentRunQuestions::AttemptId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(ColumnDef::new(AgentRunQuestions::Body).text().not_null())
+            .col(
+                ColumnDef::new(AgentRunQuestions::CommentId)
+                    .big_integer()
+                    .null(),
+            )
+            .col(ColumnDef::new(AgentRunQuestions::Posted).text().null())
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_agent_run_questions_run_id")
+                    .from(AgentRunQuestions::Table, AgentRunQuestions::RunId)
+                    .to(AgentRuns::Table, AgentRuns::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_agent_run_questions_attempt_id")
+                    .from(AgentRunQuestions::Table, AgentRunQuestions::AttemptId)
+                    .to(AgentRunAttempts::Table, AgentRunAttempts::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_agent_run_questions_comment_id")
+                    .from(AgentRunQuestions::Table, AgentRunQuestions::CommentId)
+                    .to(IssueComments::Table, IssueComments::Id)
+                    .on_delete(ForeignKeyAction::SetNull),
+            )
+            .to_owned();
+        let indexes = [
             (ATTEMPT_INDEX, AgentRunQuestions::AttemptId, true),
             (RUN_INDEX, AgentRunQuestions::RunId, false),
             (COMMENT_INDEX, AgentRunQuestions::CommentId, false),
-        ] {
+        ]
+        .map(|(name, column, is_unique)| {
             let mut index = Index::create();
             index.col(column);
             if is_unique {
                 index.unique();
             }
+            (name, index)
+        });
+        let columns = [AgentRuns::AnswersQuestionId, AgentRuns::AnswerCommentId]
+            .map(|column| ColumnDef::new(column).big_integer().null().to_owned());
+
+        // All of them are looked for before the first one is made: a refusal
+        // leaves the database as it was.
+        has_this_table(manager, &table).await?;
+        for (name, index) in &indexes {
+            has_this_index(manager, "agent_run_questions", name, index).await?;
+        }
+        for column in &columns {
+            has_this_column(manager, "agent_runs", column, None).await?;
+        }
+
+        create_table_if_absent(manager, &table).await?;
+        for (name, index) in indexes {
             create_index_if_absent(manager, AgentRunQuestions::Table, name, index).await?;
         }
-        for column in [AgentRuns::AnswersQuestionId, AgentRuns::AnswerCommentId] {
-            let mut column = ColumnDef::new(column).big_integer().null().to_owned();
+        for mut column in columns {
             add_column_if_absent(manager, AgentRuns::Table, &mut column).await?;
         }
         Ok(())

@@ -140,28 +140,6 @@ pub fn expires_after(days: i32) -> chrono::DateTime<Utc> {
     Utc::now() + Duration::days(days as i64)
 }
 
-/// Register the archive at `file_path` under `key_hash`, in the place of the one
-/// at `replaces`, and answer with the row as it is then.
-///
-/// The row is changed only while it still names `replaces`, or while there is
-/// none. So of several publications that read the same row one takes its place,
-/// and the caller knows for certain which archive it has replaced. The others
-/// are answered with the row of the one that did, and their own archive is in no
-/// use: had they been a moment earlier, it would have been replaced by now
-/// (card_b54639cac659).
-///
-/// A row that is gone altogether, as retention or a caller with nothing to
-/// replace leaves it, is written anew. `(repo_id, key_hash)` is UNIQUE
-/// (`uq_ci_cache_entries_repo_key`), which decides between two that do so.
-///
-/// Each statement has a transaction of its own. On MySQL an `UPDATE` that finds
-/// no row keeps others from inserting it, and two publications that both held
-/// that lock while inserting would wait for each other.
-///
-/// `sha256` is `None` only for a caller that has no digest; the row then keeps
-/// the one it had. A foreign key failure (no such repository) or a broken
-/// connection is an error: nothing was registered, and the caller must roll back
-/// its archive.
 /// Structured scope, path-set version, and literal key stored on protocol-12
 /// `ci_cache_entries` rows to support indexed `restore-keys` prefix lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,58 +147,6 @@ pub struct CacheKeyMeta<'a> {
     pub scope_hash: &'a str,
     pub version_hash: &'a str,
     pub cache_key: &'a str,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn replace_cache_entry(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    key_hash: &str,
-    replaces: Option<&str>,
-    file_path: &str,
-    size: i64,
-    sha256: Option<&str>,
-    retention_days: i32,
-) -> Result<ci_cache_entry::Model> {
-    replace_cache_entry_with_meta(
-        db,
-        repo_id,
-        key_hash,
-        replaces,
-        file_path,
-        size,
-        sha256,
-        retention_days,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn replace_cache_entry_with_meta(
-    db: &DatabaseConnection,
-    repo_id: i64,
-    key_hash: &str,
-    replaces: Option<&str>,
-    file_path: &str,
-    size: i64,
-    sha256: Option<&str>,
-    retention_days: i32,
-    meta: Option<CacheKeyMeta<'_>>,
-) -> Result<ci_cache_entry::Model> {
-    replace_cache_entry_for_job(
-        db,
-        repo_id,
-        key_hash,
-        replaces,
-        file_path,
-        size,
-        sha256,
-        retention_days,
-        meta,
-        None,
-    )
-    .await
 }
 
 #[derive(Debug)]
@@ -258,6 +184,28 @@ pub async fn check_cache_attempt(db: &DatabaseConnection, job: (i64, i64)) -> Re
         .context("db: check running cache attempt")
 }
 
+/// Register the archive at `file_path` under `key_hash`, in the place of the one
+/// at `replaces`, and answer with the row as it is then.
+///
+/// The row is changed only while it still names `replaces`, or while there is
+/// none. So of several publications that read the same row one takes its place,
+/// and the caller knows for certain which archive it has replaced. The others
+/// are answered with the row of the one that did, and their own archive is in no
+/// use: had they been a moment earlier, it would have been replaced by now
+/// (card_b54639cac659).
+///
+/// A row that is gone altogether, as retention or a caller with nothing to
+/// replace leaves it, is written anew. `(repo_id, key_hash)` is UNIQUE
+/// (`uq_ci_cache_entries_repo_key`), which decides between two that do so.
+///
+/// Each statement has a transaction of its own. On MySQL an `UPDATE` that finds
+/// no row keeps others from inserting it, and two publications that both held
+/// that lock while inserting would wait for each other.
+///
+/// `sha256` is `None` only for a caller that has no digest; the row then keeps
+/// the one it had. A foreign key failure (no such repository) or a broken
+/// connection is an error: nothing was registered, and the caller must roll back
+/// its archive.
 #[allow(clippy::too_many_arguments)]
 pub async fn replace_cache_entry_for_job(
     db: &DatabaseConnection,
@@ -368,7 +316,7 @@ pub async fn replace_cache_entry_for_job(
 
 /// Extend the lifetime of the exact publication a reader observed.
 ///
-/// A download or restore must not call [`replace_cache_entry`]: if a new upload
+/// A download or restore must not call [`replace_cache_entry_for_job`]: if a new upload
 /// lands after the read, writing the whole publication would point the row back at
 /// the old archive and could resurrect bytes the successful upload is retiring.
 /// `false` means that exact publication was replaced or deleted meanwhile.

@@ -6504,10 +6504,11 @@ async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
     );
     let pull_request = f.pr_row(pr.id).await;
     assert!(
-        rg_core::pull_request::trigger_pull_request_ci(
+        rg_core::pull_request::trigger_pull_request_ci_for_action(
             &f.db,
             &f.state.repo_root,
             &pull_request,
+            None,
             None,
             &f.state.pipeline_ci(),
             None,

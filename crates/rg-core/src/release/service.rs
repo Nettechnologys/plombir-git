@@ -2,7 +2,10 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::{ActiveValue::Set, DatabaseConnection, TransactionTrait as _};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait as _, DatabaseConnection, EntityTrait as _, QueryFilter as _,
+    TransactionTrait as _,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -268,9 +271,48 @@ pub async fn publish_release(
     is_draft: bool,
     is_prerelease: bool,
     tag_created: impl FnOnce(rg_git::protocol::receive_pack::RefUpdate) + Send,
-) -> Result<Release> {
+) -> Result<ReleaseChanges> {
+    publish_release_with_hook(
+        db,
+        repo_path,
+        repo_id,
+        author_id,
+        tag_name,
+        title,
+        body,
+        target_commitish,
+        is_draft,
+        is_prerelease,
+        tag_created,
+        || std::future::ready(Ok(())),
+    )
+    .await
+}
+
+/// [`publish_release`] with a test seam invoked right after [`ensure_release_tag`]
+/// and before the shared locked publication transaction begins.
+#[allow(clippy::too_many_arguments)]
+async fn publish_release_with_hook<F, Fut>(
+    db: &impl crate::db::DbPools,
+    repo_path: &Path,
+    repo_id: i64,
+    author_id: i64,
+    tag_name: &str,
+    title: &str,
+    body: Option<&str>,
+    target_commitish: &str,
+    is_draft: bool,
+    is_prerelease: bool,
+    tag_created: impl FnOnce(rg_git::protocol::receive_pack::RefUpdate) + Send,
+    after_tag_check: F,
+) -> Result<ReleaseChanges>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let pools = db.owned();
-    let db = pools.read();
+    let read_db = pools.read();
+    let write_db = pools.write();
     let row = release_row(
         repo_id,
         author_id,
@@ -284,7 +326,7 @@ pub async fn publish_release(
     )?;
     if is_draft {
         check_release_target(repo_path, tag_name, target_commitish).await?;
-        return create_release(
+        let draft = create_release(
             &pools,
             repo_id,
             author_id,
@@ -296,28 +338,37 @@ pub async fn publish_release(
             is_prerelease,
             repo_path,
         )
-        .await;
+        .await?;
+        return Ok(ReleaseChanges {
+            release: Box::new(draft),
+            published: false,
+            draft_changed: None,
+            prerelease_changed: None,
+        });
     }
-    let begun_before = |found: &Release| {
-        found.is_draft
-            && found.author_id == Some(author_id)
-            && found.title == title
-            && found.body.as_deref() == body
-            && found.target_commitish == target_commitish
-            && found.is_prerelease == is_prerelease
+    let expectation = ResumeDraftExpectation {
+        author_id,
+        tag_name: tag_name.to_owned(),
+        title: title.to_owned(),
+        body: body.map(str::to_owned),
+        target_commitish: target_commitish.to_owned(),
+        is_prerelease,
     };
-    let find = || rg_db::ops::release_ops::find_by_repo_and_tag(db, repo_id, tag_name);
+    let find = || rg_db::ops::release_ops::find_by_repo_and_tag(read_db, repo_id, tag_name);
     let found = find().await?;
-    if found.as_ref().is_some_and(|found| !begun_before(found)) {
+    if found
+        .as_ref()
+        .is_some_and(|found| !expectation.matches(found))
+    {
         return Err(tag_already_released(tag_name));
     }
     check_release_target(repo_path, tag_name, target_commitish).await?;
 
     let (release, inserted) = match found {
         Some(found) => (found, false),
-        None => match insert_release(db, row).await? {
+        None => match insert_release(write_db, row).await? {
             Some(release) => (release, true),
-            None => match find().await?.filter(begun_before) {
+            None => match find().await?.filter(|found| expectation.matches(found)) {
                 Some(found) => (found, false),
                 None => return Err(tag_already_released(tag_name)),
             },
@@ -325,7 +376,7 @@ pub async fn publish_release(
     };
 
     let tag = ensure_release_tag(
-        db,
+        read_db,
         repo_path,
         repo_id,
         author_id,
@@ -338,7 +389,8 @@ pub async fn publish_release(
         Ok(None) => {}
         Err(error) => {
             if inserted {
-                if let Err(undo) = rg_db::ops::release_ops::delete_draft(db, release.id).await {
+                if let Err(undo) = rg_db::ops::release_ops::delete_draft(write_db, release.id).await
+                {
                     tracing::warn!(
                         release_id = release.id,
                         error = %format!("{undo:#}"),
@@ -350,26 +402,31 @@ pub async fn publish_release(
         }
     }
 
-    let updated_at = Utc::now();
-    let published = match rg_db::ops::release_ops::publish_draft(db, release.id, updated_at).await {
-        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
-            match rg_db::read_decided::<release::Entity>(db, release.id).await {
-                Ok(Some(row)) if !row.is_draft => true,
-                _ => return Err(error),
+    match commit_release_mutation(
+        &pools,
+        repo_id,
+        release.id,
+        None,
+        None,
+        Some(false),
+        None,
+        author_id,
+        true,
+        Some(expectation),
+        after_tag_check,
+    )
+    .await?
+    {
+        ReleaseUpdate::Updated(changes) => {
+            if !changes.published {
+                return Err(tag_already_released(tag_name));
             }
+            Ok(changes)
         }
-        answer => answer?,
-    };
-    if !published {
-        return Err(tag_already_released(tag_name));
+        ReleaseUpdate::NeedsPublishCheck => {
+            unreachable!("publish_release always passes allow_publish = true")
+        }
     }
-    let release = Release {
-        is_draft: false,
-        updated_at,
-        ..release
-    };
-    announce_created(&pools, &release, Some(author_id)).await;
-    Ok(release)
 }
 
 /// Refuse a tag name git would not take, and a target that names no commit where
@@ -417,101 +474,319 @@ pub async fn get_release(db: &DatabaseConnection, id: i64) -> Result<Release> {
         .ok_or_else(|| crate::error::not_found("release"))
 }
 
-/// Update a release, and announce it if this makes a draft public.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_release(
-    db: &impl crate::db::DbPools,
-    id: i64,
-    title: Option<&str>,
-    body: Option<&str>,
-    is_draft: Option<bool>,
-    is_prerelease: Option<bool>,
-    actor_id: i64,
-) -> Result<Release> {
-    update_release_with_published(db, id, title, body, is_draft, is_prerelease, actor_id)
-        .await
-        .map(|(release, _)| release)
+/// Committed release row together with the exact field transitions performed
+/// by this update request (used for CI dispatch, notifications, and audit).
+#[derive(Debug)]
+pub struct ReleaseChanges {
+    pub release: Box<Release>,
+    /// `true` iff this call atomically transitioned `is_draft` from `true` to `false`.
+    pub published: bool,
+    /// `Some(next)` iff this call changed `is_draft` to `next`.
+    pub draft_changed: Option<bool>,
+    /// `Some(next)` iff this call changed `is_prerelease` to `next`.
+    pub prerelease_changed: Option<bool>,
 }
 
-/// [`update_release`], also returning whether this call atomically transitioned
-/// the release from draft to published (for exact-once `on: release` CI).
+/// Outcome of [`update_release_guarded`].
+#[derive(Debug)]
+pub enum ReleaseUpdate {
+    /// The release was updated with its exact committed field transitions.
+    Updated(ReleaseChanges),
+    /// The caller passed `allow_publish = false` (its pre-read snapshot saw an
+    /// already-published release and skipped tag checks), but the row in the
+    /// database is currently a draft and `is_draft == Some(false)` was
+    /// requested. The write was aborted; the caller must re-read and run tag
+    /// checks before retrying.
+    NeedsPublishCheck,
+}
+
+/// Expected draft fields when `POST /releases` resumes and publishes an
+/// existing draft through the shared locked transaction.
+#[derive(Clone, Debug)]
+struct ResumeDraftExpectation {
+    author_id: i64,
+    tag_name: String,
+    title: String,
+    body: Option<String>,
+    target_commitish: String,
+    is_prerelease: bool,
+}
+
+impl ResumeDraftExpectation {
+    fn matches(&self, current: &Release) -> bool {
+        current.is_draft
+            && current.author_id == Some(self.author_id)
+            && current.title == self.title
+            && current.body.as_deref() == self.body.as_deref()
+            && current.target_commitish == self.target_commitish
+            && current.is_prerelease == self.is_prerelease
+    }
+}
+
+/// Re-verify under the already-held repository lock that `repo_id` is still
+/// live (not soft-deleted) and `actor_id` is still an active user with write
+/// permission on it.
+async fn require_live_repo_write(
+    tx: &sea_orm::DatabaseTransaction,
+    repo_id: i64,
+    actor_id: i64,
+) -> Result<()> {
+    let Some(repo) = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .filter(rg_db::entities::repository::Column::DeletedAt.is_null())
+        .one(tx)
+        .await
+        .context("db: read locked repository")?
+    else {
+        return Err(crate::error::not_found("repository"));
+    };
+    let usable = rg_db::ops::user_ops::find_by_id(tx, actor_id)
+        .await?
+        .is_some_and(|user| user.is_usable());
+    if !usable || !crate::repo::service::can_write_repo_uncached(tx, &repo, Some(actor_id)).await? {
+        return Err(crate::error::forbidden("write access denied"));
+    }
+    Ok(())
+}
+
+/// Re-check the DB-side tag-publication policy (valid tag name, token
+/// `write_ref_prefix`, pull-mirror read-only state, and protected-tag rules for
+/// `actor_id`) inside the locked release-update transaction (already holding
+/// the repository row lock), without touching Git under locks. Returns the
+/// same refusal kinds and messages as [`ensure_release_tag`] /
+/// [`crate::repo::refs::check_ref_push_allowed`].
+async fn check_release_tag_publish_policy_in_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    repo_id: i64,
+    actor_id: i64,
+    tag_name: &str,
+) -> Result<()> {
+    let refname = format!("refs/tags/{tag_name}");
+    if rg_git::refname::validate_refname(&refname).is_err() {
+        return Err(crate::error::invalid_request(format!(
+            "'{tag_name}' is not a valid tag name"
+        )));
+    }
+    if let Some(credential) = crate::auth::credential_context::current() {
+        if let Some(scope) = credential.write_ref_prefix.as_deref() {
+            if !rg_git::protocol::receive_pack::ref_write_admitted(scope, &refname, false) {
+                return Err(crate::error::forbidden(
+                    rg_git::protocol::receive_pack::write_scope_refusal(&refname),
+                ));
+            }
+        }
+    }
+    if let Some(reason) = crate::mirror::write_guard::read_only_reason(tx, repo_id).await? {
+        return Err(crate::error::conflict(reason));
+    }
+    let tag_rules = rg_db::ops::protected_tag_ops::list_rules_by_repo(tx, repo_id)
+        .await
+        .context("load tag protections")?;
+    let rejected = crate::branch_protection::push_rules::tag_protection_rejected_refs(
+        tag_rules,
+        Some(actor_id),
+    )?;
+    for (pattern, reason) in rejected {
+        if rg_git::protocol::receive_pack::ref_matches_rejection_pattern(&refname, &pattern) {
+            return Err(crate::error::conflict(reason));
+        }
+    }
+    Ok(())
+}
+
+/// Update a release and announce it if this call atomically transitioned a
+/// draft to published.
+///
+/// Shares [`commit_release_mutation`] with [`publish_release`]: locks the
+/// repository row first (before any plain SELECT), re-verifies live repository
+/// and write access, locks the release row, computes transitions once, refuses
+/// to publish unless `allow_publish` is `true`, and re-verifies tag-protection,
+/// pull-mirror, and token-scope rules under the repository lock.
 #[allow(clippy::too_many_arguments)]
-pub async fn update_release_with_published(
+pub async fn update_release_guarded(
     db: &impl crate::db::DbPools,
+    repo_id: i64,
     id: i64,
     title: Option<&str>,
     body: Option<&str>,
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
     actor_id: i64,
-) -> Result<(Release, bool)> {
+    allow_publish: bool,
+) -> Result<ReleaseUpdate> {
     crate::text_limits::check_optional("title", title, crate::text_limits::MAX_LINE_CHARS)?;
     crate::text_limits::check_optional("body", body, crate::text_limits::MAX_BODY_CHARS)?;
     let pools = db.owned();
-    let (release, published) = update_release_after_read(
-        pools.read(),
+    commit_release_mutation(
+        &pools,
+        repo_id,
         id,
         title,
         body,
         is_draft,
         is_prerelease,
+        actor_id,
+        allow_publish,
+        None,
         || std::future::ready(Ok(())),
     )
-    .await?;
-    if published {
-        announce_created(&pools, &release, Some(actor_id)).await;
-    }
-    Ok((release, published))
+    .await
 }
 
-/// Testable boundary between the identity read and the conditional write.
+/// Single transactional release-mutation path shared by `PATCH`
+/// ([`update_release_guarded`]) and `POST` draft publication
+/// ([`publish_release`]).
 #[allow(clippy::too_many_arguments)]
-async fn update_release_after_read<F, Fut>(
-    db: &DatabaseConnection,
+async fn commit_release_mutation<F, Fut>(
+    pools: &crate::db::Db,
+    repo_id: i64,
     id: i64,
     title: Option<&str>,
     body: Option<&str>,
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
-    after_read: F,
-) -> Result<(Release, bool)>
+    actor_id: i64,
+    allow_publish: bool,
+    resume_draft: Option<ResumeDraftExpectation>,
+    before_tx: F,
+) -> Result<ReleaseUpdate>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let existing = rg_db::ops::release_ops::find_by_id(db, id)
-        .await?
-        .ok_or_else(|| crate::error::not_found("release"))?;
-    after_read().await?;
+    commit_release_mutation_with_hooks(
+        pools,
+        repo_id,
+        id,
+        title,
+        body,
+        is_draft,
+        is_prerelease,
+        actor_id,
+        allow_publish,
+        resume_draft,
+        before_tx,
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+}
 
-    let updated = rg_db::ops::release_ops::update(
-        db,
-        existing.id,
+/// [`commit_release_mutation`] with a test hook invoked right before
+/// `read_decided` when `COMMIT` ended with `CommitOutcomeUnknown`.
+#[allow(clippy::too_many_arguments)]
+async fn commit_release_mutation_with_hooks<F, Fut, R, RFut>(
+    pools: &crate::db::Db,
+    repo_id: i64,
+    id: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    actor_id: i64,
+    allow_publish: bool,
+    resume_draft: Option<ResumeDraftExpectation>,
+    before_tx: F,
+    before_read_decided: R,
+) -> Result<ReleaseUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+    R: FnOnce(&Release) -> RFut,
+    RFut: std::future::Future<Output = Result<()>>,
+{
+    before_tx().await?;
+    let write_db = pools.write();
+    let resume_for_check = resume_draft;
+
+    let updated = rg_db::ops::release_ops::update_guarded_checked(
+        write_db,
+        repo_id,
+        id,
         title.map(str::to_string),
         body.map(str::to_string),
         is_draft,
         is_prerelease,
         Utc::now(),
+        allow_publish,
+        move |tx| Box::pin(require_live_repo_write(tx, repo_id, actor_id)),
+        move |tx, current, publishing| {
+            Box::pin(async move {
+                if let Some(expected) = resume_for_check {
+                    if !expected.matches(current) {
+                        return Err(tag_already_released(&expected.tag_name));
+                    }
+                }
+                if publishing {
+                    check_release_tag_publish_policy_in_tx(
+                        tx,
+                        current.repo_id,
+                        actor_id,
+                        &current.tag_name,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        },
     )
     .await;
-    match updated {
-        // As in `publish_release`: the draft is public if the row says so. That
-        // can be the work of another request that publishes it at the same
-        // moment, and then both announce it. Which of the two it was the row does
-        // not say, and hearing of a release twice is better than not at all. One
-        // that was not asked to publish has nothing to announce.
-        Err(error)
-            if existing.is_draft
-                && is_draft == Some(false)
-                && error.is::<rg_db::CommitOutcomeUnknown>() =>
-        {
-            match rg_db::read_decided::<release::Entity>(db, existing.id).await {
-                Ok(Some(row)) if !row.is_draft => Ok((row, true)),
-                _ => Err(error),
+
+    let outcome = match updated {
+        // When `COMMIT` finishes with `CommitOutcomeUnknown`, use ONLY the
+        // row and transitions computed under lock before `COMMIT` was sent:
+        // - if `transitions.published == false`, this request never moved the
+        //   release from draft to published, so we must NOT announce, run CI,
+        //   or claim audit transitions.
+        // - if `transitions.published == true`, compare the re-read row in full
+        //   against the exact row read back before `COMMIT` (`expected`). Only
+        //   when every field matches is the outcome confirmed as our write;
+        //   otherwise preserve the uncertain error without emitting any events.
+        Err(error) => match error.downcast::<rg_db::ops::release_ops::ReleaseCommitUnknown>() {
+            Ok(unknown) => {
+                if unknown.transitions.published {
+                    if let Some(expected) = unknown.expected {
+                        before_read_decided(&expected).await?;
+                        match rg_db::read_decided::<release::Entity>(write_db, id).await {
+                            Ok(Some(row)) if row == *expected => {
+                                ReleaseUpdate::Updated(ReleaseChanges {
+                                    release: expected,
+                                    published: true,
+                                    draft_changed: unknown.transitions.draft_changed,
+                                    prerelease_changed: unknown.transitions.prerelease_changed,
+                                })
+                            }
+                            _ => return Err(unknown.source),
+                        }
+                    } else {
+                        return Err(unknown.source);
+                    }
+                } else {
+                    return Err(unknown.source);
+                }
             }
+            Err(other) => return Err(other),
+        },
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(record)) => {
+            ReleaseUpdate::Updated(ReleaseChanges {
+                release: record.release,
+                published: record.published,
+                draft_changed: record.draft_changed,
+                prerelease_changed: record.prerelease_changed,
+            })
         }
-        answer => answer?.ok_or_else(|| crate::error::not_found("release")),
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::NeedsPublishCheck) => {
+            ReleaseUpdate::NeedsPublishCheck
+        }
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::NotFound) => {
+            return Err(crate::error::not_found("release"));
+        }
+    };
+
+    if let ReleaseUpdate::Updated(changes) = &outcome {
+        if changes.published {
+            announce_created(pools, &changes.release, Some(actor_id)).await;
+        }
     }
+    Ok(outcome)
 }
 
 #[derive(Debug)]
@@ -1630,7 +1905,7 @@ mod update_delete_tests {
     use super::*;
     use sea_orm::NotSet;
 
-    async fn fixture() -> (tempfile::TempDir, DatabaseConnection, i64) {
+    async fn fixture() -> (tempfile::TempDir, DatabaseConnection, i64, i64, i64) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = rg_db::connect_with_pool(
             &format!(
@@ -1698,20 +1973,25 @@ mod update_delete_tests {
         .await
         .expect("create release");
 
-        (dir, db, release.id)
+        (dir, db, repo.id, owner.id, release.id)
     }
 
     #[tokio::test]
     async fn delete_after_the_service_read_is_typed_not_found() {
-        let (_dir, db, release_id) = fixture().await;
+        let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+        let pools = db.owned();
 
-        let error = update_release_after_read(
-            &db,
+        let error = commit_release_mutation(
+            &pools,
+            repo_id,
             release_id,
             Some("Too late"),
             Some("gone"),
             Some(true),
             Some(true),
+            owner_id,
+            true,
+            None,
             || async {
                 assert!(rg_db::ops::release_ops::delete_by_id(&db, release_id)
                     .await
@@ -1728,35 +2008,81 @@ mod update_delete_tests {
         assert_eq!(typed.resource, "release");
     }
 
-    /// A request that publishes nothing announces nothing, also when the answer
-    /// to its `COMMIT` is lost and the row says that somebody else has published
-    /// the draft meanwhile.
+    /// Test helper: update a release row directly via `update_guarded_checked`
+    /// without an in-transaction publish-policy callback.
+    async fn release_row_update(
+        db: &DatabaseConnection,
+        repo_id: i64,
+        id: i64,
+        is_draft: Option<bool>,
+        is_prerelease: Option<bool>,
+    ) -> (Release, bool) {
+        match rg_db::ops::release_ops::update_guarded_checked(
+            db,
+            repo_id,
+            id,
+            None,
+            None,
+            is_draft,
+            is_prerelease,
+            Utc::now(),
+            true,
+            |_| Box::pin(std::future::ready(Ok(()))),
+            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+        )
+        .await
+        .unwrap()
+        {
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => {
+                (*rec.release, rec.published)
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+    }
+
+    /// Round 3 #3: when B published the draft before A entered the locked
+    /// transaction, A observed `current.is_draft == false` under lock and
+    /// computed `transitions.published == false`. Even if A's `COMMIT` then
+    /// fails with `CommitOutcomeUnknown` (including when A requested
+    /// `is_draft: Some(false)` and `is_prerelease: Some(true)`), A must NOT
+    /// attribute B's publish or prerelease change to itself and must return
+    /// `CommitOutcomeUnknown` without announcing.
+    ///
+    /// Conversely, when A itself computed `transitions.published == true` under
+    /// lock and `COMMIT` failed with `CommitOutcomeUnknown`:
+    /// - if the transaction rolled back (row is still draft), A returns
+    ///   `CommitOutcomeUnknown` and announces nothing;
+    /// - only when `transitions.published == true` AND the row is public does
+    ///   A recover using the exact locked transitions.
     #[tokio::test]
     async fn a_lost_answer_announces_a_release_only_for_who_publishes_it() {
         use sea_orm::ConnectionTrait as _;
 
-        for (is_draft, announces) in [(None, false), (Some(true), false), (Some(false), true)] {
-            let (_dir, db, release_id) = fixture().await;
-            let write = async |is_draft| {
-                let now = Utc::now();
-                rg_db::ops::release_ops::update(
-                    &db,
-                    release_id,
-                    None,
-                    None,
-                    Some(is_draft),
-                    None,
-                    now,
-                )
-                .await
-                .unwrap()
-                .unwrap()
-            };
-            write(true).await;
-            let (title, body) = (Some("Two"), None);
-            let answer =
-                update_release_after_read(&db, release_id, title, body, is_draft, None, || async {
-                    let (_, published) = write(false).await;
+        // Part A: B publishes and toggles prerelease before A enters the locked tx.
+        // For every `is_draft` A might ask for — including `Some(false)` — A's
+        // locked transaction sees `!current.is_draft` (`published == false`), so
+        // a lost COMMIT answer must stay an error and never announce again.
+        for (is_draft, is_prerelease) in
+            [(None, None), (Some(true), None), (Some(false), Some(true))]
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            let write =
+                async |d, pre| release_row_update(&db, repo_id, release_id, Some(d), pre).await;
+            write(true, Some(false)).await;
+            let answer = commit_release_mutation(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Two"),
+                None,
+                is_draft,
+                is_prerelease,
+                owner_id,
+                true,
+                None,
+                || async {
+                    let (_, published) = write(false, Some(true)).await;
                     assert!(published, "somebody else has published it");
                     // From here on no change of a release can be committed.
                     db.execute_unprepared(
@@ -1768,17 +2094,1031 @@ mod update_delete_tests {
                     )
                     .await?;
                     Ok(())
-                })
-                .await;
-            match answer {
-                Ok((release, published)) => {
-                    assert!(announces && published, "{is_draft:?} was announced again");
-                    assert!(!release.is_draft);
+                },
+            )
+            .await;
+            let error = answer.expect_err(&format!(
+                "request ({is_draft:?}, {is_prerelease:?}) did not publish the draft and must not claim B's publish"
+            ));
+            assert!(error.is::<rg_db::CommitOutcomeUnknown>(), "{error:#}");
+        }
+
+        // Part B: A itself performs the draft -> published transition under lock,
+        // `COMMIT` fails with `CommitOutcomeUnknown`, and the transaction rolled
+        // back (row stays draft): A must NOT recover or announce.
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let error = commit_release_mutation(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Rolled back publish"),
+                None,
+                Some(false),
+                Some(true),
+                owner_id,
+                true,
+                None,
+                || async {
+                    db.execute_unprepared(
+                        "CREATE TABLE outage_parent (id INTEGER PRIMARY KEY); \
+                         CREATE TABLE outage (parent_id INTEGER REFERENCES outage_parent (id) \
+                             DEFERRABLE INITIALLY DEFERRED); \
+                         CREATE TRIGGER outage_of_releases AFTER UPDATE ON releases \
+                         BEGIN INSERT INTO outage VALUES (1); END;",
+                    )
+                    .await?;
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("rolled-back publish must stay an error");
+            assert!(error.is::<rg_db::CommitOutcomeUnknown>(), "{error:#}");
+            let row = rg_db::ops::release_ops::find_by_id(&db, release_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.is_draft, "rolled-back publish must remain draft");
+        }
+    }
+
+    /// Controlled race test for H2: if a caller saw an already-published
+    /// release (so it skipped `ensure_release_tag` and passed
+    /// `allow_publish = false`), and a competing request unpublishes it to a
+    /// draft before the write commits, the guarded update aborts with
+    /// `NeedsPublishCheck` and leaves the row as a draft instead of silently
+    /// publishing without tag verification.
+    #[tokio::test]
+    async fn guarded_update_aborts_when_concurrent_unpublish_turns_release_into_draft() {
+        let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+        let pools = db.owned();
+        // Start with an already-published release (`is_draft = false`).
+        let initial = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!initial.is_draft);
+
+        let outcome = commit_release_mutation(
+            &pools,
+            repo_id,
+            release_id,
+            Some("Edited title"),
+            Some("Edited body"),
+            Some(false),
+            None,
+            owner_id,
+            false, // caller saw is_draft == false and did NOT run ensure_release_tag
+            None,
+            || async {
+                // Competing request unpublishes the release between read and write.
+                let (unpublished, published) =
+                    release_row_update(&db, repo_id, release_id, Some(true), None).await;
+                assert!(unpublished.is_draft);
+                assert!(!published);
+                Ok(())
+            },
+        )
+        .await
+        .expect("guarded update returns NeedsPublishCheck rather than error");
+
+        assert!(
+            matches!(outcome, ReleaseUpdate::NeedsPublishCheck),
+            "expected NeedsPublishCheck, got {outcome:?}"
+        );
+        // The row must still be a draft with its original title untouched.
+        let after = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.is_draft,
+            "release must not be published without tag check"
+        );
+        assert_ne!(after.title, "Edited title");
+    }
+
+    /// Round 2 #1: even after actor A passed `ensure_release_tag` (`allow_publish = true`),
+    /// if B publishes, an admin revokes A from the protected-tag allow-list, and
+    /// B unpublishes back to draft before A's transaction commits, A's locked
+    /// transaction re-checks tag protection inside the transaction and refuses
+    /// with Conflict — while editing an already-published release still succeeds
+    /// without tag rights.
+    #[tokio::test]
+    async fn guarded_update_rechecks_tag_protection_inside_transaction_after_revocation() {
+        let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+        let pools = db.owned();
+        let actor_a = rg_db::ops::user_ops::create_user(
+            &db,
+            "rel-revoked-a",
+            "rel-revoked-a@example.invalid",
+            "",
+            "Actor A",
+        )
+        .await
+        .unwrap();
+        // Grant actor_a write access to the repository (kept throughout the test).
+        rg_db::ops::repo_collaborator_ops::create(
+            &db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(repo_id),
+                user_id: Set(actor_a.id),
+                permission: Set("write".to_string()),
+                created_at: Set(Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Start from a draft release and a protected-tag rule initially allowing both owner and A.
+        release_row_update(&db, repo_id, release_id, Some(true), None).await;
+        let now = Utc::now();
+        let rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
+            &db,
+            Some(owner_id),
+            rg_db::entities::protected_tag::ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo_id),
+                pattern: Set("v*".to_string()),
+                allowed_user_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+            Some(vec![owner_id, actor_a.id]),
+        )
+        .await
+        .unwrap();
+
+        // A passed `ensure_release_tag` (`allow_publish = true`), then before A enters the write
+        // transaction: B publishes, admin removes A from the tag rule, and B unpublishes to draft.
+        let err = commit_release_mutation(
+            &pools,
+            repo_id,
+            release_id,
+            Some("Published by revoked A"),
+            None,
+            Some(false),
+            None,
+            actor_a.id,
+            true,
+            None,
+            || async {
+                release_row_update(&db, repo_id, release_id, Some(false), None).await;
+                let updated_rule = rg_db::entities::protected_tag::Model {
+                    updated_at: Utc::now(),
+                    ..rule.clone()
+                };
+                rg_db::ops::protected_tag_ops::update_with_push_grants(
+                    &db,
+                    Some(owner_id),
+                    updated_rule,
+                    vec![owner_id],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                release_row_update(&db, repo_id, release_id, Some(true), None).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("revoked actor must be refused inside the locked publish transaction");
+        assert!(
+            err.is::<crate::error::Conflict>(),
+            "expected Conflict (same refusal as ensure_release_tag), got: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("protected tag pattern 'v*'"),
+            "{err:#}"
+        );
+
+        // Release stays a draft and A's title edit was rolled back.
+        let still_draft = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_draft.is_draft);
+        assert_ne!(still_draft.title, "Published by revoked A");
+
+        // Once B publishes again, A (still without tag rights) can edit the published text.
+        release_row_update(&db, repo_id, release_id, Some(false), None).await;
+        let edit = commit_release_mutation(
+            &pools,
+            repo_id,
+            release_id,
+            Some("Published text edit"),
+            None,
+            Some(false),
+            None,
+            actor_a.id,
+            false,
+            None,
+            || std::future::ready(Ok(())),
+        )
+        .await
+        .expect("editing already-published release does not require tag permission");
+        match edit {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(!changes.published);
+                assert_eq!(changes.draft_changed, None);
+                assert_eq!(changes.release.title, "Published text edit");
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+    }
+
+    /// Round 2 #2 and #3:
+    /// - When B publishes and unpublishes between A's read and A's locked write,
+    ///   both transitions report `published == true` and `draft_changed == Some(false)`
+    ///   (no lost CI/notification), while a subsequent no-op publish reports
+    ///   `published == false` and `draft_changed == None`.
+    /// - A title-only edit that raced with B's publish and prerelease toggle
+    ///   reports `draft_changed == None` and `prerelease_changed == None` so
+    ///   audit never attributes B's transitions to A.
+    #[tokio::test]
+    async fn republish_and_title_edit_report_exact_per_request_transitions() {
+        let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+        let pools = db.owned();
+        // Start from a draft.
+        release_row_update(&db, repo_id, release_id, Some(true), None).await;
+
+        let mut publish_count = 0usize;
+        let outcome = commit_release_mutation(
+            &pools,
+            repo_id,
+            release_id,
+            Some("Republished by A"),
+            None,
+            Some(false),
+            None,
+            owner_id,
+            true,
+            None,
+            || async {
+                let (_, b_published) =
+                    release_row_update(&db, repo_id, release_id, Some(false), None).await;
+                assert!(b_published, "B's first transition must count as published");
+                release_row_update(&db, repo_id, release_id, Some(true), None).await;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        publish_count += 1; // B's transition
+        match outcome {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(
+                    changes.published,
+                    "A's second transition must count as published"
+                );
+                assert_eq!(changes.draft_changed, Some(false));
+                assert_eq!(changes.prerelease_changed, None);
+                publish_count += 1;
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+        assert_eq!(
+            publish_count, 2,
+            "two draft->published transitions must yield two publishes"
+        );
+
+        // Now reset to draft and test title-only edit racing with B's publish + prerelease toggle.
+        release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+
+        let title_edit = commit_release_mutation(
+            &pools,
+            repo_id,
+            release_id,
+            Some("Title only by A"),
+            None,
+            None,
+            None,
+            owner_id,
+            false,
+            None,
+            || async {
+                release_row_update(&db, repo_id, release_id, Some(false), Some(true)).await;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        match title_edit {
+            ReleaseUpdate::Updated(changes) => {
+                assert!(!changes.published);
+                assert_eq!(
+                    changes.draft_changed, None,
+                    "title-only edit must not claim B's publish in audit"
+                );
+                assert_eq!(
+                    changes.prerelease_changed, None,
+                    "title-only edit must not claim B's prerelease toggle in audit"
+                );
+                assert!(!changes.release.is_draft);
+                assert!(changes.release.is_prerelease);
+                assert_eq!(changes.release.title, "Title only by A");
+            }
+            ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+        }
+    }
+
+    /// Round 3 #1: both `POST /releases` draft-resume interleavings stopped
+    /// immediately after Git verification (`ensure_release_tag`):
+    /// 1. B publishes, admin revokes A from the protected-tag allow-list (A
+    ///    retains repository write access), B unpublishes back to draft → A's
+    ///    `POST` re-checks tag protection under the repository lock and refuses
+    ///    with `Conflict`.
+    /// 2. B mutates `is_prerelease` on the draft after `ensure_release_tag` →
+    ///    A's `POST` re-checks the resumed draft fields under lock and refuses
+    ///    with `Conflict` instead of publishing with stale `is_prerelease`.
+    /// 3. Without interference, `POST` publishes once, returns the persisted
+    ///    row with `published == true`, and a second `POST` refuses with
+    ///    `Conflict`.
+    #[tokio::test]
+    async fn post_publish_resume_rechecks_tag_policy_and_draft_fields_under_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = rg_db::connect_with_pool(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("post-resume.db").display()
+            ),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            60,
+            4,
+        )
+        .await
+        .expect("connect sqlite");
+        rg_db::run_migrations(&db).await.expect("run migrations");
+        let root = dir.path().join("repos");
+
+        let owner = rg_db::ops::user_ops::create_user(
+            &db,
+            "post-rel-owner",
+            "post-rel-owner@example.invalid",
+            "",
+            "Owner",
+        )
+        .await
+        .unwrap();
+        let actor_a = rg_db::ops::user_ops::create_user(
+            &db,
+            "post-rel-a",
+            "post-rel-a@example.invalid",
+            "",
+            "Actor A",
+        )
+        .await
+        .unwrap();
+        let repo = crate::repo::service::create_repo(
+            &db,
+            owner.id,
+            "post-rel-repo",
+            None,
+            false,
+            &root,
+            None,
+        )
+        .await
+        .unwrap();
+        let commit = crate::repo::service::create_or_update_file(
+            &db,
+            repo.id,
+            owner.id,
+            "post-rel-owner",
+            "post-rel-repo",
+            "README.md",
+            "hello",
+            "init",
+            "main",
+            None,
+            None,
+            "post-rel-owner",
+            "post-rel-owner@example.invalid",
+            &root,
+        )
+        .await
+        .unwrap()
+        .commit_sha;
+        let repo_path = root.join("post-rel-owner/post-rel-repo.git");
+
+        rg_db::ops::repo_collaborator_ops::create(
+            &db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(repo.id),
+                user_id: Set(actor_a.id),
+                permission: Set("write".to_string()),
+                created_at: Set(Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Protect `v*` initially allowing owner + actor_a.
+        let now = Utc::now();
+        let rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
+            &db,
+            Some(owner.id),
+            rg_db::entities::protected_tag::ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo.id),
+                pattern: Set("v*".to_string()),
+                allowed_user_ids: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+            Some(vec![owner.id, actor_a.id]),
+        )
+        .await
+        .unwrap();
+
+        // Seed A's existing draft for v1.0.0.
+        let draft = publish_release(
+            &db,
+            &repo_path,
+            repo.id,
+            actor_a.id,
+            "v1.0.0",
+            "Release 1.0",
+            Some("Notes"),
+            &commit,
+            true,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!draft.published && draft.release.is_draft);
+        let draft_id = draft.release.id;
+
+        // Interleaving 1: A passes `ensure_release_tag`, then B publishes, admin
+        // removes A from the tag allow-list, and B unpublishes back to draft.
+        let err_revoked = publish_release_with_hook(
+            &db,
+            &repo_path,
+            repo.id,
+            actor_a.id,
+            "v1.0.0",
+            "Release 1.0",
+            Some("Notes"),
+            &commit,
+            false,
+            false,
+            |_| {},
+            || async {
+                release_row_update(&db, repo.id, draft_id, Some(false), None).await;
+                let updated_rule = rg_db::entities::protected_tag::Model {
+                    updated_at: Utc::now(),
+                    ..rule.clone()
+                };
+                rg_db::ops::protected_tag_ops::update_with_push_grants(
+                    &db,
+                    Some(owner.id),
+                    updated_rule,
+                    vec![owner.id],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                release_row_update(&db, repo.id, draft_id, Some(true), None).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("POST draft resume must refuse revoked tag policy inside locked transaction");
+        assert!(
+            err_revoked.is::<crate::error::Conflict>(),
+            "expected Conflict, got: {err_revoked:#}"
+        );
+        assert!(
+            err_revoked
+                .to_string()
+                .contains("protected tag pattern 'v*'"),
+            "{err_revoked:#}"
+        );
+        let after_revoked = rg_db::ops::release_ops::find_by_id(&db, draft_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_revoked.is_draft,
+            "draft must remain unpublished after revoked POST"
+        );
+
+        // Restore A to the tag allow-list to test Interleaving 2.
+        let restored_rule = rg_db::ops::protected_tag_ops::find_by_id(&db, rule.id)
+            .await
+            .unwrap()
+            .unwrap();
+        rg_db::ops::protected_tag_ops::update_with_push_grants(
+            &db,
+            Some(owner.id),
+            rg_db::entities::protected_tag::Model {
+                updated_at: Utc::now(),
+                ..restored_rule
+            },
+            vec![owner.id, actor_a.id],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Interleaving 2: A passes `ensure_release_tag` expecting `is_prerelease = false`,
+        // then B toggles `is_prerelease = true` before A enters the locked transaction.
+        let err_drift = publish_release_with_hook(
+            &db,
+            &repo_path,
+            repo.id,
+            actor_a.id,
+            "v1.0.0",
+            "Release 1.0",
+            Some("Notes"),
+            &commit,
+            false,
+            false,
+            |_| {},
+            || async {
+                release_row_update(&db, repo.id, draft_id, None, Some(true)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("POST draft resume must refuse when is_prerelease changed concurrently");
+        assert!(
+            err_drift.is::<crate::error::Conflict>(),
+            "expected Conflict on draft drift, got: {err_drift:#}"
+        );
+        let after_drift = rg_db::ops::release_ops::find_by_id(&db, draft_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_drift.is_draft && after_drift.is_prerelease,
+            "draft must stay unpublished with B's prerelease flag"
+        );
+
+        // Now POST with matching `is_prerelease = true` succeeds, returns the
+        // persisted row with `published == true`, and a second POST refuses.
+        let published = publish_release(
+            &db,
+            &repo_path,
+            repo.id,
+            actor_a.id,
+            "v1.0.0",
+            "Release 1.0",
+            Some("Notes"),
+            &commit,
+            false,
+            true,
+            |_| {},
+        )
+        .await
+        .expect("matching draft resume publishes once");
+        assert!(published.published);
+        assert_eq!(published.draft_changed, Some(false));
+        assert!(!published.release.is_draft);
+        assert!(published.release.is_prerelease);
+
+        let repeat = publish_release(
+            &db,
+            &repo_path,
+            repo.id,
+            actor_a.id,
+            "v1.0.0",
+            "Release 1.0",
+            Some("Notes"),
+            &commit,
+            false,
+            true,
+            |_| {},
+        )
+        .await
+        .expect_err("already-published release must still be refused by POST");
+        assert!(repeat.is::<crate::error::Conflict>(), "{repeat:#}");
+    }
+
+    /// Round 3 #2: repository lock and live/write re-verification inside the
+    /// release update transaction:
+    /// - If the repository is soft-deleted before the locked transaction begins,
+    ///   the update is refused with `NotFound("repository")` and the release
+    ///   row stays untouched.
+    /// - If the actor's repository write permission is revoked before the locked
+    ///   transaction begins, the update is refused with `Forbidden`.
+    /// - If an administrator holds the repository lock for an uncommitted tag
+    ///   rule revocation on another connection, the release publication waits
+    ///   until that transaction commits and then refuses with `Conflict`.
+    #[tokio::test]
+    async fn release_update_refuses_soft_deleted_repo_revoked_writer_and_serializes_with_tag_rule()
+    {
+        // Case 1: soft-deleted repository -> NotFound("repository").
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), None).await;
+
+            let err = commit_release_mutation(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Published into deleted repo"),
+                None,
+                Some(false),
+                None,
+                owner_id,
+                true,
+                None,
+                || async {
+                    rg_db::entities::repository::Entity::update_many()
+                        .col_expr(
+                            rg_db::entities::repository::Column::DeletedAt,
+                            sea_orm::sea_query::Expr::value(Some(Utc::now())),
+                        )
+                        .filter(rg_db::entities::repository::Column::Id.eq(repo_id))
+                        .exec(&db)
+                        .await?;
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("soft-deleted repository must refuse release publication");
+            let nf = err
+                .downcast_ref::<crate::error::NotFound>()
+                .expect("expected NotFound for soft-deleted repo");
+            assert_eq!(nf.resource, "repository");
+            let row = rg_db::ops::release_ops::find_by_id(&db, release_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                row.is_draft,
+                "release must stay draft when repo is soft-deleted"
+            );
+        }
+
+        // Case 2: revoked repository write access -> Forbidden.
+        {
+            let (_dir, db, repo_id, _owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            let collab = rg_db::ops::user_ops::create_user(
+                &db,
+                "revoked-writer",
+                "revoked-writer@example.invalid",
+                "",
+                "Collab",
+            )
+            .await
+            .unwrap();
+            rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                rg_db::entities::repo_collaborator::ActiveModel {
+                    repo_id: Set(repo_id),
+                    user_id: Set(collab.id),
+                    permission: Set("write".to_string()),
+                    created_at: Set(Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            release_row_update(&db, repo_id, release_id, Some(true), None).await;
+
+            let err = commit_release_mutation(
+                &pools,
+                repo_id,
+                release_id,
+                Some("After write revoke"),
+                None,
+                Some(false),
+                None,
+                collab.id,
+                true,
+                None,
+                || async {
+                    rg_db::ops::repo_collaborator_ops::delete_in(&db, repo_id, collab.id).await?;
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("revoked writer must be refused inside the locked transaction");
+            assert!(
+                err.is::<crate::error::Forbidden>(),
+                "expected Forbidden, got: {err:#}"
+            );
+            let row = rg_db::ops::release_ops::find_by_id(&db, release_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                row.is_draft,
+                "release must stay draft after write revocation"
+            );
+        }
+
+        // Case 3: uncommitted repository-locked tag rule revocation blocks
+        // publication until commit, then publication observes the revocation.
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let collab = rg_db::ops::user_ops::create_user(
+                &db,
+                "wait-writer",
+                "wait-writer@example.invalid",
+                "",
+                "Writer",
+            )
+            .await
+            .unwrap();
+            rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                rg_db::entities::repo_collaborator::ActiveModel {
+                    repo_id: Set(repo_id),
+                    user_id: Set(collab.id),
+                    permission: Set("write".to_string()),
+                    created_at: Set(Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            release_row_update(&db, repo_id, release_id, Some(true), None).await;
+            let now = Utc::now();
+            let rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
+                &db,
+                Some(owner_id),
+                rg_db::entities::protected_tag::ActiveModel {
+                    id: NotSet,
+                    repo_id: Set(repo_id),
+                    pattern: Set("v*".to_string()),
+                    allowed_user_ids: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+                Some(vec![owner_id, collab.id]),
+            )
+            .await
+            .unwrap();
+
+            // Admin holds repository lock + writes revocation without committing yet.
+            let admin_tx = db.begin().await.unwrap();
+            rg_db::ops::administration_ops::lock_repository(&admin_tx, repo_id)
+                .await
+                .unwrap();
+            let held = rg_db::user_grants::lock_principals(&admin_tx, &[owner_id])
+                .await
+                .unwrap();
+            rg_db::user_grants::replace(
+                &admin_tx,
+                &held,
+                rg_db::user_grants::Target::ProtectedTag(rule.id),
+                Some(&[owner_id]),
+            )
+            .await
+            .unwrap();
+
+            let db_for_pub = db.clone();
+            let collab_id = collab.id;
+            let pub_task = tokio::spawn(async move {
+                update_release_guarded(
+                    &db_for_pub,
+                    repo_id,
+                    release_id,
+                    Some("Raced publish"),
+                    None,
+                    Some(false),
+                    None,
+                    collab_id,
+                    true,
+                )
+                .await
+            });
+            // Yield several times: pub_task must stay blocked behind admin_tx's lock.
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !pub_task.is_finished(),
+                "release publication must wait while admin holds the repository lock"
+            );
+
+            admin_tx.commit().await.unwrap();
+
+            let err = pub_task
+                .await
+                .unwrap()
+                .expect_err("publication must observe the committed tag-rule revocation");
+            assert!(
+                err.is::<crate::error::Conflict>(),
+                "expected Conflict after admin committed revocation, got: {err:#}"
+            );
+            let row = rg_db::ops::release_ops::find_by_id(&db, release_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.is_draft, "release must remain draft");
+        }
+    }
+
+    /// Round 4 #2: when `COMMIT` ends with `CommitOutcomeUnknown`, the row
+    /// re-read by `read_decided` must match the exact row saved before `COMMIT`
+    /// in full:
+    /// 1. A publishes with `is_prerelease = true` and loses the `COMMIT`
+    ///    answer; before `read_decided`, B changes the title and resets
+    ///    `is_prerelease = false`. Because the re-read row differs from A's
+    ///    saved row, A must keep `CommitOutcomeUnknown` instead of mixing B's
+    ///    row with A's transitions.
+    /// 2. A's `COMMIT` rolls back with `CommitOutcomeUnknown`; before
+    ///    `read_decided`, B independently publishes the draft. Because the
+    ///    re-read row differs from A's saved row, A must keep
+    ///    `CommitOutcomeUnknown` instead of announcing a second time.
+    /// 3. When the re-read row matches A's saved row in full, A recovers its
+    ///    saved row and exact locked transitions.
+    #[tokio::test]
+    async fn lost_commit_recovers_only_when_reread_row_matches_saved_row_in_full() {
+        use sea_orm::ConnectionTrait as _;
+
+        let install_commit_outage = |db: DatabaseConnection| async move {
+            db.execute_unprepared(
+                "CREATE TABLE outage_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE outage (parent_id INTEGER REFERENCES outage_parent (id) \
+                     DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER outage_of_releases AFTER UPDATE ON releases \
+                 BEGIN INSERT INTO outage VALUES (1); END;",
+            )
+            .await
+            .unwrap();
+        };
+        let clear_commit_outage = |db: DatabaseConnection| async move {
+            db.execute_unprepared("DROP TRIGGER outage_of_releases;")
+                .await
+                .unwrap();
+        };
+
+        // Case 1: A published (`title = "By A"`, `is_prerelease = true`), lost
+        // the COMMIT reply, and before `read_decided` B edited the published
+        // release (`title = "By B"`, `is_prerelease = false`).
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let err = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("By A"),
+                None,
+                Some(false),
+                Some(true),
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |_expected| async move {
+                    clear_commit_outage(db_before_read.clone()).await;
+                    // State after A committed and B subsequently edited title + cleared prerelease.
+                    rg_db::ops::release_ops::update_guarded_checked(
+                        &db_before_read,
+                        repo_id,
+                        release_id,
+                        Some("By B".to_string()),
+                        None,
+                        Some(false),
+                        Some(false),
+                        Utc::now() + chrono::Duration::seconds(1),
+                        true,
+                        |_| Box::pin(std::future::ready(Ok(()))),
+                        |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                    )
+                    .await
+                    .unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("row mutated by B before read_decided must not recover as A's publish");
+            assert!(err.is::<rg_db::CommitOutcomeUnknown>(), "{err:#}");
+        }
+
+        // Case 2: A's COMMIT rolled back with CommitOutcomeUnknown, and before
+        // `read_decided` B independently published the draft (even with the
+        // same title, its `updated_at` differs).
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let err = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Same title"),
+                None,
+                Some(false),
+                None,
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |expected| {
+                    let b_time = expected.updated_at + chrono::Duration::seconds(1);
+                    async move {
+                        clear_commit_outage(db_before_read.clone()).await;
+                        rg_db::ops::release_ops::update_guarded_checked(
+                            &db_before_read,
+                            repo_id,
+                            release_id,
+                            Some("Same title".to_string()),
+                            None,
+                            Some(false),
+                            None,
+                            b_time,
+                            true,
+                            |_| Box::pin(std::future::ready(Ok(()))),
+                            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                        )
+                        .await
+                        .unwrap();
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("draft published by B after A rolled back must not be announced by A");
+            assert!(err.is::<rg_db::CommitOutcomeUnknown>(), "{err:#}");
+        }
+
+        // Case 3 (positive): A's exact persisted row is present when
+        // `read_decided` runs → A recovers its saved row and exact transitions.
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let outcome = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Exact A"),
+                None,
+                Some(false),
+                Some(true),
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |expected| {
+                    let expected = expected.clone();
+                    async move {
+                        clear_commit_outage(db_before_read.clone()).await;
+                        // Persist the exact row A produced before COMMIT.
+                        rg_db::ops::release_ops::update_guarded_checked(
+                            &db_before_read,
+                            repo_id,
+                            release_id,
+                            Some(expected.title.clone()),
+                            expected.body.clone(),
+                            Some(expected.is_draft),
+                            Some(expected.is_prerelease),
+                            expected.updated_at,
+                            true,
+                            |_| Box::pin(std::future::ready(Ok(()))),
+                            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                        )
+                        .await
+                        .unwrap();
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect("exact matching row on read_decided must confirm A's publication");
+            match outcome {
+                ReleaseUpdate::Updated(changes) => {
+                    assert!(changes.published);
+                    assert_eq!(changes.draft_changed, Some(false));
+                    assert_eq!(changes.prerelease_changed, Some(true));
+                    assert_eq!(changes.release.title, "Exact A");
+                    assert!(!changes.release.is_draft);
+                    assert!(changes.release.is_prerelease);
                 }
-                Err(error) => {
-                    assert!(!announces, "{is_draft:?}: {error:#}");
-                    assert!(error.is::<rg_db::CommitOutcomeUnknown>(), "{error:#}");
-                }
+                ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
             }
         }
     }

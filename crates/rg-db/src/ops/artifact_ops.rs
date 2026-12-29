@@ -326,10 +326,12 @@ pub async fn get_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Artifa
         .context("db: get artifact by id")
 }
 
-/// Delete an artifact by ID.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+/// Delete the row under the same job that supplied the authorized model.
+pub async fn delete_by_id(db: &DatabaseConnection, artifact: &Artifact) -> Result<bool> {
     let transaction = db.begin().await.context("db: begin delete artifact")?;
-    let result = ArtifactEntity::delete_by_id(id)
+    let result = ArtifactEntity::delete_many()
+        .filter(Column::Id.eq(artifact.id))
+        .filter(Column::JobId.eq(artifact.job_id))
         .exec(&transaction)
         .await
         .context("db: delete artifact")?;

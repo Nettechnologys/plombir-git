@@ -8299,7 +8299,7 @@ jobs:
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base2,
         runner_id2,
@@ -8307,6 +8307,8 @@ jobs:
         &runner_token2,
         "legacy-dist",
         &staged,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -10412,6 +10414,210 @@ jobs:
     }
 }
 
+/// H1: protocol 13 refuses jobs whose runner-evaluated step or built-in action
+/// condition references a new `github.event.*` field to runners below protocol
+/// 13 (`426 Upgrade Required`), while jobs that only read
+/// `${{ github.event.* }}` in `run:` or `env:` continue to dispatch to older
+/// runners via server-supplied `CI_EVENT_*` variables.
+#[tokio::test]
+async fn protocol_13_event_conditions_refuse_old_runners_while_run_and_env_keep_working() {
+    use sea_orm::Set;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "p13event").await;
+
+    // 1. A job that only reads `${{ github.event.pull_request.title }}` in
+    // `run:` and `env:` (no `github.event.*` in runner-evaluated conditions)
+    // dispatches cleanly to older runners (protocol 10 and 12) with
+    // `CI_EVENT_*` supplied by the server.
+    let run_only_job = job(
+        &db,
+        seeded.stage_id,
+        "run-only",
+        &["echo \"${CI_EVENT_PR_TITLE}\""],
+    )
+    .await;
+    let run_only_steps = serde_json::json!([{
+        "name": "print",
+        "run": "echo \"${CI_EVENT_PR_TITLE}\"",
+        "env": { "TITLE": "${CI_EVENT_PR_TITLE}" },
+        "continue_on_error": false,
+        "secrets": []
+    }]);
+    let event_ctx = serde_json::json!({
+        "event": {
+            "action": "opened",
+            "pull_request": { "title": "Fix widget", "draft": false }
+        }
+    });
+    change(&db, run_only_job, |row| {
+        row.steps = Set(Some(run_only_steps.to_string()));
+    })
+    .await;
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, run_only_job, &event_ctx.to_string())
+        .await
+        .unwrap();
+
+    let claimed_old = poll(&base, &seeded, Some("10")).await;
+    assert_eq!(claimed_old.status(), StatusCode::OK);
+    let claimed_old_json: serde_json::Value = claimed_old.json().await.unwrap();
+    assert_eq!(claimed_old_json["job_id"], run_only_job);
+    assert_eq!(
+        claimed_old_json["variables"]["CI_EVENT_PR_TITLE"].as_str(),
+        Some("Fix widget")
+    );
+    change(&db, run_only_job, |row| row.status = Set("success".into())).await;
+
+    // 2. A job with a step `if:` reading `github.event.pull_request.draft` is
+    // refused to runners below protocol 13 (both protocol 10 and 12) with 426
+    // naming protocol 13, and dispatched to protocol 13.
+    let step_cond_job = job(&db, seeded.stage_id, "step-cond", &["echo hi"]).await;
+    let step_cond_steps = serde_json::json!([{
+        "name": "guarded",
+        "run": "echo hi",
+        "condition": "github.event.pull_request.draft == false",
+        "continue_on_error": false,
+        "secrets": []
+    }]);
+    change(&db, step_cond_job, |row| {
+        row.steps = Set(Some(step_cond_steps.to_string()));
+    })
+    .await;
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, step_cond_job, &event_ctx.to_string())
+        .await
+        .unwrap();
+
+    for old_proto in ["10", "12"] {
+        let refused = poll(&base, &seeded, Some(old_proto)).await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "protocol {old_proto} must be refused for step if: github.event.*"
+        );
+        let body = refused.text().await.unwrap();
+        assert!(body.contains("protocol 13"), "{body}");
+    }
+
+    let claimed_p13 = poll(&base, &seeded, Some("13")).await;
+    assert_eq!(claimed_p13.status(), StatusCode::OK);
+    let claimed_p13_json: serde_json::Value = claimed_p13.json().await.unwrap();
+    assert_eq!(claimed_p13_json["job_id"], step_cond_job);
+    change(&db, step_cond_job, |row| row.status = Set("success".into())).await;
+
+    // 3. A job with a built-in action `if:` reading `github.event.action` is
+    // also refused to protocol 12 and accepted by protocol 13.
+    let action_cond_job = job(&db, seeded.stage_id, "action-cond", &["echo hi"]).await;
+    let action_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/upload-artifact@v4",
+            "condition": "github.event.action == 'opened'",
+            "does": {
+                "upload": { "name": "out", "paths": ["dist"] }
+            }
+        }],
+        "event": { "action": "opened" }
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, action_cond_job, &action_ctx.to_string())
+        .await
+        .unwrap();
+
+    let refused_action = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(refused_action.status(), StatusCode::UPGRADE_REQUIRED);
+    let claimed_action = poll(&base, &seeded, Some("13")).await;
+    assert_eq!(claimed_action.status(), StatusCode::OK);
+    assert_eq!(
+        claimed_action.json::<serde_json::Value>().await.unwrap()["job_id"],
+        action_cond_job
+    );
+    change(&db, action_cond_job, |row| {
+        row.status = Set("success".into())
+    })
+    .await;
+
+    // 4. Round 2 #8: `format('{{{0}}}', github.event.action)` contains `}}`
+    // inside a single-quoted literal before `github.event.action`. The protocol
+    // check uses `end_of_expression`, so protocol 12 is refused with 426 and
+    // protocol 13 accepts; the same `format('{{{0}}}', github.ref)` without
+    // protocol-13 event fields is still dispatched to protocol 12.
+    let braced_event_job = job(&db, seeded.stage_id, "braced-event-cache", &["echo hi"]).await;
+    let braced_event_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/cache/restore@v4",
+            "condition": "success()",
+            "does": {
+                "cache_restore": {
+                    "key": "${{ format('{{{0}}}', github.event.action) }}",
+                    "paths": ["out"],
+                    "restore_keys": [],
+                    "lookup_only": false
+                }
+            }
+        }],
+        "event": { "action": "opened" }
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        braced_event_job,
+        &braced_event_ctx.to_string(),
+    )
+    .await
+    .unwrap();
+
+    let refused_braced = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(
+        refused_braced.status(),
+        StatusCode::UPGRADE_REQUIRED,
+        "format('{{{{{{0}}}}}}', github.event.action) must refuse protocol 12"
+    );
+    let claimed_braced = poll(&base, &seeded, Some("13")).await;
+    assert_eq!(claimed_braced.status(), StatusCode::OK);
+    assert_eq!(
+        claimed_braced.json::<serde_json::Value>().await.unwrap()["job_id"],
+        braced_event_job
+    );
+    change(&db, braced_event_job, |row| {
+        row.status = Set("success".into())
+    })
+    .await;
+
+    let braced_ref_job = job(&db, seeded.stage_id, "braced-ref-cache", &["echo hi"]).await;
+    let braced_ref_ctx = serde_json::json!({
+        "actions": [{
+            "after": 0,
+            "uses": "actions/cache/restore@v4",
+            "condition": "success()",
+            "does": {
+                "cache_restore": {
+                    "key": "${{ format('{{{0}}}', github.ref) }}",
+                    "paths": ["out"],
+                    "restore_keys": [],
+                    "lookup_only": false
+                }
+            }
+        }]
+    });
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        braced_ref_job,
+        &braced_ref_ctx.to_string(),
+    )
+    .await
+    .unwrap();
+
+    let claimed_ref_p12 = poll(&base, &seeded, Some("12")).await;
+    assert_eq!(
+        claimed_ref_p12.status(),
+        StatusCode::OK,
+        "format('{{{{{{0}}}}}}', github.ref) without new event fields must still dispatch to protocol 12"
+    );
+    assert_eq!(
+        claimed_ref_p12.json::<serde_json::Value>().await.unwrap()["job_id"],
+        braced_ref_job
+    );
+}
+
 /// Round 3 H2 + M4:
 /// - H2: `publish_from_file_for_running_job` on a canceled/requeued or
 ///   superseded-attempt job returns `JobNotRunning`, inserts no row, and
@@ -10487,7 +10693,7 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         seeded.runner_id,
@@ -10498,6 +10704,8 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
         &seeded.runner_token,
         "heavy",
         &staged1,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -10649,7 +10857,7 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
     )
     .await
     .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         seeded.runner_id,
@@ -10660,6 +10868,8 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
         &seeded.runner_token,
         "heavy",
         &staged2,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -11306,4 +11516,63 @@ jobs:
         );
         assert!(ran.log("build").contains("filtered"));
     }
+}
+
+#[tokio::test]
+async fn cache_protocol_11_accepts_a_native_jobs_own_runner_os() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "native-os").await;
+    let id = job(&db, seeded.stage_id, "native", &[]).await;
+    change(&db, id, |row| {
+        row.variables = sea_orm::Set(Some(r#"{"HERE":"${RUNNER_OS}","RUNNER_OS":"mine"}"#.into()));
+    })
+    .await;
+    let claimed = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    assert_eq!(
+        claimed.json::<serde_json::Value>().await.unwrap()["job_id"],
+        id
+    );
+}
+
+async fn check_cache_git_warning(path: &str, count: usize) {
+    let workflow = r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          test -e .git || mkdir .git
+          mkdir -p node_modules && echo kept > node_modules/value
+      - uses: actions/cache@v4
+        with: {path: PATH_HERE, key: later}
+      - uses: actions/cache/save@v4
+        with: {path: PATH_HERE, key: now}
+"#
+    .replace("PATH_HERE", path);
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        let log = ran.log("build");
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        assert!(
+            ran.cached("now").await && ran.cached("later").await,
+            "{runner}: {log}"
+        );
+        assert_eq!(
+            log.matches("WARNING: CI cache excludes the workspace .git")
+                .count(),
+            count,
+            "{runner}: {log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_git_warning_is_absent_for_node_modules() {
+    check_cache_git_warning("node_modules", 0).await;
+}
+
+#[tokio::test]
+async fn cache_git_warning_is_once_for_the_workspace() {
+    check_cache_git_warning(".", 1).await;
 }
