@@ -5837,6 +5837,7 @@ mod tests {
         let result = runner
             .run_job_steps(
                 runner.pipeline_id,
+                1,
                 &steps,
                 &rg_process::ci_steps::JobContext::default(),
                 None,

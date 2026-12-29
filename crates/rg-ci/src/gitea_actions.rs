@@ -13238,7 +13238,7 @@ jobs:
             }),
             granted_secrets: None,
         });
-        let ci = wf.ci_config(&WorkflowContext::default()).unwrap();
+        let ci = wf.ci_config(&test_context()).unwrap();
         let build_job = ci.jobs.get("build").unwrap();
         assert!(
             build_job.artifacts.is_none(),
