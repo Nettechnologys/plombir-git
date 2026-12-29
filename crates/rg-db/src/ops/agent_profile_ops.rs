@@ -15,6 +15,46 @@ pub async fn find_by_bot(db: &impl ConnectionTrait, bot_id: i64) -> Result<Optio
         .context("db: find agent profile by bot")
 }
 
+/// Lock and read the profile of bot `bot_id` inside `txn`.
+///
+/// Must be taken before organization/repository locks (same order as
+/// [`hold_for_launch`] and profile saves). Uses `FOR UPDATE` on server
+/// backends so MySQL/MariaDB REPEATABLE READ sees the latest committed profile.
+pub async fn lock_by_bot(txn: &DatabaseTransaction, bot_id: i64) -> Result<Option<AgentProfile>> {
+    let mut query = ProfileEntity::find().filter(agent_profile::Column::BotId.eq(bot_id));
+    if ConnectionTrait::get_database_backend(txn) != DbBackend::Sqlite {
+        query = query.lock_exclusive();
+    }
+    query
+        .one(txn)
+        .await
+        .context("db: lock agent profile by bot")
+}
+
+/// Whether `profile_id` allows `repository_id`, read with a locking read so
+/// MySQL/MariaDB REPEATABLE READ always observes the latest committed grant.
+/// Call only after locking the profile via [`lock_by_bot`].
+pub async fn profile_allows_repository_locked(
+    txn: &DatabaseTransaction,
+    profile_id: i64,
+    repository_id: i64,
+) -> Result<bool> {
+    let mut query = agent_profile_repository::Entity::find()
+        .select_only()
+        .column(agent_profile_repository::Column::ProfileId)
+        .filter(agent_profile_repository::Column::ProfileId.eq(profile_id))
+        .filter(agent_profile_repository::Column::RepositoryId.eq(repository_id));
+    if ConnectionTrait::get_database_backend(txn) != DbBackend::Sqlite {
+        query = query.lock_exclusive();
+    }
+    Ok(query
+        .into_tuple::<i64>()
+        .one(txn)
+        .await
+        .context("db: check locked agent profile repository grant")?
+        .is_some())
+}
+
 /// Prevent a concurrent profile save or removal until a run is reserved.
 /// Profile saves update this row before referencing repositories. Use that
 /// order here too. SQLite takes its writer slot at the repository update.
@@ -134,6 +174,8 @@ async fn upsert_once(
         timeout_secs,
         max_runs_per_day,
         max_iterations,
+        can_create_issues,
+        max_issues_per_run,
         egress_allow
     );
     if before_repos != new_repos {

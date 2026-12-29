@@ -55,6 +55,7 @@ const run = (overrides: Record<string, unknown> = {}) => ({
 	pipeline_id: 41,
 	failure_reason: null,
 	question: null,
+	created_issues: [],
 	triggered_by: 'alice',
 	created_at: timestamp,
 	finished_at: null,
@@ -180,6 +181,29 @@ describe('agent runs on the issue page', () => {
 		const gone = element(runRow(container, 11), '.agent-run-question');
 		expect(gone.tagName).toBe('SPAN');
 		expect(gone.textContent?.trim()).toBe('Question deleted');
+	});
+
+	it('links to issues created by a run on the issue page', async () => {
+		agentRuns.forIssue.mockResolvedValue([
+			run({
+				id: 14,
+				status: 'succeeded',
+				active: false,
+				finished_at: timestamp,
+				created_issues: [
+					{ number: 9, url: 'https://git.example.test/alice/demo/issues/9' },
+					{ number: 10, url: 'https://git.example.test/alice/demo/issues/10' },
+				],
+			}),
+		]);
+		const row = runRow(await openIssue(), 14);
+		expect(element(row, '.agent-run-status').textContent?.trim()).toBe('Done');
+		const links = Array.from(row.querySelectorAll<HTMLAnchorElement>('a.agent-run-created-issue'));
+		expect(links.map((a) => a.getAttribute('href'))).toEqual([
+			'/alice/demo/issues/9',
+			'/alice/demo/issues/10',
+		]);
+		expect(links.map((a) => a.textContent?.trim())).toEqual(['Issue #9', 'Issue #10']);
 	});
 
 	it('names a later run on the issue by its number', async () => {
@@ -382,6 +406,30 @@ describe('the bot owner’s page of runs', () => {
 		agentRuns.forBot.mockRejectedValue(new ApiError('bot not found', 404));
 		const container = await openRuns();
 		expect(element(container, '.error-banner').textContent).toContain('bot not found');
+	});
+
+	it('links to issues created by a run on the bot runs page', async () => {
+		agentRuns.forBot.mockResolvedValue([
+			run({
+				id: 21,
+				status: 'succeeded',
+				active: false,
+				finished_at: timestamp,
+				created_issues: [
+					{ number: 12, url: null },
+					{ number: 15, url: null },
+				],
+			}),
+		]);
+		const container = await openRuns();
+		const links = Array.from(
+			container.querySelectorAll<HTMLAnchorElement>('[data-run="21"] a.agent-run-created-issue'),
+		);
+		expect(links.map((a) => a.getAttribute('href'))).toEqual([
+			'/alice/demo/issues/12',
+			'/alice/demo/issues/15',
+		]);
+		expect(links.map((a) => a.textContent?.trim())).toEqual(['Issue #12', 'Issue #15']);
 	});
 });
 

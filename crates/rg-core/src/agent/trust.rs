@@ -1077,6 +1077,9 @@ pub(super) struct TaskSource<'a> {
     pub commit_sha: &'a str,
     /// The answer the run goes on from (`super::question`).
     pub answer: Option<&'a super::run::Answer<'a>>,
+    /// Per-run issue creation ceiling when the profile allows `create_issue`;
+    /// `None` when disabled (keeping the task prompt unchanged).
+    pub create_issues_limit: Option<i64>,
 }
 
 /// The branch a run on issue `number` titled `title` is told to work on.
@@ -1146,6 +1149,7 @@ fn format_issue_task(
         requester,
         commit_sha,
         answer,
+        create_issues_limit,
     } = source;
     let number = issue.number;
     let bot_name = &bot.username;
@@ -1161,6 +1165,15 @@ fn format_issue_task(
                    so fetch `{branch}` before you push it.\n"
             ),
         ),
+    };
+    let create_issues_rule = match create_issues_limit {
+        Some(limit) => format!(
+            "- You may create up to {limit} issue(s) in {owner}/{name} with `create_issue`, using \
+               existing labels and an existing milestone if needed, and without setting an \
+               assignee. If you create issues and finish without error, the run succeeds even \
+               without a pull request.\n"
+        ),
+        None => String::new(),
     };
     let head = format!(
         "# Task for @{bot_name}\n\n\
@@ -1178,6 +1191,7 @@ fn format_issue_task(
            #{number} with everything you need to know, and end the run without opening a pull \
            request. The question is posted once the run has ended, and an answer starts your next \
            run. The number of answers is limited: decide yourself what you can.\n\
+         {create_issues_rule}\
          - If nothing needs to change, comment on issue #{number} to say why. The run is then \
            reported as finished without a pull request, which a person reads as not done.\n\n\
          Everything after the line below was written on the issue. It describes the \

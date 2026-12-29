@@ -376,6 +376,34 @@ somebody else. The limits above may refuse an answer while it is `true`.
 `url` is `null` on a server without an `external_url`. A client that waits for a run to
 end should look at `active` and not at a list of statuses: there may be new ones.
 
+### Letting an agent create issues
+
+By default an agent run cannot create issues. The bot's owner can switch on
+`can_create_issues` in its agent profile (in **Settings → Agents** or via
+`PUT /api/v1/users/bots/{bot}/agent`) and set `max_issues_per_run` (default 10,
+up to 50).
+
+- The MCP tool `create_issue` is advertised and accepted only while the live
+  profile has `can_create_issues` on; turning it off takes effect on the next
+  call without waiting for the run to end. Direct REST calls with a run token
+  follow the same rule.
+- An agent run creates issues only in its own repository, using existing labels
+  and an existing milestone. An unknown label or milestone is refused and leaves
+  nothing behind.
+- The per-run ceiling is counted and enforced inside the issue creation
+  transaction under the run's lock, so concurrent calls cannot exceed it, and a
+  run that has ended or been cancelled cannot create any further issues.
+- An agent run cannot set an assignee, and an issue it creates never starts
+  another agent run.
+- Title and body pass through the same secret masking as every other text
+  published by a run. Mentions in the text follow the same notification rules as
+  a bot's issue comment.
+- A run that creates at least one issue and finishes without error succeeds even
+  without opening a pull request. A run with no pull request, no question and no
+  created issues still counts as failed. The *Agent runs* panel and
+  `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs`
+  (`created_issues`) link every issue the run created.
+
 ### Review rounds
 
 Mention the bot in a review or a line comment on its pull request —
@@ -429,6 +457,7 @@ issue. A run cancelled before it reached the queue gets no pipeline.
 | Runs of one bot at a time in a repository | 1 | — |
 | Review rounds on one pull request | 5 | profile |
 | Runs that answers start on one issue | as many as review rounds, counted apart | profile |
+| Issues created per run (when `can_create_issues` is on) | 10, up to 50 | profile |
 | Waiting for a runner to take the job | 30 minutes | — |
 
 Going over a limit is a comment from the bot that says which one, not
@@ -439,7 +468,9 @@ silence.
 The run's token belongs to the bot, works only through MCP and git, is limited
 to this one repository and to the branch the run may write, and is deleted when
 the run ends. It cannot merge, approve, edit or label issues, retry or cancel
-pipelines, or push anywhere but its own branch, so an instruction hidden in an
+pipelines, or push anywhere but its own branch, and it creates issues only when
+the bot's profile explicitly enables `can_create_issues` (without assigning
+anyone and up to the profile's per-run limit). So an instruction hidden in an
 issue cannot merge into `main` or rewrite a workflow to reach the repository's
 secrets: the run gets none of them, no `CI_JOB_TOKEN` and no
 `CI_OIDC_TOKEN_URL`, and CI on what it pushed waits for a person. Nor can it

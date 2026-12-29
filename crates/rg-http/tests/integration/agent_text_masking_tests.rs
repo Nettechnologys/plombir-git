@@ -273,6 +273,8 @@ impl Fixture {
             timeout_secs: Some(1200),
             max_runs_per_day: None,
             max_iterations: None,
+            can_create_issues: true,
+            max_issues_per_run: None,
             egress_allow: Vec::new(),
             repository_ids: vec![self.repo_id],
         };

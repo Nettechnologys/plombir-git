@@ -3279,6 +3279,8 @@ async fn agent_profile_round_trip_is_portable() {
             timeout_secs: Some(rg_core::agent::profile::MAX_TIMEOUT_SECS),
             max_runs_per_day: None,
             max_iterations: None,
+            can_create_issues: false,
+            max_issues_per_run: None,
             egress_allow: Vec::new(),
             repository_ids,
         }
@@ -11739,6 +11741,8 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
             timeout_secs: None,
             max_runs_per_day: None,
             max_iterations: None,
+            can_create_issues: false,
+            max_issues_per_run: None,
             egress_allow: Vec::new(),
             repository_ids: vec![repo.id],
         },
@@ -13110,4 +13114,249 @@ async fn a_gate_opens_only_where_the_pipeline_stands() {
             assert_eq!(pipeline.status, "pending", "{gate}");
         }
     }
+}
+
+/// card_ea30e1eef818: on PostgreSQL, MySQL and MariaDB, concurrent issue
+/// creation from an agent run never exceeds `max_issues_per_run`, obeys the
+/// global lock order against profile saves and run cancellation with zero
+/// deadlocks, and refuses creates once cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL (PostgreSQL, MySQL, or MariaDB)"]
+async fn agent_run_create_issue_limit_and_cancel_are_atomic_across_backends() {
+    use rg_core::agent::profile;
+    use rg_core::auth::credential_context::{self, CredentialContext};
+    use sea_orm::{
+        ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, QueryFilter as _, Set,
+    };
+
+    let db = connect_server_db().await;
+    let suffix = unique_suffix();
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let owner = create_user(
+        &db,
+        &format!("issowner{suffix}"),
+        &format!("issowner{suffix}@example.com"),
+    )
+    .await;
+    let repo = rg_core::repo::service::create_repo(
+        &db,
+        owner.id,
+        &format!("issrepo{suffix}"),
+        None,
+        true,
+        dir.path(),
+        None,
+    )
+    .await
+    .expect("create repo");
+    let bot = rg_core::user::bots::create_bot(
+        &db,
+        rg_core::user::service::LdapDirectories {
+            encryption_key: "multi-backend-create-issue-key",
+            transport_policy: &Default::default(),
+        },
+        owner.id,
+        &format!("issbot{suffix}"),
+        None,
+    )
+    .await
+    .expect("create bot");
+    rg_core::collaborator::service::add_collaborator(
+        &db,
+        repo.id,
+        bot.id,
+        "write".to_string(),
+        Some(owner.id),
+    )
+    .await
+    .expect("grant bot write");
+
+    let key = rg_core::auth::encryption::derive_key("multi-backend-create-issue-key");
+    let save_profile = |can_create: bool, limit: i64| {
+        let db = db.clone();
+        let bot = bot.clone();
+        let repo_id = repo.id;
+        async move {
+            profile::save(
+                &db,
+                &key,
+                &bot,
+                profile::ProfileUpdate {
+                    enabled: true,
+                    preset: "custom".into(),
+                    image: Some("ghcr.io/acme/agent:1".into()),
+                    command: Some("run-agent".into()),
+                    runner_tags: None,
+                    model_key: profile::ModelKey::Keep,
+                    timeout_secs: Some(600),
+                    max_runs_per_day: None,
+                    max_iterations: None,
+                    can_create_issues: can_create,
+                    max_issues_per_run: Some(limit),
+                    egress_allow: Vec::new(),
+                    repository_ids: vec![repo_id],
+                },
+            )
+            .await
+            .expect("save profile");
+        }
+    };
+    save_profile(true, 2).await;
+
+    let run = rg_db::entities::agent_run::ActiveModel {
+        bot_id: Set(bot.id),
+        repository_id: Set(repo.id),
+        iteration: Set(1),
+        triggered_by: Set(owner.id),
+        trigger_key: Set(format!("multi-backend-create-issue-{suffix}")),
+        status: Set("running".into()),
+        active: Set(Some(true)),
+        write_ref_prefix: Set(Some(format!("refs/heads/agent/{}/", bot.username))),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("insert run");
+    let attempt = rg_db::entities::agent_run_attempt::ActiveModel {
+        run_id: Set(run.id),
+        attempt: Set(1),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("insert attempt");
+
+    let cred = CredentialContext {
+        user_id: bot.id,
+        token_id: None,
+        mcp_tool: Some("create_issue".into()),
+        deny_protected_writes: true,
+        write_ref_prefix: Some(format!("refs/heads/agent/{}/", bot.username)),
+        agent_run_attempt_id: Some(attempt.id),
+    };
+
+    // 1. Six concurrent creates racing for max_issues_per_run = 2.
+    let results = futures::future::join_all((0..6).map(|i| {
+        let db = db.clone();
+        let cred = cred.clone();
+        let repo_id = repo.id;
+        let bot_id = bot.id;
+        tokio::spawn(async move {
+            credential_context::scope(
+                cred,
+                rg_core::issue::service::create_issue(
+                    &db,
+                    repo_id,
+                    bot_id,
+                    format!("Race issue {i}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+        })
+    }))
+    .await;
+
+    let mut ok_count = 0usize;
+    let mut forbidden_count = 0usize;
+    for res in results {
+        match res.expect("task panicked") {
+            Ok(_) => ok_count += 1,
+            Err(err) if err.downcast_ref::<rg_core::error::Forbidden>().is_some() => {
+                forbidden_count += 1;
+            }
+            Err(err) => panic!("unexpected error in concurrent create race: {err:#}"),
+        }
+    }
+    assert_eq!(ok_count, 2, "exactly 2 issues must be created");
+    assert_eq!(forbidden_count, 4, "4 over-limit creates must be Forbidden");
+
+    let created_rows = rg_db::ops::agent_run_created_issue_ops::by_runs(&db, &[run.id])
+        .await
+        .expect("read created rows");
+    assert_eq!(created_rows.len(), 2);
+    let stored_issues = rg_db::entities::issue::Entity::find()
+        .filter(rg_db::entities::issue::Column::RepoId.eq(repo.id))
+        .all(&db)
+        .await
+        .expect("read stored issues");
+    assert_eq!(stored_issues.len(), 2);
+
+    // 2. Raise limit to 10, then race concurrent creates against run cancellation:
+    // zero deadlocks, and once ended no further create can succeed.
+    save_profile(true, 10).await;
+    let cancel_fut = {
+        let db = db.clone();
+        let run_id = run.id;
+        let owner_id = owner.id;
+        tokio::spawn(async move {
+            rg_core::agent::run::cancel(&db, run_id, owner_id)
+                .await
+                .expect("cancel run")
+        })
+    };
+    let race_creates = (0..4).map(|i| {
+        let db = db.clone();
+        let cred = cred.clone();
+        let repo_id = repo.id;
+        let bot_id = bot.id;
+        tokio::spawn(async move {
+            credential_context::scope(
+                cred,
+                rg_core::issue::service::create_issue(
+                    &db,
+                    repo_id,
+                    bot_id,
+                    format!("Cancel race {i}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .await
+        })
+    });
+    let (cancel_res, create_results) =
+        tokio::join!(cancel_fut, futures::future::join_all(race_creates));
+    cancel_res.expect("cancel task panicked");
+    for res in create_results {
+        match res.expect("create task panicked") {
+            Ok(_) => {}
+            Err(err) if err.downcast_ref::<rg_core::error::Conflict>().is_some() => {}
+            Err(err) => panic!("unexpected error in cancel race: {err:#}"),
+        }
+    }
+
+    // After cancel has committed, any create MUST fail with Conflict (409).
+    let after_cancel = credential_context::scope(
+        cred,
+        rg_core::issue::service::create_issue(
+            &db,
+            repo.id,
+            bot.id,
+            "After cancel".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect_err("create after cancel must be refused");
+    assert!(
+        after_cancel
+            .downcast_ref::<rg_core::error::Conflict>()
+            .is_some(),
+        "expected Conflict after cancel, got {after_cancel:#}"
+    );
 }

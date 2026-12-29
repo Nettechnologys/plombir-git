@@ -54,6 +54,8 @@
   let timeoutMinutes = $state(30);
   let maxRunsPerDay = $state(20);
   let maxIterations = $state(5);
+  let canCreateIssues = $state(false);
+  let maxIssuesPerRun = $state(10);
   let repositories = $state('');
   let egressAllow = $state('');
 
@@ -69,6 +71,8 @@
     timeoutMinutes = Math.round((next?.timeout_secs ?? 1800) / 60);
     maxRunsPerDay = next?.max_runs_per_day ?? 20;
     maxIterations = next?.max_iterations ?? 5;
+    canCreateIssues = next?.can_create_issues ?? false;
+    maxIssuesPerRun = next?.max_issues_per_run ?? 10;
     repositories = (next?.repositories ?? []).join('\n');
     egressAllow = (next?.egress_allow ?? []).join('\n');
     if (next) agentsEnabled = next.agents_enabled;
@@ -131,6 +135,8 @@
         timeout_secs: Math.round(timeoutMinutes * 60),
         max_runs_per_day: maxRunsPerDay,
         max_iterations: maxIterations,
+        can_create_issues: canCreateIssues,
+        max_issues_per_run: maxIssuesPerRun,
         egress_allow: splitList(egressAllow),
         repositories: splitList(repositories),
       });
@@ -268,6 +274,14 @@
         <label>
           {t('agents.profile.max_iterations')}
           <input type="number" min="1" max="50" bind:value={maxIterations} disabled={saving} />
+        </label>
+        <label class="checkbox wide">
+          <input type="checkbox" bind:checked={canCreateIssues} disabled={saving} />
+          {t('agents.profile.can_create_issues')}
+        </label>
+        <label>
+          {t('agents.profile.max_issues_per_run')}
+          <input type="number" min="1" max="50" bind:value={maxIssuesPerRun} disabled={saving || !canCreateIssues} />
         </label>
         <div class="profile-actions wide">
           <button type="submit" class="btn btn-primary save-profile" disabled={saving}>

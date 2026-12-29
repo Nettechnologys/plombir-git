@@ -102,6 +102,63 @@ pub const RUN_MCP_TOOLS: &[&str] = &[
 /// review has none: it answers on its pull request.
 pub const ASK_QUESTION_TOOL: &str = "ask_question";
 
+/// The tool a run may call only when its bot's live agent profile enables
+/// `can_create_issues` (card_ea30e1eef818). Checked against the live profile on
+/// every `tools/list`, `tools/call`, and REST issue creation rather than frozen
+/// on the token at run start.
+pub const CREATE_ISSUE_TOOL: &str = "create_issue";
+
+/// Whether an agent run attempt may currently use `create_issue` according to
+/// the live run state and live bot profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunCreateIssueAccess {
+    Allowed,
+    ProfileDisallows,
+    RunEnded,
+}
+
+/// Evaluate whether `attempt_id` may currently create issues against the live
+/// run, attempt, and bot profile rows.
+pub async fn check_run_create_issue_access(
+    db: &DatabaseConnection,
+    attempt_id: i64,
+) -> Result<RunCreateIssueAccess> {
+    let Some((attempt, run)) =
+        rg_db::ops::agent_run_ops::find_attempt_and_run(db, attempt_id).await?
+    else {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    };
+    if run.active != Some(true) || attempt.finished_at.is_some() {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    }
+    let latest = rg_db::ops::agent_run_ops::attempts_of_run(db, run.id)
+        .await?
+        .into_iter()
+        .last();
+    if !latest.is_some_and(|last| last.id == attempt_id && last.finished_at.is_none()) {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    }
+    let Some(profile) = rg_db::ops::agent_profile_ops::find_by_bot(db, run.bot_id).await? else {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    };
+    if !profile.enabled || !profile.can_create_issues {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    }
+    if !rg_db::ops::agent_profile_ops::allows_repository(db, run.bot_id, run.repository_id).await? {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    }
+    Ok(RunCreateIssueAccess::Allowed)
+}
+
+/// Shorthand for `tools/list`: true iff `attempt_id` is currently allowed to
+/// create issues.
+pub async fn run_may_create_issues(db: &DatabaseConnection, attempt_id: i64) -> Result<bool> {
+    Ok(matches!(
+        check_run_create_issue_access(db, attempt_id).await?,
+        RunCreateIssueAccess::Allowed
+    ))
+}
+
 /// The MCP tools the token of `run` may call.
 pub fn tools_of(run: &agent_run::Model) -> Vec<&'static str> {
     let asks = run.pull_request_id.is_none().then_some(ASK_QUESTION_TOOL);
@@ -406,6 +463,10 @@ async fn try_plan_assignment(
         }
     };
     let actor_id = actor_id.context("a launch that passed its checks has a person behind it")?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = plan_on_issue(
         read,
         launcher,
@@ -417,6 +478,7 @@ async fn try_plan_assignment(
             job,
             runs_per_day,
             answer: None,
+            create_issues_limit,
         },
     )
     .await?;
@@ -441,6 +503,8 @@ pub(super) struct IssueLaunch<'a> {
     pub(super) runs_per_day: i64,
     /// What it goes on from; `None` for an assignment.
     pub(super) answer: Option<Answer<'a>>,
+    /// Per-run issue creation limit when `can_create_issues` is enabled.
+    pub(super) create_issues_limit: Option<i64>,
 }
 
 /// The answer to a question of the bot (`super::question`).
@@ -467,6 +531,7 @@ pub(super) async fn plan_on_issue(
         job,
         runs_per_day,
         answer,
+        create_issues_limit,
     } = launch;
     // The commit the run starts from: the default branch as it is now, read
     // once and recorded on the run, so the pipeline, the checkout and the task
@@ -500,6 +565,7 @@ pub(super) async fn plan_on_issue(
             requester: &requester,
             commit_sha: &commit_sha,
             answer: answer.as_ref(),
+            create_issues_limit,
         },
     )
     .await?;
@@ -558,6 +624,7 @@ pub struct PlannedNewIssue {
     pub(crate) planned: PlannedRun,
     repository: rg_db::entities::repository::Model,
     assigner: user::Model,
+    create_issues_limit: Option<i64>,
 }
 
 /// What the checks read before a new issue is created with an assignee made of it.
@@ -699,6 +766,10 @@ async fn try_plan_new_issue_assignment(
     let assigner = rg_db::ops::user_ops::find_by_id(read, actor_id)
         .await?
         .context("the assigner passed the checks and is gone")?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = PlannedRun {
         speaker,
         repository_id: repository.id,
@@ -714,6 +785,7 @@ async fn try_plan_new_issue_assignment(
         planned,
         repository,
         assigner,
+        create_issues_limit,
     })))
 }
 
@@ -735,6 +807,7 @@ pub async fn reserve_for_new_issue(
         requester: &planned.assigner,
         commit_sha: &run.commit_sha,
         answer: None,
+        create_issues_limit: planned.create_issues_limit,
     });
     reserve(txn, &run, issue.id, trigger_key).await
 }
@@ -2154,31 +2227,42 @@ async fn outcome_of(
         _ => return Ok(None),
     }
     if let Some(pr_id) = run.pull_request_id {
-        // An iteration: the branch moved, or nothing was done.
+        // An iteration: the branch moved, or it created issues, or nothing was done.
         let pr = rg_db::ops::pull_request_ops::find_by_id(db, pr_id).await?;
         let moved = match &pr {
             Some(pr) if pr.head_sha.is_some() && pr.head_sha != run.commit_sha => true,
             Some(_) => branch_moved(db, repo_root, run).await?,
             None => false,
         };
-        return Ok(Some(match pr {
-            Some(pr) if moved => Outcome::Succeeded {
+        if let Some(pr) = pr.filter(|_| moved) {
+            return Ok(Some(Outcome::Succeeded {
                 message: format!("I pushed changes to #{}.", pr.number),
-            },
-            _ => failed(
-                "the agent finished without pushing to the pull request's branch",
-                &log_tail(db, pipeline.id).await?,
-            ),
-        }));
+            }));
+        }
+        match created_issue_numbers_under_lock(pools, run.id).await? {
+            CreatedIssueCheck::Inactive => return Ok(None),
+            CreatedIssueCheck::Created(numbers) => {
+                return Ok(Some(Outcome::Succeeded {
+                    message: format_created_issues_message(&numbers),
+                }))
+            }
+            CreatedIssueCheck::None => {
+                return Ok(Some(failed(
+                    "the agent finished without pushing to the pull request's branch",
+                    &log_tail(db, pipeline.id).await?,
+                )))
+            }
+        }
     }
     // Reading the pipeline and revoking the token may have taken long
-    // enough for a PR to replace the question. Read the pair under the
-    // same lock its writer takes, before the first consistent read on MySQL.
+    // enough for a PR or created issue to land. Read under the same lock
+    // its writer takes, before the first consistent read on MySQL.
     // Never hold the writer while reading a job log or ending the run.
     enum IssueOutcome {
         Inactive,
         Asked,
         Opened(i64),
+        CreatedIssues(Vec<i64>),
         Missing,
     }
     let result = rg_db::contention::retry_transaction("read an agent result", || async {
@@ -2194,20 +2278,39 @@ async fn outcome_of(
             else {
                 return Ok(IssueOutcome::Inactive);
             };
-            Ok(match current.result_pull_request_id {
-                Some(pr_id) => pull_request::Entity::find_by_id(pr_id)
+            if let Some(pr_id) = current.result_pull_request_id {
+                if let Some(pr) = pull_request::Entity::find_by_id(pr_id)
                     .one(&txn)
                     .await?
                     .filter(|pr| is_the_runs_pull_request(&current, pr))
-                    .map_or(IssueOutcome::Missing, |pr| IssueOutcome::Opened(pr.number)),
-                None if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
-                    .await?
-                    .is_some() =>
                 {
-                    IssueOutcome::Asked
+                    return Ok(IssueOutcome::Opened(pr.number));
                 }
-                None => IssueOutcome::Missing,
-            })
+            }
+            if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
+                .await?
+                .is_some()
+            {
+                return Ok(IssueOutcome::Asked);
+            }
+            let created =
+                rg_db::ops::agent_run_created_issue_ops::list_for_run_locked(&txn, current.id)
+                    .await?;
+            if !created.is_empty() {
+                let ids: Vec<i64> = created.iter().filter_map(|row| row.issue_id).collect();
+                let issues_by_id: std::collections::HashMap<i64, i64> =
+                    rg_db::ops::issue_ops::find_by_ids(&txn, &ids)
+                        .await?
+                        .into_iter()
+                        .map(|issue| (issue.id, issue.number))
+                        .collect();
+                let numbers = ids
+                    .into_iter()
+                    .filter_map(|id| issues_by_id.get(&id).copied())
+                    .collect();
+                return Ok(IssueOutcome::CreatedIssues(numbers));
+            }
+            Ok(IssueOutcome::Missing)
         }
         .await;
         txn.rollback()
@@ -2222,11 +2325,77 @@ async fn outcome_of(
         IssueOutcome::Opened(number) => Outcome::Succeeded {
             message: format!("I opened #{number} for this."),
         },
+        IssueOutcome::CreatedIssues(numbers) => Outcome::Succeeded {
+            message: format_created_issues_message(&numbers),
+        },
         IssueOutcome::Missing => failed(
             "the agent finished without opening a pull request",
             &log_tail(db, pipeline.id).await?,
         ),
     }))
+}
+
+enum CreatedIssueCheck {
+    Inactive,
+    Created(Vec<i64>),
+    None,
+}
+
+async fn created_issue_numbers_under_lock(
+    pools: &crate::db::Db,
+    run_id: i64,
+) -> Result<CreatedIssueCheck> {
+    rg_db::contention::retry_transaction("read issues created by an agent run", || async {
+        let txn = pools
+            .write()
+            .begin()
+            .await
+            .context("db: begin reading agent-created issues")?;
+        let read: Result<_> = async {
+            let Some(current) = rg_db::ops::agent_run_ops::lock_run(&txn, run_id)
+                .await?
+                .filter(|current| current.active == Some(true))
+            else {
+                return Ok(CreatedIssueCheck::Inactive);
+            };
+            let created =
+                rg_db::ops::agent_run_created_issue_ops::list_for_run_locked(&txn, current.id)
+                    .await?;
+            if created.is_empty() {
+                return Ok(CreatedIssueCheck::None);
+            }
+            let ids: Vec<i64> = created.iter().filter_map(|row| row.issue_id).collect();
+            let issues_by_id: std::collections::HashMap<i64, i64> =
+                rg_db::ops::issue_ops::find_by_ids(&txn, &ids)
+                    .await?
+                    .into_iter()
+                    .map(|issue| (issue.id, issue.number))
+                    .collect();
+            let numbers = ids
+                .into_iter()
+                .filter_map(|id| issues_by_id.get(&id).copied())
+                .collect();
+            Ok(CreatedIssueCheck::Created(numbers))
+        }
+        .await;
+        txn.rollback()
+            .await
+            .context("db: release agent-created issues read")?;
+        read
+    })
+    .await
+}
+
+fn format_created_issues_message(numbers: &[i64]) -> String {
+    if numbers.is_empty() {
+        return "I created issues for this.".to_string();
+    }
+    let list = numbers
+        .iter()
+        .map(|number| format!("#{number}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("I created {list} for this.")
 }
 
 /// Whether the branch an iteration may write is no longer at the commit the run

@@ -24,6 +24,7 @@
 mod access_grant_audit_guard;
 mod account_self_service_tests;
 mod agent_accounts_tests;
+mod agent_create_issue_tests;
 mod agent_profile_tests;
 mod agent_run_ci_gate_tests;
 mod agent_run_launch_tests;

@@ -39,6 +39,8 @@ export interface AgentProfile {
   timeout_secs: number;
   max_runs_per_day: number;
   max_iterations: number;
+  can_create_issues: boolean;
+  max_issues_per_run: number;
   /** Hosts the profile adds to its runs' network allowlist. */
   egress_allow: string[];
   /** What every run of this preset may reach before the profile adds any:
@@ -67,6 +69,8 @@ export interface AgentProfileInput {
   timeout_secs?: number;
   max_runs_per_day?: number;
   max_iterations?: number;
+  can_create_issues?: boolean;
+  max_issues_per_run?: number;
   /** `host`, `host:port` or `*.domain`; the whole list is the new value. */
   egress_allow?: string[];
   repositories: string[];

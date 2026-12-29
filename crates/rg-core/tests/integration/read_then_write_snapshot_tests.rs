@@ -385,6 +385,8 @@ async fn an_agent_profile_save_survives_a_writer_committing_mid_transaction() {
         timeout_secs: None,
         max_runs_per_day: None,
         max_iterations: Some(max_iterations),
+        can_create_issues: false,
+        max_issues_per_run: None,
         egress_allow: Vec::new(),
         repository_ids: Vec::new(),
     };

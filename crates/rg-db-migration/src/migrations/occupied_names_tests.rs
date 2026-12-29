@@ -335,6 +335,34 @@ const FOREIGN: &[Occupied] = &[
         by: &["CREATE INDEX idx_ci_cache_entries_prefix_lookup ON ci_cache_entries (id)"],
         named: "idx_ci_cache_entries_prefix_lookup",
     },
+    Occupied {
+        migration: "m20261229_000077_agent_create_issues",
+        by: &["ALTER TABLE agent_profiles ADD COLUMN max_issues_per_run VARCHAR(20) NULL"],
+        named: "max_issues_per_run",
+    },
+    Occupied {
+        migration: "m20261229_000077_agent_create_issues",
+        by: &[
+            "CREATE TABLE agent_run_created_issues (id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL)",
+        ],
+        named: "agent_run_created_issues",
+    },
+    Occupied {
+        migration: "m20261229_000077_agent_create_issues",
+        by: &[
+            "CREATE TABLE agent_run_created_issues (\
+               id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, \
+               attempt_id BIGINT NOT NULL, \
+               issue_id BIGINT NULL, \
+               FOREIGN KEY (run_id) REFERENCES agent_runs (id) ON DELETE CASCADE, \
+               FOREIGN KEY (attempt_id) REFERENCES agent_run_attempts (id) ON DELETE CASCADE, \
+               FOREIGN KEY (issue_id) REFERENCES issues (id) ON DELETE SET NULL)",
+            "CREATE INDEX idx_agent_run_created_issues_run ON agent_run_created_issues (id)",
+        ],
+        named: "idx_agent_run_created_issues_run",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

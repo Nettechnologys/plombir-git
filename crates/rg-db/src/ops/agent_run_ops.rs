@@ -330,6 +330,23 @@ pub async fn attempts_of_run(
         .context("db: list the attempts of an agent run")
 }
 
+/// The attempts of run `run_id`, oldest first, read with `FOR UPDATE` so
+/// MySQL/MariaDB REPEATABLE READ sees the latest `finished_at`. Call only after
+/// [`lock_run`].
+pub async fn attempts_of_run_locked(
+    db: &impl ConnectionTrait,
+    run_id: i64,
+) -> Result<Vec<crate::entities::agent_run_attempt::Model>> {
+    use crate::entities::agent_run_attempt::Column;
+    AttemptEntity::find()
+        .filter(Column::RunId.eq(run_id))
+        .order_by_asc(Column::Attempt)
+        .lock_exclusive()
+        .all(db)
+        .await
+        .context("db: lock the attempts of an agent run")
+}
+
 /// The active runs of `bot_id`, in any repository.
 pub async fn active_runs_of_bot(db: &impl ConnectionTrait, bot_id: i64) -> Result<Vec<AgentRun>> {
     RunEntity::find()

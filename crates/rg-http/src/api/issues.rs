@@ -684,6 +684,21 @@ pub async fn create_issue(
     }: RepoAuthRead,
     Json(req): Json<CreateIssueRequest>,
 ) -> impl IntoResponse {
+    // An agent run may never assign an issue (even to null) or bypass label
+    // validation via an issue template; its live profile permission, repository
+    // ownership, active state and per-run ceiling are enforced in `rg_core`.
+    if rg_core::auth::credential_context::current()
+        .and_then(|credential| credential.agent_run_attempt_id)
+        .is_some()
+    {
+        if req.assignee.is_some() || req.assignee_id.is_some() {
+            return AppError::forbidden("an agent run cannot assign an issue").into_response();
+        }
+        if req.template.is_some() {
+            return AppError::forbidden("an agent run cannot use issue templates").into_response();
+        }
+    }
+
     // Filing an issue on read access is deliberate; deciding its labels,
     // assignee and milestone is not. `update_issue` already keeps those behind
     // `can_write` — create must enforce the exact same gate before resolving

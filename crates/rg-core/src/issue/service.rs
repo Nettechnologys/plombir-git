@@ -56,6 +56,13 @@ async fn run_after_issue_update_commit_hook() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AgentRunIssueCreator {
+    run_id: i64,
+    attempt_id: i64,
+    bot_id: i64,
+}
+
 enum CreateLabels<'a> {
     None,
     User(&'a [String]),
@@ -240,27 +247,86 @@ async fn create_issue_inner(
         crate::text_limits::MAX_BODY_CHARS,
     )?;
 
+    let agent_run_creator = match crate::auth::credential_context::current()
+        .and_then(|credential| credential.agent_run_attempt_id)
+    {
+        Some(attempt_id) => {
+            if assignee_id.is_some() {
+                return Err(crate::error::forbidden(
+                    "an agent run cannot assign an issue",
+                ));
+            }
+            let Some((attempt, run)) =
+                rg_db::ops::agent_run_ops::find_attempt_and_run(db, attempt_id).await?
+            else {
+                return Err(crate::error::conflict("this agent run has ended"));
+            };
+            if run.active != Some(true) || attempt.finished_at.is_some() {
+                return Err(crate::error::conflict("this agent run has ended"));
+            }
+            if run.repository_id != repo_id || run.bot_id != author_id {
+                return Err(crate::error::forbidden(
+                    "an agent run may create issues only in its own repository",
+                ));
+            }
+            let latest = rg_db::ops::agent_run_ops::attempts_of_run(db, run.id)
+                .await?
+                .into_iter()
+                .last();
+            if !latest.is_some_and(|last| last.id == attempt_id && last.finished_at.is_none()) {
+                return Err(crate::error::conflict("this agent run has ended"));
+            }
+            let Some(profile) = rg_db::ops::agent_profile_ops::find_by_bot(db, run.bot_id).await?
+            else {
+                return Err(crate::error::forbidden(
+                    "this agent profile does not allow creating issues",
+                ));
+            };
+            if !profile.enabled || !profile.can_create_issues {
+                return Err(crate::error::forbidden(
+                    "this agent profile does not allow creating issues",
+                ));
+            }
+            if !rg_db::ops::agent_profile_ops::allows_repository(db, run.bot_id, repo_id).await? {
+                return Err(crate::error::forbidden(
+                    "this agent profile does not allow this repository",
+                ));
+            }
+            Some(AgentRunIssueCreator {
+                run_id: run.id,
+                attempt_id,
+                bot_id: run.bot_id,
+            })
+        }
+        None => None,
+    };
+
     // Resolved before anything is written: an unknown name is the caller's
     // mistake and must not leave a half-labelled issue behind. The junction is
     // the only stored owner; response views read the names back through it.
-    if require_write_for_labels {
+    if require_write_for_labels || agent_run_creator.is_some() {
         if let Some(names) = labels.as_deref() {
             crate::label::service::resolve_label_ids(db, repo_id, names).await?;
         }
     }
 
-    let mut agent_plan = match (agent_runs, assignee_id) {
-        (Some(launcher), Some(assignee)) => Some(
-            crate::agent::run::plan_new_issue_assignment(
-                &pools,
-                launcher,
-                repo_id,
-                assignee,
-                Some(author_id),
-            )
-            .await,
-        ),
-        _ => None,
+    // An issue created by an agent run never starts another agent run.
+    let mut agent_plan = if agent_run_creator.is_some() {
+        None
+    } else {
+        match (agent_runs, assignee_id) {
+            (Some(launcher), Some(assignee)) => Some(
+                crate::agent::run::plan_new_issue_assignment(
+                    &pools,
+                    launcher,
+                    repo_id,
+                    assignee,
+                    Some(author_id),
+                )
+                .await,
+            ),
+            _ => None,
+        }
     };
     let planned_run = match (&mut agent_plan, agent_runs) {
         (Some(crate::agent::run::NewIssuePlan::Start(plan)), Some(launcher)) => {
@@ -292,14 +358,18 @@ async fn create_issue_inner(
         closed_by_pull_id: sea_orm::NotSet,
     };
 
-    let create_labels = match (labels.as_deref(), require_write_for_labels) {
+    let create_labels = match (
+        labels.as_deref(),
+        require_write_for_labels || agent_run_creator.is_some(),
+    ) {
         (None, _) => CreateLabels::None,
         (Some(names), true) => CreateLabels::User(names),
         (Some(names), false) => CreateLabels::Template(names),
     };
     let needs_write_check = (require_write_for_labels && labels.is_some())
         || milestone_id.is_some()
-        || assignee_id.is_some();
+        || assignee_id.is_some()
+        || agent_run_creator.is_some();
 
     #[cfg(test)]
     run_before_issue_create_tx_hook().await;
@@ -312,6 +382,7 @@ async fn create_issue_inner(
         model,
         create_labels,
         planned_run,
+        agent_run_creator,
         now,
         |_| std::future::ready(()),
     )
@@ -519,11 +590,18 @@ pub(crate) async fn insert_with_repo_number(
         Some(ids) => CreateLabels::PreResolved(ids),
         None => CreateLabels::None,
     };
-    let (issue, _) =
-        insert_with_repo_number_gated(db, repo_id, None, model, labels, None, Utc::now(), |_| {
-            std::future::ready(())
-        })
-        .await?;
+    let (issue, _) = insert_with_repo_number_gated(
+        db,
+        repo_id,
+        None,
+        model,
+        labels,
+        None,
+        None,
+        Utc::now(),
+        |_| std::future::ready(()),
+    )
+    .await?;
     count_opened(&issue);
     Ok(issue)
 }
@@ -541,6 +619,48 @@ pub(crate) async fn hold_milestone(
         }
         _ => Ok(()),
     }
+}
+
+/// [`hold_milestone`], also verifying under lock that the milestone belongs to
+/// `repo_id`.
+async fn hold_milestone_in_repo(
+    txn: &DatabaseTransaction,
+    repo_id: i64,
+    milestone: Option<i64>,
+) -> Result<()> {
+    match milestone {
+        Some(id) if !rg_db::ops::milestone_ops::hold_in_repo(txn, repo_id, id).await? => {
+            Err(crate::error::not_found("milestone"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Lock and verify the bot's live agent profile allows creating issues in
+/// `repo_id`, returning its `max_issues_per_run` ceiling.
+async fn lock_and_check_agent_create_profile(
+    txn: &DatabaseTransaction,
+    bot_id: i64,
+    repo_id: i64,
+) -> Result<i64> {
+    let Some(profile) = rg_db::ops::agent_profile_ops::lock_by_bot(txn, bot_id).await? else {
+        return Err(crate::error::forbidden(
+            "this agent profile does not allow creating issues",
+        ));
+    };
+    if !profile.enabled || !profile.can_create_issues {
+        return Err(crate::error::forbidden(
+            "this agent profile does not allow creating issues",
+        ));
+    }
+    if !rg_db::ops::agent_profile_ops::profile_allows_repository_locked(txn, profile.id, repo_id)
+        .await?
+    {
+        return Err(crate::error::forbidden(
+            "this agent profile does not allow this repository",
+        ));
+    }
+    Ok(profile.max_issues_per_run)
 }
 
 /// Insert one issue under exactly `number` — the number it had on the
@@ -597,6 +717,7 @@ async fn insert_with_repo_number_gated<F, Fut>(
         &mut crate::agent::run::PlannedNewIssue,
         &crate::agent::run::AgentRunLauncher<'_>,
     )>,
+    agent_run_creator: Option<AgentRunIssueCreator>,
     assigned_at: chrono::DateTime<Utc>,
     after_allocate: F,
 ) -> Result<(Issue, Option<crate::agent::run::Reservation>)>
@@ -624,29 +745,49 @@ where
             Err(error) => return Err(error).context("db: begin issue create transaction"),
         };
 
-        let numbered: Result<Issue> = async {
-            // Lock order: agent profile (when starting a bot run) →
-            // organization → repository → grant → milestone → issue → labels →
-            // issue_labels → agent_run.
+        let numbered: Result<(Issue, Option<i64>)> = async {
+            // Lock order: agent profile (when starting a bot run or creating an
+            // issue from one) → organization → repository → grant → milestone →
+            // issue → labels → issue_labels → agent_run.
+            let mut max_issues_per_run = None;
             if let Some((plan, _)) = &planned_run {
                 plan.planned.hold_profile(&txn).await?;
+            } else if let Some(creator) = agent_run_creator {
+                if ConnectionTrait::get_database_backend(&txn) != sea_orm::DatabaseBackend::Sqlite {
+                    max_issues_per_run = Some(
+                        lock_and_check_agent_create_profile(&txn, creator.bot_id, repo_id).await?,
+                    );
+                }
             }
             if let Some(actor_id) = require_write_for {
                 lock_repo_and_require_write(&txn, repo_id, org_id, actor_id, write_reason).await?;
             } else if planned_run.is_some() {
                 rg_db::ops::administration_ops::lock_repository(&txn, repo_id).await?;
             }
-            hold_milestone(&txn, model.milestone_id.try_as_ref().copied().flatten()).await?;
+            if let Some(creator) = agent_run_creator {
+                if ConnectionTrait::get_database_backend(&txn) == sea_orm::DatabaseBackend::Sqlite {
+                    max_issues_per_run = Some(
+                        lock_and_check_agent_create_profile(&txn, creator.bot_id, repo_id).await?,
+                    );
+                }
+            }
+            hold_milestone_in_repo(
+                &txn,
+                repo_id,
+                model.milestone_id.try_as_ref().copied().flatten(),
+            )
+            .await?;
             let number = issue_ops::next_number(&txn, repo_id).await?;
             after_allocate(attempt).await;
             let mut candidate = model.clone();
             candidate.number = Set(number);
-            candidate.insert(&txn).await.context("db: create issue")
+            let issue = candidate.insert(&txn).await.context("db: create issue")?;
+            Ok((issue, max_issues_per_run))
         }
         .await;
 
-        let issue = match numbered {
-            Ok(issue) => issue,
+        let (issue, max_issues_per_run) = match numbered {
+            Ok(pair) => pair,
             Err(error) => {
                 // The refused insert leaves this transaction unusable on
                 // PostgreSQL, so the retry has to start a fresh one.
@@ -709,6 +850,69 @@ where
                 return Err(error).context(budget.exhausted("label a new issue"));
             }
             return Err(error);
+        }
+
+        if let Some(creator) = agent_run_creator {
+            let limit = max_issues_per_run.expect("agent profile limit checked inside transaction");
+            let recorded: Result<()> = async {
+                let Some(current) =
+                    rg_db::ops::agent_run_ops::lock_run(&txn, creator.run_id).await?
+                else {
+                    return Err(crate::error::conflict("this agent run has ended"));
+                };
+                if current.active != Some(true) {
+                    return Err(crate::error::conflict("this agent run has ended"));
+                }
+                if current.repository_id != repo_id || current.bot_id != creator.bot_id {
+                    return Err(crate::error::forbidden(
+                        "an agent run may create issues only in its own repository",
+                    ));
+                }
+                let attempts =
+                    rg_db::ops::agent_run_ops::attempts_of_run_locked(&txn, creator.run_id).await?;
+                if !attempts
+                    .last()
+                    .is_some_and(|last| last.id == creator.attempt_id && last.finished_at.is_none())
+                {
+                    return Err(crate::error::conflict("this agent run has ended"));
+                }
+                let created_so_far = rg_db::ops::agent_run_created_issue_ops::count_for_run_locked(
+                    &txn,
+                    creator.run_id,
+                )
+                .await?;
+                if created_so_far >= limit {
+                    return Err(crate::error::forbidden(format!(
+                        "this agent run has reached its limit of {limit} created issues"
+                    )));
+                }
+                rg_db::ops::agent_run_created_issue_ops::record(
+                    &txn,
+                    creator.run_id,
+                    creator.attempt_id,
+                    issue.id,
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = recorded {
+                let retry = classify_anyhow(&error);
+                if let Err(rollback_error) = txn.rollback().await {
+                    return Err(error).context(format!(
+                        "agent run issue record failed and its transaction could not be rolled \
+                         back: {rollback_error}"
+                    ));
+                }
+                if retry.is_worthwhile() && budget.may_retry() {
+                    retry.wait(attempt).await;
+                    continue;
+                }
+                if retry.is_worthwhile() {
+                    return Err(error).context(budget.exhausted("record an agent-created issue"));
+                }
+                return Err(error);
+            }
         }
 
         let reservation = match (&mut planned_run, issue.assignee_id) {
@@ -1727,6 +1931,7 @@ mod number_allocation_tests {
             issue_model(repo_id, user_id, "first"),
             CreateLabels::None,
             None,
+            None,
             Utc::now(),
             gate(same_read.clone()),
         );
@@ -1736,6 +1941,7 @@ mod number_allocation_tests {
             None,
             issue_model(repo_id, user_id, "second"),
             CreateLabels::None,
+            None,
             None,
             Utc::now(),
             gate(same_read.clone()),
@@ -1882,6 +2088,7 @@ mod number_allocation_tests {
             None,
             issue_model(repo_id, user_id, "mine"),
             CreateLabels::None,
+            None,
             None,
             Utc::now(),
             |attempt| {
@@ -2574,6 +2781,8 @@ mod issue_write_rights_tests {
                 timeout_secs: None,
                 max_runs_per_day: None,
                 max_iterations: None,
+                can_create_issues: false,
+                max_issues_per_run: None,
                 egress_allow: Vec::new(),
                 repository_ids: vec![f.repo.id],
             },
@@ -2809,6 +3018,8 @@ mod issue_write_rights_tests {
                 timeout_secs: None,
                 max_runs_per_day: None,
                 max_iterations: None,
+                can_create_issues: false,
+                max_issues_per_run: None,
                 egress_allow: Vec::new(),
                 repository_ids: vec![f.repo.id],
             },

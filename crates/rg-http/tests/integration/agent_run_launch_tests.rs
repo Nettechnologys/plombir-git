@@ -333,6 +333,8 @@ impl Fixture {
             timeout_secs: Some(1200),
             max_runs_per_day: None,
             max_iterations: None,
+            can_create_issues: false,
+            max_issues_per_run: None,
             egress_allow: Vec::new(),
             repository_ids: vec![self.repo_id],
         };
@@ -872,8 +874,14 @@ async fn an_agent_run_pipeline_is_not_retried() {
 #[test]
 fn every_run_tool_is_a_tool_the_mcp_server_implements() {
     let known: Vec<&str> = rg_mcp::tools::tool_names().collect();
-    let asks = [rg_core::agent::run::ASK_QUESTION_TOOL];
-    for tool in rg_core::agent::run::RUN_MCP_TOOLS.iter().chain(&asks) {
+    let conditional = [
+        rg_core::agent::run::ASK_QUESTION_TOOL,
+        rg_core::agent::run::CREATE_ISSUE_TOOL,
+    ];
+    for tool in rg_core::agent::run::RUN_MCP_TOOLS
+        .iter()
+        .chain(&conditional)
+    {
         assert!(known.contains(tool), "{tool} is no MCP tool");
     }
 }

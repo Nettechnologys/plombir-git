@@ -279,7 +279,26 @@ pub async fn mcp_endpoint(
         _ => (None, None),
     };
     if let (Some(tool), Some(grant)) = (&tool, &grant) {
-        if !grant.admits_tool(tool) {
+        let permitted = match (
+            grant.agent_run_attempt_id(),
+            tool.as_str() == rg_core::agent::run::CREATE_ISSUE_TOOL,
+        ) {
+            // Checked against the live profile on every call rather than the
+            // static tool list stamped at run start (card_ea30e1eef818).
+            (Some(attempt_id), true) => {
+                match rg_core::agent::run::check_run_create_issue_access(&state.db, attempt_id)
+                    .await
+                {
+                    Ok(rg_core::agent::run::RunCreateIssueAccess::Allowed) => true,
+                    Ok(rg_core::agent::run::RunCreateIssueAccess::ProfileDisallows) => false,
+                    // Let the inner issue handler check under lock and return 409 Conflict.
+                    Ok(rg_core::agent::run::RunCreateIssueAccess::RunEnded) => true,
+                    Err(error) => return crate::error::AppError::from(error).into_response(),
+                }
+            }
+            _ => grant.admits_tool(tool),
+        };
+        if !permitted {
             grant
                 .record_denial(
                     &headers,
@@ -372,6 +391,15 @@ pub async fn mcp_endpoint(
     };
 
     if request.method == "tools/list" {
+        let run_may_create = match grant.as_ref().and_then(TokenGrant::agent_run_attempt_id) {
+            Some(attempt_id) => {
+                match rg_core::agent::run::run_may_create_issues(&state.db, attempt_id).await {
+                    Ok(may_create) => Some(may_create),
+                    Err(error) => return crate::error::AppError::from(error).into_response(),
+                }
+            }
+            None => None,
+        };
         let allowed = grant.as_ref().and_then(TokenGrant::mcp_tools);
         if let Some(tools) = response
             .pointer_mut("/result/tools")
@@ -379,10 +407,17 @@ pub async fn mcp_endpoint(
         {
             tools.retain(|tool| {
                 let name = tool.get("name").and_then(|name| name.as_str());
-                name.is_some_and(|name| match &allowed {
-                    Some(allowed) => allowed.contains(&name),
-                    // Only an agent run asks a question, and its token names its tools.
-                    None => name != rg_core::agent::run::ASK_QUESTION_TOOL,
+                name.is_some_and(|name| {
+                    if let Some(may_create) = run_may_create {
+                        if name == rg_core::agent::run::CREATE_ISSUE_TOOL {
+                            return may_create;
+                        }
+                    }
+                    match &allowed {
+                        Some(allowed) => allowed.contains(&name),
+                        // Only an agent run asks a question, and its token names its tools.
+                        None => name != rg_core::agent::run::ASK_QUESTION_TOOL,
+                    }
                 })
             });
         }

@@ -1,5 +1,6 @@
 pub mod administration_ops;
 pub mod agent_profile_ops;
+pub mod agent_run_created_issue_ops;
 pub mod agent_run_ops;
 pub mod agent_run_question_ops;
 pub(crate) mod aggregate;
