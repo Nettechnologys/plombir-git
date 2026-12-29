@@ -49,8 +49,8 @@ impl MigrationTrait for Migration {
         let mut scope_hash = match backend {
             DatabaseBackend::MySql => ColumnDef::new(CiCacheEntries::ScopeHash)
                 .char_len(64)
-                .null()
                 .extra("CHARACTER SET ascii")
+                .null()
                 .to_owned(),
             _ => ColumnDef::new(CiCacheEntries::ScopeHash)
                 .string_len(64)
@@ -60,8 +60,8 @@ impl MigrationTrait for Migration {
         let mut version_hash = match backend {
             DatabaseBackend::MySql => ColumnDef::new(CiCacheEntries::VersionHash)
                 .char_len(64)
-                .null()
                 .extra("CHARACTER SET ascii")
+                .null()
                 .to_owned(),
             _ => ColumnDef::new(CiCacheEntries::VersionHash)
                 .string_len(64)
@@ -71,16 +71,16 @@ impl MigrationTrait for Migration {
         let mut cache_key = match backend {
             DatabaseBackend::Postgres => ColumnDef::new(CiCacheEntries::CacheKey)
                 .string_len(512)
-                .null()
                 .extra("COLLATE \"C\"")
+                .null()
                 .to_owned(),
             DatabaseBackend::MySql => ColumnDef::new(CiCacheEntries::CacheKey)
                 .string_len(512)
-                .null()
                 .extra(format!(
                     "CHARACTER SET utf8mb4 COLLATE {}",
                     mysql_collation.expect("resolved above")
                 ))
+                .null()
                 .to_owned(),
             DatabaseBackend::Sqlite => ColumnDef::new(CiCacheEntries::CacheKey)
                 .string_len(512)

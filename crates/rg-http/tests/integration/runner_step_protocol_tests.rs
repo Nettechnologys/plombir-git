@@ -8075,9 +8075,11 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     assert_eq!(hit_trunk.bytes().await.unwrap().as_ref(), b"trunk-bytes");
 
     // 3. Versioned cache rows are counted in repository cache storage/entry totals.
-    let total_bytes = rg_db::ops::ci_retention_ops::sum_repo_cache_bytes(&db, seeded.repo_id)
-        .await
-        .unwrap();
+    let (entry_count, total_bytes) =
+        rg_db::ops::ci_retention_ops::repo_cache_usage(&db, seeded.repo_id)
+            .await
+            .unwrap();
+    assert_eq!(entry_count, 3);
     assert_eq!(
         total_bytes,
         (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len()) as i64
