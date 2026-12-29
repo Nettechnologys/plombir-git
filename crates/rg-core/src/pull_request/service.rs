@@ -1096,38 +1096,6 @@ async fn hold_base(
     Ok(lock)
 }
 
-/// Update PR metadata (title, body, state, draft, milestone, labels).
-///
-/// `milestone_id` is `None` to leave the milestone as it is and `Some(None)` to
-/// take the pull request out of it. `labels` is `None` to leave labels alone
-/// and `Some(vec![])` to clear all labels. Unknown or foreign label names are
-/// refused with `NotFound` (`404`) before modifying the pull request.
-///
-/// `delivery_tracker` carries the watch fan-out off this call's critical path —
-/// see [`announce_pr_to_watchers`] for what `None` means.
-/// Persisted pull request together with the exact transitions performed by
-/// this update request under row lock.
-#[derive(Debug, Clone)]
-pub struct PullRequestUpdate {
-    pub pull_request: PullRequest,
-    /// `true` only when this request itself moved `state` into `"open"`.
-    pub reopened: bool,
-    /// `true` only when this request itself moved `state` into `"closed"`.
-    pub closed: bool,
-    /// `Some(true)` if this request converted the PR to draft, `Some(false)` if
-    /// this request marked it ready for review.
-    pub draft_changed: Option<bool>,
-}
-
-struct UpdateTxResult {
-    written: bool,
-    reopened: bool,
-    closed: bool,
-    draft_changed: Option<bool>,
-    before_state: String,
-}
-
-#[allow(clippy::too_many_arguments)]
 /// Outcome of [`update_pr`], recording the exact transitions this request
 /// itself performed while holding the pull request row lock.
 #[derive(Clone, Debug)]
@@ -1154,6 +1122,15 @@ struct UpdateTxResult {
     added_label_ids: Vec<i64>,
 }
 
+/// Update PR metadata (title, body, state, draft, milestone, labels).
+///
+/// `milestone_id` is `None` to leave the milestone as it is and `Some(None)` to
+/// take the pull request out of it. `labels` is `None` to leave labels alone
+/// and `Some(vec![])` to clear all labels. Unknown or foreign label names are
+/// refused with `NotFound` (`404`) before modifying the pull request.
+///
+/// `delivery_tracker` carries the watch fan-out off this call's critical path —
+/// see [`announce_pr_to_watchers`] for what `None` means.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
@@ -1306,6 +1283,7 @@ where
     let milestone_to_hold = milestone_id.flatten();
     let state_ref = state.as_deref();
     let label_names = labels.clone();
+    let write_db = pools.write();
 
     let tx_outcome = {
         let mut org_retries = 0u8;
@@ -1320,7 +1298,7 @@ where
                         } else {
                             None
                         };
-                        let txn = db.begin().await.context("db: begin transaction")?;
+                        let txn = write_db.begin().await.context("db: begin transaction")?;
                         let written = async {
                             // Lock order: organization → repository → grant →
                             // milestone → pull request → labels (asc id) → pr_labels.
@@ -1417,8 +1395,7 @@ where
                 Err(error) => return Err(error),
             }
         }
-    })
-    .await?;
+    };
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
@@ -9119,6 +9096,7 @@ mod number_allocation_tests {
             None,
             Some(false),
             None,
+            None,
             user_id,
             None,
             || async move {
@@ -9131,6 +9109,7 @@ mod number_allocation_tests {
                     None,
                     None,
                     Some(true),
+                    None,
                     None,
                     user_id,
                     None,
@@ -9161,6 +9140,7 @@ mod number_allocation_tests {
             None,
             Some(true),
             None,
+            None,
             user_id,
             None,
         )
@@ -9178,6 +9158,7 @@ mod number_allocation_tests {
             None,
             None,
             None,
+            None,
             user_id,
             None,
             || async move {
@@ -9190,6 +9171,7 @@ mod number_allocation_tests {
                     None,
                     None,
                     Some(false),
+                    None,
                     None,
                     user_id,
                     None,
@@ -9219,6 +9201,7 @@ mod number_allocation_tests {
             None,
             Some(true),
             None,
+            None,
             user_id,
             None,
         )
@@ -9236,6 +9219,7 @@ mod number_allocation_tests {
             None,
             Some(false),
             None,
+            None,
             user_id,
             None,
             || async move {
@@ -9248,6 +9232,7 @@ mod number_allocation_tests {
                     None,
                     None,
                     Some(false),
+                    None,
                     None,
                     user_id,
                     None,
@@ -9276,6 +9261,7 @@ mod number_allocation_tests {
             Some("closed".to_string()),
             None,
             None,
+            None,
             user_id,
             None,
         )
@@ -9290,6 +9276,7 @@ mod number_allocation_tests {
             repo_id,
             pr.number,
             Some("Title during reopen".to_string()),
+            None,
             None,
             None,
             None,
