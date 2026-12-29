@@ -7718,6 +7718,13 @@ mod imported_issue_label_tests {
             .collect();
         assert_eq!(pr_numbers, [2]);
         assert_eq!((stats.issues_imported, stats.prs_imported), (2, 1));
+        assert!(stats.issues_failed.is_empty() && stats.prs_failed.is_empty());
+
+        assert_eq!(
+            issue_ops::next_number(&db, 1).await.unwrap(),
+            4,
+            "a native issue created after the import continues the sequence"
+        );
     }
 
     /// card_0c40fd9712de: imported GitHub PRs and GitLab MRs store labels in
@@ -7885,13 +7892,7 @@ mod imported_issue_label_tests {
                 .len(),
             3
         );
-        assert!(stats.issues_failed.is_empty() && stats.prs_failed.is_empty());
-
-        assert_eq!(
-            issue_ops::next_number(&db, 1).await.unwrap(),
-            4,
-            "a native issue created after the import continues the sequence"
-        );
+        assert!(stats.prs_failed.is_empty());
     }
 
     /// A clone whose pull request heads were refused is still the repository,

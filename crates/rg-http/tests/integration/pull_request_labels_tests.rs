@@ -882,14 +882,14 @@ async fn mcp_create_pr_and_update_pr_manage_labels_and_openapi_deprecates_review
 
     // OpenAPI marks `PullRequestResponse.reviewer_id` as deprecated and always null,
     // and neither POST nor PATCH advertises `reviewer_id`.
-    let spec: Value = reqwest::Client::new()
+    let spec_resp = reqwest::Client::new()
         .get(format!("{}/api-docs/openapi.json", f.base))
+        .bearer_auth(&f.owner)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(spec_resp.status(), 200);
+    let spec: Value = spec_resp.json().await.unwrap();
     let reviewer_prop =
         &spec["components"]["schemas"]["PullRequestResponse"]["properties"]["reviewer_id"];
     assert_eq!(
