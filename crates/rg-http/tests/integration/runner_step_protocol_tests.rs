@@ -11112,10 +11112,22 @@ async fn cache_old_wire_format_maps_only_actions_to_versioned_keys() {
         .send()
         .await
         .unwrap();
+    let save_only =
+        serde_json::json!({"actions":[{"does":{"cache_save":{"key":"plain","paths":["out"]}}}]});
+    change(&db, id, |row| {
+        row.job_context = Set(Some(save_only.to_string()))
+    })
+    .await;
+    let refused = restore(&version)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
-        (missing.status(), wrong.status()),
-        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+        [missing.status(), wrong.status(), refused.status()],
+        [StatusCode::BAD_REQUEST; 3]
     );
+    change(&db, id, |row| row.job_context = Set(None)).await;
     let read = restore(&version)
         .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt)
         .send()
@@ -11152,9 +11164,10 @@ async fn cache_protocol_covers_runner_os_outside_steps() {
         json!({}),
         json!({"outputs":{"label":os}}),
         json!({"env_outputs":{"label":os}}),
-        json!({"actions":[{"does":{"upload_artifact":{"name":os,"paths":["out"]}}}]}),
-        json!({"actions":[{"does":{"download_artifact":{"name":"data","path":os}}}]}),
+        json!({"actions":[{"does":{"upload":{"name":os,"paths":["out"]}}}]}),
+        json!({"actions":[{"does":{"download":{"name":"data","path":os}}}]}),
         json!({"actions":[{"does":{"cache":{"key":os,"paths":["out"]}}}]}),
+        json!({"actions":[{"does":{"artifact":{"name":os,"paths":["out"]}}}]}),
         json!({"settled_actions":{"cache":["key",[os]]}}),
         json!({"settled_actions":{"artifact":[os,["out"]]}}),
     ]
