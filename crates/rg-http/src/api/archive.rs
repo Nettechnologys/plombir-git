@@ -329,10 +329,9 @@ pub async fn download_archive(
                 runtime: tokio::runtime::Handle::current(),
                 db: state.db.clone(),
                 storage: state.blob_storage.clone(),
-                legacy_root: rg_core::lfs::service::lfs_root(&state.repo_root, &owner, &name),
+                repo_root: state.repo_root.to_path_buf(),
                 repo_id: repo_model.id,
-                owner: owner.clone(),
-                name: name.clone(),
+                asked_for: format!("{owner}/{name}"),
             },
             rg_core::staging::StagingArea::ArchiveLists.path_in(&state.repo_root),
         );

@@ -646,7 +646,7 @@ pub(crate) async fn require_namespace_write(
     actor_id: i64,
     owner: &str,
     name: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<rg_db::entities::repository::Model>, AppError> {
     let existing = rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
         .await
         .map_err(AppError::from)?;
@@ -657,11 +657,11 @@ pub(crate) async fn require_namespace_write(
                 require_namespace_create(state, actor_id, Some(owner), name).await?;
                 Err(hidden)
             }
-            decided => decided,
+            decided => decided.map(|()| Some(repo)),
         },
         None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
-            .map(|_| ()),
+            .map(|_| None),
     }
 }
 
@@ -1042,6 +1042,9 @@ impl FromRequestParts<AppState> for RepoOwner {
 /// Being a body extractor, it must be the *last* argument of the handler.
 pub struct NamespaceWrite<B> {
     pub actor_id: i64,
+    /// The repository that was there, and that the caller may write to; `None` for a
+    /// free name. Whoever looked for it by the name once more could find another one.
+    pub repository: Option<rg_db::entities::repository::Model>,
     pub body: B,
 }
 
@@ -1063,9 +1066,15 @@ where
             .await
             .map_err(|rejection| AppError::bad_request(rejection.body_text()))?;
 
-        require_namespace_write(state, actor_id, body.target_owner(), &body.target_name()).await?;
+        let repository =
+            require_namespace_write(state, actor_id, body.target_owner(), &body.target_name())
+                .await?;
 
-        Ok(Self { actor_id, body })
+        Ok(Self {
+            actor_id,
+            repository,
+            body,
+        })
     }
 }
 

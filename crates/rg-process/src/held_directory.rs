@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct HeldDirectory {
     path: PathBuf,
     #[cfg(target_os = "linux")]
-    _held: std::os::fd::OwnedFd,
+    held: std::os::fd::OwnedFd,
 }
 
 fn by_name(name: &Path) -> PathBuf {
@@ -30,22 +30,23 @@ fn by_name(name: &Path) -> PathBuf {
 impl HeldDirectory {
     #[cfg(target_os = "linux")]
     pub fn open(name: &Path) -> io::Result<Self> {
-        use rustix::fs::{fstat, open, stat, Mode, OFlags};
+        use rustix::fs::{open, Mode, OFlags};
         use std::os::fd::AsRawFd as _;
 
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let held = open(name, flags, Mode::empty())?;
         // Not `/proc/self`, which is another process for a child.
         let by_number = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
-        let is_held = |there: rustix::fs::Stat| {
-            fstat(&held)
-                .is_ok_and(|here| (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino))
+        let mut opened = Self {
+            path: name.to_path_buf(),
+            held,
         };
-        let path = match stat(by_number.as_str()) {
-            Ok(there) if is_held(there) => by_number.into(),
-            _ => by_name(name),
+        opened.path = if opened.is_at(Path::new(&by_number)) {
+            by_number.into()
+        } else {
+            by_name(name)
         };
-        Ok(Self { path, _held: held })
+        Ok(opened)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -61,6 +62,23 @@ impl HeldDirectory {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether `name` leads to this directory now, and not to another one that has
+    /// taken its place. Only Linux can tell; elsewhere it is taken to.
+    #[cfg(target_os = "linux")]
+    pub fn is_at(&self, name: &Path) -> bool {
+        use rustix::fs::{fstat, stat};
+
+        let (Ok(here), Ok(there)) = (fstat(&self.held), stat(name)) else {
+            return false;
+        };
+        (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn is_at(&self, _name: &Path) -> bool {
+        true
     }
 }
 
@@ -83,8 +101,11 @@ mod tests {
             std::fs::write(at(name).join("whose"), name).unwrap();
         }
         let held = HeldDirectory::open(&at("ours")).unwrap();
+        assert!(held.is_at(&at("ours")));
         std::fs::rename(at("ours"), at("gone")).unwrap();
+        assert!(!held.is_at(&at("ours")));
         std::fs::rename(at("theirs"), at("ours")).unwrap();
+        assert!(held.is_at(&at("gone")) && !held.is_at(&at("ours")));
 
         let whose = held.path().join("whose");
         assert_eq!(std::fs::read_to_string(&whose).unwrap(), "ours");

@@ -515,7 +515,7 @@ pub struct ApprovalResponse {
 #[utoipa::path(post, path = "/repos/{owner}/{name}/pipelines/{pipeline_id}/jobs/{job_id}/approve", tag = "CI/CD", responses((status = 200, body = ApprovalResponse), (status = 403, description = "A human approver with access is required", body = serde_json::Value)))]
 pub async fn approve(
     State(state): State<AppState>,
-    Path((owner, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
+    Path((_, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
     RepoAuthRead { repo, actor_id }: RepoAuthRead,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
@@ -565,7 +565,7 @@ pub async fn approve(
         return AppError::conflict("user already approved this job").into_response();
     }
     let released = if release_ready {
-        match release_if_ready(&state, &ctx, &owner, pipeline_id, job_id).await {
+        match release_if_ready(&state, &ctx, pipeline_id, job_id).await {
             Ok(released) => released,
             Err(response) => return response,
         }
@@ -678,17 +678,9 @@ pub(crate) async fn authorized_approvals(
 async fn release_if_ready(
     state: &AppState,
     ctx: &ApprovalContext,
-    owner: &str,
     pipeline_id: i64,
     job_id: i64,
 ) -> Result<bool, axum::response::Response> {
-    // Resolve the only fallible spawn prerequisite before the transaction.
-    // Once the gate is released the same approval request must not be needed
-    // to repair an internal-runner handoff.
-    let storage_owner = resolve_storage_owner(state, &ctx.repo, owner).await?;
-    let repo_path = state
-        .repo_root
-        .join(format!("{storage_owner}/{}.git", ctx.repo.name));
     let release = match rg_db::ops::pipeline_ops::release_approved_job_and_resume_approval_chain(
         &state.db,
         pipeline_id,
@@ -706,7 +698,6 @@ async fn release_if_ready(
             .resume_pipeline(rg_core::ci::ResumePipelineParams {
                 db: &state.db,
                 repo_root: &state.repo_root,
-                repo_path: &repo_path,
                 repo_id: ctx.repo.id,
                 pipeline_id,
                 docker_enabled: state.docker_enabled,
@@ -722,23 +713,6 @@ async fn release_if_ready(
         }
     }
     Ok(release.released)
-}
-
-/// Resolve the on-disk storage owner for a repo: the route owner for org repos,
-/// otherwise the owning user's username.
-async fn resolve_storage_owner(
-    state: &AppState,
-    repo: &rg_db::entities::repository::Model,
-    owner: &str,
-) -> Result<String, axum::response::Response> {
-    if repo.org_id.is_some() {
-        return Ok(owner.to_string());
-    }
-    match rg_db::ops::user_ops::find_by_id(&state.db, repo.owner_id).await {
-        Ok(Some(user)) => Ok(user.username),
-        Ok(None) => Err(AppError::internal("repository owner not found").into_response()),
-        Err(error) => Err(AppError::from(error).into_response()),
-    }
 }
 
 #[cfg(test)]
