@@ -6967,7 +6967,9 @@ jobs:
           name: empty-ignore
           path: does-not-exist/
           if-no-files-found: ignore
-      - run: echo "uploaded-id [${{ steps.up_dist.outputs.artifact-id }}]"
+      - run: |
+          rm -rf dist target out
+          echo "uploaded-id [${{ steps.up_dist.outputs.artifact-id }}]"
 
   publish:
     needs: build
@@ -7554,10 +7556,10 @@ jobs:
 }
 
 /// card_d61ee4bcf922: live Docker test — `build` and `publish` both run inside
-/// `alpine:3` containers, passing artifacts through `upload-artifact` and
+/// `alpine:3.20` containers, passing artifacts through `upload-artifact` and
 /// `download-artifact` on both the embedded and external runners.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a live Docker daemon with alpine:3"]
+#[ignore = "requires a live Docker daemon with alpine:3.20"]
 async fn docker_live_upload_and_download_between_jobs_in_containers() {
     let workflow = r#"
 on: push
@@ -7565,7 +7567,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: alpine:3
+      image: alpine:3.20
     steps:
       - run: |
           mkdir -p dist
@@ -7574,11 +7576,12 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
+      - run: rm -rf dist
   publish:
     needs: build
     runs-on: ubuntu-latest
     container:
-      image: alpine:3
+      image: alpine:3.20
     steps:
       - id: dl
         uses: actions/download-artifact@v4
