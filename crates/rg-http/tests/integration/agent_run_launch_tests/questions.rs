@@ -1564,9 +1564,7 @@ mod server_dialect_tests {
     async fn server_fixture() -> Fixture {
         let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
             .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
-        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 12)
-            .await
-            .expect("connect to disposable server database");
+        let db = crate::common::open_server_database(&url, 12).await;
         rg_db::run_migrations(&db)
             .await
             .expect("migrate disposable server database");
