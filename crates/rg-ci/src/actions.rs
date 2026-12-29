@@ -1674,8 +1674,8 @@ impl Expansion<'_> {
         let Some(reference) = ActionReference::parse(&uses)? else {
             if track_fatal
                 && absorb_errors
-                && (uses.starts_with("actions/cache@")
-                    || uses.starts_with("actions/upload-artifact@"))
+                && crate::gitea_actions::is_native_action(&uses)
+                && !uses.starts_with("actions/checkout@")
             {
                 let id = match step.id.clone() {
                     Some(id) => {

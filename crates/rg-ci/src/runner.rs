@@ -5828,7 +5828,7 @@ mod tests {
             rg_db::entities::repo_collaborator::ActiveModel {
                 repo_id: Set(runner.repo_id),
                 user_id: Set(bot.id),
-                permission: Set("write".into()),
+                permission: Set("write".to_string()),
                 created_at: Set(chrono::Utc::now()),
                 ..Default::default()
             },
@@ -9602,7 +9602,7 @@ esac
             rg_db::entities::repo_collaborator::ActiveModel {
                 repo_id: Set(runner.repo_id),
                 user_id: Set(bot.id),
-                permission: Set("write".into()),
+                permission: Set("write".to_string()),
                 created_at: Set(chrono::Utc::now()),
                 ..Default::default()
             },

@@ -26780,28 +26780,36 @@ runs:
             "expected clear refusal for combined actions/cache under continue-on-error + if: always(), got: {refused_msg}"
         );
 
-        let upload_only_comp = "\
-runs:
-  using: composite
-  steps:
-    - shell: sh
-      run: echo payload > out.txt
-    - uses: actions/upload-artifact@v4
-      with:
-        name: build-out
-        path: out.txt
-";
-        let accepted_up_fix = fixture_with(&[
-            (".github/actions/up/action.yml", upload_only_comp),
-            (
-                ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        if: always()\n        uses: ./.github/actions/up\n        continue-on-error: true\n",
-            ),
+        let always_upload = "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        if: always()\n        uses: ./.github/actions/up\n        continue-on-error: true\n";
+        // Checkout cannot run after a job failure. Check its refusal separately
+        // so it does not mask the in-sequence upload we want to exercise.
+        let checkout_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (".gitea/workflows/build.yml", always_upload),
         ])
         .await;
-        trigger(&accepted_up_fix, policy.clone())
+        let err = trigger(&checkout_fix, policy.clone()).await.unwrap_err();
+        let reason = format!("{err:#}");
+        assert!(
+            reason.contains("actions/checkout@v4") && reason.contains("always()"),
+            "{reason}"
+        );
+
+        let upload_only = upload_comp.replace("    - uses: actions/checkout@v4\n", "");
+        let accepted_up_fix = fixture_with(&[
+            (".github/actions/up/action.yml", &upload_only),
+            (".gitea/workflows/build.yml", always_upload),
+        ])
+        .await;
+        let pid = trigger(&accepted_up_fix, policy.clone())
             .await
-            .expect("protocol-11 actions/upload-artifact inside composite under if: always() must be accepted");
+            .expect("actions/upload-artifact inside composite under if: always() must be accepted");
+        let (status, log) = run_log(&accepted_up_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&accepted_up_fix.db, pid)
+            .await
+            .unwrap();
+        assert_eq!(artifacts.len(), 1, "{log}");
 
         // 1d. `github.event.*` works in both cache `key:` and artifact `name:`
         // (and `hashFiles()` works inside a composite action's `if:` and cache `key:`).

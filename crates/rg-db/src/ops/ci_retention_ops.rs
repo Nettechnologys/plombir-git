@@ -249,6 +249,15 @@ async fn begin_cache_publication(
     Ok(transaction)
 }
 
+/// A live key short-circuits publication but must still reject a canceled attempt.
+pub async fn check_cache_attempt(db: &DatabaseConnection, job: (i64, i64)) -> Result<()> {
+    begin_cache_publication(db, Some(job))
+        .await?
+        .commit()
+        .await
+        .context("db: check running cache attempt")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn replace_cache_entry_for_job(
     db: &DatabaseConnection,

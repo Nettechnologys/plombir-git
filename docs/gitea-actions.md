@@ -1164,10 +1164,15 @@ trailing step with `include-hidden-files` omitted in a workflow with no
 downloads still runs on older runners (which pack workspace-relative paths
 without a global PAX root header and still include hidden files — noted in the
 job log).
-One below protocol 12 is not handed a job that uses `actions/cache/restore`,
+Upgrade the server first, then upgrade the runners immediately. A newer runner
+requires the server's versioned cache restore endpoint. Running a new runner
+against an older server is unsupported.
+
+A runner below protocol 12 is not handed a job that uses `actions/cache/restore`,
 `actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
 `fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
-in step or action conditions, cache inputs, `run`, `env` or `working-directory`,
+in step or action conditions, cache or artifact inputs, workflow, job or step
+`env`, services, job outputs, step names, `run` or `working-directory`,
 uses a non-ASCII Actions cache key, or reads `cache-matched-key` /
 `cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
 still runs on older runners.
@@ -1492,16 +1497,23 @@ stem from running `pre` inline rather than in a separate pre-job phase: under
 `post` steps run in reverse order of entry rather than running the `pre`-bearing
 action's `post` last.)
 
-Built-in actions (`actions/checkout`, `actions/cache`, `actions/upload-artifact`)
+Step IDs `__step<N>`, `__action<N>` and `__action<N>__…` (positive decimal
+`<N>`) are reserved for generated steps and omitted from `steps.*` filters.
+
+Built-in actions (`actions/checkout`, `actions/cache`, `actions/cache/restore`,
+`actions/cache/save`, `actions/upload-artifact` and `actions/download-artifact`)
 inside a composite action keep their normal semantics whenever neither the
 calling step nor the inner step asks to run after a job failure — including
 when the calling step sets `continue-on-error: true` (a failing earlier step
 inside the composite action skips later built-in cache/artifact steps, and a
-runtime failure of `actions/cache` or `actions/upload-artifact` stops later
+runtime failure of any of these cache or artifact actions stops later
 normal steps of the action and marks the action's `outcome` as `failure`
-without failing the outer job). If the calling or inner `if:` asks a built-in
-action to run after a job failure (`always()`, `failure()`, `!cancelled()`),
-the workflow is refused by name.
+without failing the outer job).
+
+After a job failure, `actions/cache/restore`, `actions/cache/save` and the
+two artifact actions can still run when their conditions allow it. If the
+calling or inner `if:` asks `actions/checkout` or combined `actions/cache`
+to run after a job failure, the workflow is refused by name.
 
 A job with a built-in action that inherits `continue-on-error: true` requires
 runner protocol 13. Older runners pass over that job and receive HTTP 426
@@ -1683,7 +1695,10 @@ name.
   never collide on exact or prefix restores. Positive-only lists are sorted and
   deduplicated. With exclusions, order matters and a space after `!` is literal.
   The root `.git` directory is excluded from saves and restores. The job log
-  warns about this. Cache extraction uses the same entry and unpacked-byte
+  warns about this. Restoring a cache cannot write through links into `.git`. Cache
+  archives can preserve links to tools outside the workspace, but extraction
+  cannot write through them. Packing skips FIFOs and logs one warning per
+  affected archive. Cache extraction uses the same entry and unpacked-byte
   limits as artifact downloads.
 - A simple `actions/cache` and a separate restore or save can share an entry.
   After upgrading, the first lookup of an old unversioned Actions entry can
@@ -1809,12 +1824,14 @@ merge-multiple
   artifacts whose names differ only in letter case (for example `dist` and
   `Dist`) map to the same `path/<artifact-name>` directory when
   `merge-multiple: false`, and later downloads overwrite colliding files.
-- Unpacking treats archives as untrusted: SHA-256 digests are verified, symlinks
-  pointing to absolute paths, climbing above the destination directory, or using
-  `..` after a normal path segment (`dir/../..`) fail the step naming the symlink
-  (leading relative `..` stays within the destination, so `node_modules/.bin`,
-  `libfoo.so -> libfoo.so.1`, and macOS frameworks `Versions/Current/X` pass),
-  hard links may target only regular files from the same archive, special files
+- Downloads verify SHA-256 digests and require entry paths to match the
+  declared archive root, including letter case. Directory headers for its
+  ancestors are ignored. Symlink targets are checked within the archive.
+  Absolute targets, leading `..` components that climb above its root and
+  `..` after a normal component fail the step. Relative links such as
+  `node_modules/.bin` entries and `libfoo.so -> libfoo.so.1` are supported.
+  The destination (`into`) does not isolate files from existing workspace links.
+  Hard links may target only regular files from the same archive, special files
   are refused, and hard limits apply (128 artifacts and 200 000 entries per step,
   100 000 entries per archive, unpacked bytes capped by `[ci].archive_max_mb` or
   4 GiB when unlimited).

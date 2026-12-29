@@ -329,8 +329,9 @@ pub(crate) fn read_root(archive: impl Read) -> io::Result<PathBuf> {
 /// Put the files of the artifact in `archive` into the directory `into` of `workspace`,
 /// which is made when it is not there. Existing files under the same names are replaced.
 ///
-/// Enforces entry count and unpacked byte budgets, rejects symlinks escaping the
-/// destination, hard links outside the archive, special files, and path traversal.
+/// Check entry and byte budgets, link targets within the archive and allowed
+/// file types. Links already in the workspace may redirect writes outside `into`
+/// within the workspace.
 pub fn lay_within(
     archive: &Path,
     workspace: &Path,

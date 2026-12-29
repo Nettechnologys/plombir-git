@@ -275,24 +275,6 @@ const ALLOWED_WITHOUT_CONSUMER = new Map([
       'Production must use `assign_job_with_mask_snapshot`, which atomically stores the sealed ' +
       'log mask for the secrets delivered with the claimed job',
   ],
-  [
-    'crates/rg-core/src/ci_cache.rs::publish_from_spool',
-    'the metadata-less spelling kept for cache spool and unconfirmed-commit fixtures. Production ' +
-      'cache publication goes through `publish_from_spool_with_meta`, which stores protocol-12 ' +
-      'scope, path-set version, and literal key metadata',
-  ],
-  [
-    'crates/rg-db/src/ops/ci_retention_ops.rs::replace_cache_entry',
-    'the metadata-less spelling kept for cache race and retention fixtures across rg-db, rg-core, ' +
-      'and rg-http. Production goes through `replace_cache_entry_for_job` / ' +
-      '`replace_cache_entry_with_meta` with protocol-12 scope and key metadata',
-  ],
-  [
-    'crates/rg-runner/src/api.rs::publish_artifact',
-    'the option-less runner API wrapper kept for runner route-coverage and artifact publication ' +
-      'fixtures. Production runner uploads go through `publish_artifact_with_options`, which ' +
-      'carries retention-days and overwrite flags',
-  ],
 ]);
 
 function declarationKey({ name, file }) {

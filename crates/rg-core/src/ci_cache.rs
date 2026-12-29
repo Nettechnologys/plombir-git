@@ -373,6 +373,9 @@ pub async fn publish_cache_for_job(
             && !holds_nothing(existing)
             && has_archive(repo_root, existing).await?
         {
+            if let Some(job) = job {
+                rg_db::ops::ci_retention_ops::check_cache_attempt(db, job).await?;
+            }
             return Ok((existing.clone(), false));
         }
     }

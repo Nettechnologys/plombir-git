@@ -1370,6 +1370,17 @@ fn unpack_archive_from_file(
     Ok(())
 }
 
+fn with_cache_key(request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+    // HTTP trims surrounding whitespace. Literal percent escapes are part of the key.
+    if key.trim() == key && key.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        request.header("x-cache-key", key)
+    } else {
+        request
+            .header("x-cache-key", urlencoding::encode(key).as_ref())
+            .header("x-plombir-git-cache-key-encoded", "1")
+    }
+}
+
 pub async fn restore_cache(
     client: &reqwest::Client,
     server: &str,
@@ -1381,15 +1392,12 @@ pub async fn restore_cache(
 ) -> Result<bool> {
     let job = job.into();
     let job_id = job.id;
-    let response = client
+    let request = client
         .get(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
-        .about(job, token)
-        .header("x-cache-key", urlencoding::encode(key).as_ref())
-        .header("x-plombir-git-cache-key-encoded", "1")
-        .send()
-        .await?;
+        .about(job, token);
+    let response = with_cache_key(request, key).send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
@@ -1870,9 +1878,7 @@ async fn upload_cache_archive(
         .about(job, token)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len);
-    request = request
-        .header("x-cache-key", urlencoding::encode(key).as_ref())
-        .header("x-plombir-git-cache-key-encoded", "1");
+    request = with_cache_key(request, key);
     if let Some(version) = version {
         request = request.header("x-plombir-git-cache-version", version);
     }
@@ -3037,13 +3043,12 @@ mod archive_upload_tests {
                         });
                         break;
                     }
-                    if stream
-                        .write_all(
-                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await
-                        .is_err()
-                    {
+                    let reply: &[u8] = if buf.starts_with(b"GET ") {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    if stream.write_all(reply).await.is_err() {
                         // The client hung up before reading the reply — the
                         // request this server exists to record is already in.
                     }
@@ -3094,6 +3099,60 @@ mod archive_upload_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("half an archive was left behind");
+    }
+
+    #[tokio::test]
+    async fn cache_wire_preserves_plain_keys_and_marks_encoded_ones() {
+        let server = spawn_recording_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("job-7");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("dep"), b"data").unwrap();
+        let client = reqwest::Client::new();
+        for (key, encoded) in [
+            ("build/linux: a+b%20", false),
+            ("ключ", true),
+            (" space ", true),
+        ] {
+            save_cache(
+                &client,
+                &server.url,
+                4,
+                7,
+                "token",
+                key,
+                &["dep".into()],
+                &workspace,
+                of_size(None),
+            )
+            .await
+            .unwrap();
+            let hit = super::restore_cache(&client, &server.url, 4, 7, "token", key, &workspace)
+                .await
+                .unwrap();
+            assert!(!hit);
+            let mut requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            let wire = if encoded {
+                urlencoding::encode(key).into_owned()
+            } else {
+                key.to_string()
+            };
+            for request in requests.drain(..) {
+                assert!(
+                    request
+                        .head
+                        .lines()
+                        .any(|line| line == format!("x-cache-key: {wire}")),
+                    "{}",
+                    request.head
+                );
+                assert_eq!(
+                    request.head.contains("x-plombir-git-cache-key-encoded: 1"),
+                    encoded
+                );
+            }
+        }
     }
 
     /// The archive travels as a length-declared stream off the disk.
