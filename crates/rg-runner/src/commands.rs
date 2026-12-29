@@ -14,8 +14,8 @@ use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact_with_options, register_runner, report_end,
     report_end_before_exit, report_step, restore_cache, save_cache, save_cache_versioned,
-    send_heartbeat, stage_artifact,
-    upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
+    send_heartbeat, stage_artifact, upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd,
+    JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
