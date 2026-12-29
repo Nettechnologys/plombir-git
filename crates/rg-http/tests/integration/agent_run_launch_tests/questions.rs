@@ -940,7 +940,8 @@ async fn an_answer_goes_by_what_there_is_when_its_run_is_written() {
         .await
         .unwrap();
     f.db.execute_unprepared(
-        "CREATE TRIGGER meanwhile AFTER UPDATE ON repositories BEGIN \
+        // Another connection in the pool may still know the dropped name.
+        "CREATE TRIGGER remove_profile AFTER UPDATE ON repositories BEGIN \
          DELETE FROM agent_profiles; END;",
     )
     .await
