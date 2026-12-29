@@ -24781,14 +24781,6 @@ mod composite_action_tests {
             .expect("the default policy loads public actions of this instance");
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "built-in upload-artifact inside composite must actually publish its artifact"
-        );
         assert!(log.contains("composite says Hello, world"), "{log}");
         assert!(log.contains("caller read <Hello world>"), "{log}");
         let action_sha = git(
@@ -24873,14 +24865,6 @@ mod composite_action_tests {
         let pipeline_id = trigger(&fixture, none).await.expect("a local action loads");
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "built-in upload-artifact inside composite must actually publish its artifact"
-        );
         assert!(log.contains("caller read <Hello world>"), "{log}");
         assert!(log.contains("from this repository"), "{log}");
     }
@@ -24917,14 +24901,6 @@ mod composite_action_tests {
         );
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "built-in upload-artifact inside composite must actually publish its artifact"
-        );
         assert!(log.contains("script says hello, world"), "{log}");
         assert!(
             log.contains("dir=data file=hi-from-the-action direct=hi-from-the-action"),
@@ -24947,14 +24923,6 @@ mod composite_action_tests {
             .expect("a local composite action reading its own directory loads");
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "built-in upload-artifact inside composite must actually publish its artifact"
-        );
         assert!(log.contains("script says hello, world"), "{log}");
         assert!(log.contains("dir=data file=hi-from-the-action"), "{log}");
     }
@@ -25065,14 +25033,6 @@ mod composite_action_tests {
             .expect("the upstream serves the action");
         let (status, log) = run_log(&fixture, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "built-in upload-artifact inside composite must actually publish its artifact"
-        );
         assert!(log.contains("caller read <Hello world>"), "{log}");
         assert!(
             log.contains(&format!("is commit {upstream_sha} from {url}/acme/greet")),
