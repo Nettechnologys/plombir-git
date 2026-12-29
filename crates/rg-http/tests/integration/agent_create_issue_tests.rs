@@ -246,17 +246,34 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
-    let milestone =
-        rg_core::issue::service::create_milestone(&db, repo_id, "v1.0".into(), None, None, None)
-            .await
-            .unwrap();
-    let other_milestone = rg_core::issue::service::create_milestone(
+    let now = chrono::Utc::now();
+    let milestone = rg_db::ops::milestone_ops::create(
         &db,
-        other_repo_id,
-        "other-v1".into(),
-        None,
-        None,
-        None,
+        rg_db::entities::milestone::ActiveModel {
+            repo_id: Set(repo_id),
+            title: Set("v1.0".into()),
+            description: Set(None),
+            state: Set("open".into()),
+            due_date: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let other_milestone = rg_db::ops::milestone_ops::create(
+        &db,
+        rg_db::entities::milestone::ActiveModel {
+            repo_id: Set(other_repo_id),
+            title: Set("other-v1".into()),
+            description: Set(None),
+            state: Set("open".into()),
+            due_date: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
