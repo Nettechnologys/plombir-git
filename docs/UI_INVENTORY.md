@@ -19,8 +19,8 @@
 
 | | |
 |---|---|
-| Router routes (with declared `Access`) | 494 |
-| Reachable from the browser | 339 (69%) |
+| Router routes (with declared `Access`) | 497 |
+| Reachable from the browser | 339 (68%) |
 | Layout modules | 3 |
 | Pages | 76 |
 | Interactive controls | 1179 |
@@ -42,8 +42,8 @@
 | `Public` | 25 | 10 | 2 | 0 |
 | `RepoAuthRead` | 24 | 23 | 0 | 1 |
 | `OrgAdmin` | 23 | 18 | 0 | 3 |
+| `Foreign:RUNNER_AUTH_LAYER` | 17 | 0 | 0 | 0 |
 | `Foreign:oci.rs` | 14 | 0 | 0 | 0 |
-| `Foreign:RUNNER_AUTH_LAYER` | 14 | 0 | 0 | 0 |
 | `Foreign:git_http.rs` | 6 | 0 | 0 | 0 |
 | `OrgRead` | 5 | 4 | 0 | 0 |
 | `Foreign:api/lfs_locks.rs` | 4 | 2 | 0 | 0 |
@@ -1692,10 +1692,13 @@ CI runners, and webhooks. A browser test cannot cover these routes.
 | GET | `/api/v1/runners/{id}/jobs/{job_id}/workspace` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | GET | `/api/v1/runners/{id}/jobs/{job_id}/actions/{key}` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | GET | `/api/v1/runners/{id}/jobs/{job_id}/cache` | `Foreign:RUNNER_AUTH_LAYER` | rust+smoke |
+| POST | `/api/v1/runners/{id}/jobs/{job_id}/cache/restore` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | PUT | `/api/v1/runners/{id}/jobs/{job_id}/cache` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | POST | `/api/v1/runners/{id}/jobs/{job_id}/finish` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | PUT | `/api/v1/runners/{id}/jobs/{job_id}/artifacts/staging` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | POST | `/api/v1/runners/{id}/jobs/{job_id}/artifacts` | `Foreign:RUNNER_AUTH_LAYER` | rust |
+| GET | `/api/v1/runners/{id}/jobs/{job_id}/artifacts` | `Foreign:RUNNER_AUTH_LAYER` | rust+smoke |
+| GET | `/api/v1/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}` | `Foreign:RUNNER_AUTH_LAYER` | rust |
 | GET | `/api/v1/artifacts/{id}` | `RepoRead` | rust |
 | GET | `/api/v1/admin/runners/{id}` | `InstanceAdmin` | rust |
 | GET | `/api/v1/admin/users/{id}` | `InstanceAdmin` | rust |

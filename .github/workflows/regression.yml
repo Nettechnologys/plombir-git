@@ -734,6 +734,11 @@ jobs:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
 
+      - name: Prove cache key migration replays and refuses conflicting columns on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib cache_migration_replays_and_rejects_conflicting_columns -- --ignored --nocapture
+
       - name: Prove a tag saved while the tags move is kept on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
@@ -975,6 +980,11 @@ jobs:
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
+
+      - name: Prove cache key migration replays and refuses conflicting columns on MySQL
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib cache_migration_replays_and_rejects_conflicting_columns -- --ignored --nocapture
 
       - name: Prove a tag saved while the tags move is kept on MySQL
         env:
