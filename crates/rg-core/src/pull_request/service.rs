@@ -100,6 +100,46 @@ pub async fn create_pr(
     labels: Option<Vec<String>>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
+    create_pr_with_write_check_hook(
+        db,
+        repo_root,
+        repo_id,
+        author_id,
+        title,
+        body,
+        head_branch,
+        base_branch,
+        head_repo_id,
+        is_draft,
+        milestone_id,
+        labels,
+        delivery_tracker,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_pr_with_write_check_hook<W, WFut>(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    author_id: i64,
+    title: String,
+    body: Option<String>,
+    head_branch: String,
+    base_branch: String,
+    head_repo_id: Option<i64>,
+    is_draft: bool,
+    milestone_id: Option<i64>,
+    labels: Option<Vec<String>>,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    after_write_check: W,
+) -> Result<PullRequest>
+where
+    W: Fn() -> WFut,
+    WFut: std::future::Future<Output = ()>,
+{
     let pools = db.owned();
     let db = pools.read();
     // The two things the caller can get wrong here carry `InvalidRequest`;
@@ -287,8 +327,15 @@ pub async fn create_pr(
             return Err(error);
         }
     };
-    let inserted =
-        insert_with_repo_number_with_labels(db, repo_id, author_id, model, labels.as_deref()).await;
+    let inserted = insert_with_repo_number_with_labels(
+        db,
+        repo_id,
+        author_id,
+        model,
+        labels.as_deref(),
+        after_write_check,
+    )
+    .await;
     drop(base);
     let pr = match inserted {
         Ok(pr) => pr,
@@ -451,19 +498,33 @@ pub(crate) async fn insert_with_repo_number(
     model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
     let author_id = model.author_id.try_as_ref().copied().unwrap_or_default();
-    insert_with_repo_number_with_labels(db, repo_id, author_id, model, None).await
+    insert_with_repo_number_with_labels(db, repo_id, author_id, model, None, || {
+        std::future::ready(())
+    })
+    .await
 }
 
-async fn insert_with_repo_number_with_labels(
+async fn insert_with_repo_number_with_labels<W, WFut>(
     db: &DatabaseConnection,
     repo_id: i64,
     actor_id: i64,
     model: pull_request::ActiveModel,
     label_names: Option<&[String]>,
-) -> Result<PullRequest> {
-    let pr = insert_with_repo_number_gated(db, repo_id, actor_id, model, label_names, |_| {
-        std::future::ready(())
-    })
+    after_write_check: W,
+) -> Result<PullRequest>
+where
+    W: Fn() -> WFut,
+    WFut: std::future::Future<Output = ()>,
+{
+    let pr = insert_with_repo_number_gated_with_write_check(
+        db,
+        repo_id,
+        actor_id,
+        model,
+        label_names,
+        |_| std::future::ready(()),
+        after_write_check,
+    )
     .await?;
     count_opened(&pr);
     Ok(pr)
@@ -516,6 +577,7 @@ pub(crate) fn count_opened(pr: &PullRequest) {
 /// the number has been read but before it is written: production supplies a
 /// ready future, while the regression test can hold two creates on the same
 /// read without depending on scheduler timing.
+#[cfg(test)]
 async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -527,6 +589,34 @@ async fn insert_with_repo_number_gated<F, Fut>(
 where
     F: Fn(usize) -> Fut,
     Fut: std::future::Future<Output = ()>,
+{
+    insert_with_repo_number_gated_with_write_check(
+        db,
+        repo_id,
+        actor_id,
+        model,
+        label_names,
+        after_allocate,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_with_repo_number_gated_with_write_check<F, Fut, W, WFut>(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    actor_id: i64,
+    model: pull_request::ActiveModel,
+    label_names: Option<&[String]>,
+    after_allocate: F,
+    after_write_check: W,
+) -> Result<PullRequest>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    W: Fn() -> WFut,
+    WFut: std::future::Future<Output = ()>,
 {
     let mut budget = rg_db::contention::ContentionBudget::for_request_write();
 
@@ -546,6 +636,7 @@ where
                 label_names,
                 model.clone(),
                 || after_allocate(attempt),
+                &after_write_check,
             )
             .await
         } else {
@@ -646,7 +737,8 @@ where
 /// locking the repository and re-checking write access, holding the milestone,
 /// inserting the row, locking label rows in ascending `id` order, and writing
 /// `pr_labels` commit together or roll back together.
-async fn insert_with_milestone_and_labels<Fut>(
+#[allow(clippy::too_many_arguments)]
+async fn insert_with_milestone_and_labels<Fut, W, WFut>(
     db: &DatabaseConnection,
     repo_id: i64,
     actor_id: i64,
@@ -654,9 +746,12 @@ async fn insert_with_milestone_and_labels<Fut>(
     label_names: Option<&[String]>,
     model: pull_request::ActiveModel,
     after_allocate: impl FnOnce() -> Fut,
+    after_write_check: &W,
 ) -> Result<PullRequest>
 where
     Fut: std::future::Future<Output = ()>,
+    W: Fn() -> WFut,
+    WFut: std::future::Future<Output = ()>,
 {
     let org_id = rg_db::ops::administration_ops::organization_of(db, repo_id).await?;
     let write_reason = if milestone.is_some() {
@@ -670,6 +765,7 @@ where
         .context("db: begin pull request create transaction")?;
     let written = async {
         lock_repo_and_require_write(&txn, repo_id, org_id, actor_id, write_reason).await?;
+        after_write_check().await;
         hold_milestone(&txn, milestone).await?;
         let pr = insert_with_next_number(&txn, repo_id, model, after_allocate).await?;
         if let Some(names) = label_names {
@@ -1185,6 +1281,48 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    update_pr_with_hooks(
+        db,
+        repo_root,
+        repo_id,
+        number,
+        title,
+        body,
+        state,
+        is_draft,
+        milestone_id,
+        labels,
+        actor_id,
+        delivery_tracker,
+        before_write_tx,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_pr_with_hooks<F, Fut, W, WFut>(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    number: i64,
+    title: Option<String>,
+    body: Option<String>,
+    state: Option<String>,
+    is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
+    labels: Option<Vec<String>>,
+    actor_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    before_write_tx: F,
+    after_write_check: W,
+) -> Result<PullRequestUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    W: Fn() -> WFut,
+    WFut: std::future::Future<Output = ()>,
+{
     crate::text_limits::check_optional(
         "title",
         title.as_deref(),
@@ -1283,6 +1421,7 @@ where
 
     let tx_outcome = {
         let mut org_retries = 0u8;
+        let after_write_check = &after_write_check;
         loop {
             let result =
                 rg_db::contention::retry_transaction("update pull request metadata", || {
@@ -1307,6 +1446,7 @@ where
                                     write_reason,
                                 )
                                 .await?;
+                                after_write_check().await;
                             }
                             hold_milestone(&txn, milestone_to_hold).await?;
                             let Some(current) =
@@ -11913,5 +12053,461 @@ mod pr_labels_round1_tests {
         );
         assert!(!label_outcome.closed);
         assert_eq!(label_outcome.draft_changed, None);
+    }
+
+    struct ServerPrFixture {
+        _dir: tempfile::TempDir,
+        repo_root: PathBuf,
+        db: DatabaseConnection,
+        owner: rg_db::entities::user::Model,
+        writer: rg_db::entities::user::Model,
+        repo: repo_entity::Model,
+        bug_id: i64,
+    }
+
+    impl ServerPrFixture {
+        async fn connect() -> Self {
+            let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+                .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+            let db =
+                rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+                    .await
+                    .expect("connect to disposable server database");
+            rg_db::run_migrations(&db).await.expect("run migrations");
+
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let suffix = &suffix[..10];
+            let dir = tempfile::tempdir().expect("tempdir");
+            let repo_root = dir.path().join("repos");
+            std::fs::create_dir_all(&repo_root).unwrap();
+
+            let owner = rg_db::ops::user_ops::create_user(
+                &db,
+                &format!("srv_prl_own_{suffix}"),
+                &format!("srv_prl_own_{suffix}@example.invalid"),
+                "x",
+                "Server PR Labels Owner",
+            )
+            .await
+            .expect("create owner");
+            let writer = rg_db::ops::user_ops::create_user(
+                &db,
+                &format!("srv_prl_wrt_{suffix}"),
+                &format!("srv_prl_wrt_{suffix}@example.invalid"),
+                "x",
+                "Server PR Labels Writer",
+            )
+            .await
+            .expect("create direct write collaborator");
+            let repo = crate::repo::service::create_repo(
+                &db,
+                owner.id,
+                &format!("srv_prl_app_{suffix}"),
+                None,
+                false,
+                &repo_root,
+                None,
+            )
+            .await
+            .expect("create repo");
+            assert_ne!(
+                writer.id, repo.owner_id,
+                "collaborator must not be personal owner so can_write_repo_in executes plain SELECT"
+            );
+            seed_bare_branches(&repo_root.join(format!("{}/{}.git", owner.username, repo.name)));
+
+            let now = Utc::now();
+            rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                repo_collaborator::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    user_id: Set(writer.id),
+                    permission: Set("write".to_string()),
+                    created_at: Set(now),
+                },
+            )
+            .await
+            .expect("grant direct write permission");
+
+            let bug_id = rg_db::ops::label_ops::create(
+                &db,
+                label::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    name: Set("bug".to_string()),
+                    color: Set("#d73a4a".to_string()),
+                    description: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .expect("create bug label")
+            .id;
+
+            Self {
+                _dir: dir,
+                repo_root,
+                db,
+                owner,
+                writer,
+                repo,
+                bug_id,
+            }
+        }
+
+        async fn new_milestone(&self, title: &str) -> i64 {
+            let now = Utc::now();
+            rg_db::ops::milestone_ops::create(
+                &self.db,
+                rg_db::entities::milestone::ActiveModel {
+                    repo_id: Set(self.repo.id),
+                    title: Set(title.to_string()),
+                    state: Set("open".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create milestone")
+            .id
+        }
+
+        fn held_refs(&self) -> String {
+            let bare = self
+                .repo_root
+                .join(format!("{}/{}.git", self.owner.username, self.repo.name));
+            rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run(&["for-each-ref", "refs/plombir"], Some(&bare))
+                .unwrap()
+                .stdout_str()
+                .to_string()
+        }
+    }
+
+    /// Two-step barrier placed immediately after `lock_repo_and_require_write`
+    /// returns (so `can_write_repo_in`'s plain collaborator `SELECT` has
+    /// finished and opened InnoDB's REPEATABLE READ snapshot) and before the
+    /// competitor transaction commits. Zero `sleep`.
+    fn write_check_barrier() -> (
+        impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync
+            + 'static,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let write_check_done = Arc::new(tokio::sync::Notify::new());
+        let allow_proceed = Arc::new(tokio::sync::Notify::new());
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = {
+            let done = Arc::clone(&write_check_done);
+            let proceed = Arc::clone(&allow_proceed);
+            let once = Arc::clone(&once);
+            move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                let done = Arc::clone(&done);
+                let proceed = Arc::clone(&proceed);
+                let once = Arc::clone(&once);
+                Box::pin(async move {
+                    if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        done.notify_one();
+                        proceed.notified().await;
+                    }
+                })
+            }
+        };
+        (hook, write_check_done, allow_proceed)
+    }
+
+    /// Under InnoDB REPEATABLE READ, a direct `write` collaborator's
+    /// `can_write_repo_in` runs a plain `SELECT` on `repo_collaborators` before
+    /// `milestone_ops::hold`. With a true barrier between that `SELECT` and
+    /// the concurrent milestone deletion's `COMMIT`, `hold` must still perform
+    /// a current locking read (not a stale-snapshot `COUNT(*)`) and refuse both
+    /// `create_pr` and `update_pr` with `NotFound` (404).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn server_collaborator_milestone_delete_sees_current_state_after_write_check() {
+        use rg_db::entities::milestone;
+
+        const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        let f = ServerPrFixture::connect().await;
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.writer.id,
+            "Base PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("open base PR as collaborator");
+        let kept_refs = f.held_refs();
+
+        // 1) `create_pr` with milestone as direct `write` collaborator vs delete.
+        let gone_open = f.new_milestone("gone-open").await;
+        let ahead = f.db.begin().await.expect("begin milestone delete");
+        milestone::Entity::delete_by_id(gone_open)
+            .exec(&ahead)
+            .await
+            .expect("delete milestone uncommitted");
+
+        let (hook, write_check_done, allow_proceed) = write_check_barrier();
+        let (db, root, repo_id, writer_id) =
+            (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
+        let opening = tokio::spawn(async move {
+            create_pr_with_write_check_hook(
+                &db,
+                &root,
+                repo_id,
+                writer_id,
+                "Planned open".to_string(),
+                None,
+                "feature2".to_string(),
+                "main".to_string(),
+                None,
+                false,
+                Some(gone_open),
+                None,
+                None,
+                hook,
+            )
+            .await
+        });
+
+        tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
+            .await
+            .expect("create_pr must finish collaborator write check before delete commits");
+        ahead.commit().await.expect("commit milestone deletion");
+        allow_proceed.notify_one();
+
+        let refused_open = opening
+            .await
+            .expect("join create_pr")
+            .expect_err("create_pr must refuse deleted milestone");
+        assert!(
+            refused_open.is::<crate::error::NotFound>(),
+            "create_pr expected NotFound (404), got {refused_open:#}"
+        );
+        assert!(
+            pull_request_ops::find_by_repo_and_number(&f.db, f.repo.id, pr.number + 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "refused create_pr must leave no PR row"
+        );
+        assert_eq!(
+            f.held_refs(),
+            kept_refs,
+            "refused create_pr must leave no held ref"
+        );
+
+        // 2) `update_pr` with milestone as direct `write` collaborator vs delete.
+        let gone_put = f.new_milestone("gone-put").await;
+        let ahead = f.db.begin().await.expect("begin milestone delete");
+        milestone::Entity::delete_by_id(gone_put)
+            .exec(&ahead)
+            .await
+            .expect("delete milestone uncommitted");
+
+        let (hook, write_check_done, allow_proceed) = write_check_barrier();
+        let (db, root, repo_id, writer_id) =
+            (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
+        let putting = tokio::spawn(async move {
+            update_pr_with_hooks(
+                &db,
+                &root,
+                repo_id,
+                pr.number,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(gone_put)),
+                None,
+                writer_id,
+                None,
+                || std::future::ready(()),
+                hook,
+            )
+            .await
+        });
+
+        tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
+            .await
+            .expect("update_pr must finish collaborator write check before delete commits");
+        ahead.commit().await.expect("commit milestone deletion");
+        allow_proceed.notify_one();
+
+        let refused_put = putting
+            .await
+            .expect("join update_pr")
+            .expect_err("update_pr must refuse deleted milestone");
+        assert!(
+            refused_put.is::<crate::error::NotFound>(),
+            "update_pr expected NotFound (404), got {refused_put:#}"
+        );
+        let reloaded = pull_request_ops::find_by_id(&f.db, pr.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.milestone_id, None,
+            "PR must not point to deleted milestone"
+        );
+    }
+
+    /// Under InnoDB REPEATABLE READ, a direct `write` collaborator's
+    /// `can_write_repo_in` runs a plain `SELECT` on `repo_collaborators` before
+    /// `pr_label_ops::get_label_ids_for_update`. With a true barrier between
+    /// that `SELECT` and the competitor's `COMMIT`, `update_pr` must still read
+    /// the current `pr_labels` rows for both interleavings:
+    ///   (a) competitor adds `bug` -> `added_label_ids` is empty;
+    ///   (b) competitor removes `bug` -> `added_label_ids == [bug_id]`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+    async fn server_collaborator_pr_labels_diff_sees_current_state_after_write_check() {
+        const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        let f = ServerPrFixture::connect().await;
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.writer.id,
+            "Labels PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("open PR as collaborator");
+
+        // Interleaving (a): PR starts without `bug`. Competitor locks PR row
+        // and adds `bug` (uncommitted). Collaborator finishes `can_write_repo_in`
+        // (opening its snapshot), barrier holds collaborator until competitor
+        // commits `bug`, then collaborator sets milestone + `["bug"]`.
+        let ms_a = f.new_milestone("ms-a").await;
+        let tx_a = f.db.begin().await.expect("begin tx_a");
+        tx_a.execute_unprepared(&format!(
+            "UPDATE pull_requests SET title = 'A adds bug' WHERE id = {}",
+            pr.id
+        ))
+        .await
+        .expect("lock PR row in tx_a");
+        pr_label_ops::set_labels(&tx_a, pr.id, vec![f.bug_id])
+            .await
+            .expect("tx_a attaches bug");
+
+        let (hook, write_check_done, allow_proceed) = write_check_barrier();
+        let (db, root, repo_id, writer_id) =
+            (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
+        let task_b = tokio::spawn(async move {
+            update_pr_with_hooks(
+                &db,
+                &root,
+                repo_id,
+                pr.number,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(ms_a)),
+                Some(vec!["bug".to_string()]),
+                writer_id,
+                None,
+                || std::future::ready(()),
+                hook,
+            )
+            .await
+        });
+
+        tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
+            .await
+            .expect("interleaving (a): collaborator must finish write check before tx_a commits");
+        tx_a.commit().await.expect("commit tx_a");
+        allow_proceed.notify_one();
+
+        let outcome_b = task_b
+            .await
+            .expect("join interleaving (a)")
+            .expect("interleaving (a) succeeds");
+        assert!(
+            outcome_b.added_label_ids.is_empty(),
+            "interleaving (a): collaborator must see bug added by tx_a and report no new labels, got {:?}",
+            outcome_b.added_label_ids
+        );
+
+        // Interleaving (b): PR currently has `bug`. Competitor locks PR row and
+        // removes `bug` (uncommitted). Collaborator finishes `can_write_repo_in`
+        // (opening its snapshot while `bug` is still present), barrier holds
+        // collaborator until competitor commits removal, then collaborator sets
+        // milestone + `["bug"]`.
+        let ms_b = f.new_milestone("ms-b").await;
+        let tx_a2 = f.db.begin().await.expect("begin tx_a2");
+        tx_a2
+            .execute_unprepared(&format!(
+                "UPDATE pull_requests SET title = 'A removes bug' WHERE id = {}",
+                pr.id
+            ))
+            .await
+            .expect("lock PR row in tx_a2");
+        pr_label_ops::set_labels(&tx_a2, pr.id, vec![])
+            .await
+            .expect("tx_a2 clears bug");
+
+        let (hook, write_check_done, allow_proceed) = write_check_barrier();
+        let (db, root, repo_id, writer_id) =
+            (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
+        let task_b2 = tokio::spawn(async move {
+            update_pr_with_hooks(
+                &db,
+                &root,
+                repo_id,
+                pr.number,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(ms_b)),
+                Some(vec!["bug".to_string()]),
+                writer_id,
+                None,
+                || std::future::ready(()),
+                hook,
+            )
+            .await
+        });
+
+        tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
+            .await
+            .expect("interleaving (b): collaborator must finish write check before tx_a2 commits");
+        tx_a2.commit().await.expect("commit tx_a2");
+        allow_proceed.notify_one();
+
+        let outcome_b2 = task_b2
+            .await
+            .expect("join interleaving (b)")
+            .expect("interleaving (b) succeeds");
+        assert_eq!(
+            outcome_b2.added_label_ids,
+            vec![f.bug_id],
+            "interleaving (b): collaborator must see bug removed by tx_a2 and report bug as newly added"
+        );
     }
 }

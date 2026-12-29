@@ -10111,6 +10111,29 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
         .await
         .expect("create the repository")
         .id;
+    let writer_name = format!("planwrt{}", &suffix[..10]);
+    let writer = rg_db::ops::user_ops::create_user(
+        &db,
+        &writer_name,
+        &format!("{writer_name}@example.invalid"),
+        "unused",
+        "Milestones Collaborator",
+    )
+    .await
+    .expect("create direct write collaborator")
+    .id;
+    rg_db::ops::repo_collaborator_ops::create(
+        &db,
+        rg_db::entities::repo_collaborator::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(repo),
+            user_id: Set(writer),
+            permission: Set("write".to_string()),
+            created_at: Set(chrono::Utc::now()),
+        },
+    )
+    .await
+    .expect("grant direct write permission");
     let dir = tempfile::tempdir().expect("repository root");
     bare_repository_with_a_feature_branch(dir.path(), &username, "planned");
     let root = dir.path().to_path_buf();
@@ -10150,7 +10173,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 &db,
                 &root,
                 repo,
-                owner,
+                writer,
                 "Planned".to_string(),
                 None,
                 "feature".to_string(),
@@ -10178,7 +10201,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
                 Some(Some(milestone)),
                 None,
-                owner,
+                writer,
                 None,
             )
             .await
@@ -10324,9 +10347,39 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
             .expect("clear PR labels");
         let ms_a = new_milestone().await;
 
-        // Interleaving (a): A holds PR row and inserts `bug` (uncommitted). B runs
-        // `lock_repository` + `can_write_repo_in` (starts REPEATABLE READ snapshot) +
-        // `hold_milestone(ms_a)` (plain COUNT), then blocks on PR row lock.
+        let wait_milestone_locked = |milestone_id: i64| {
+            let db = db.clone();
+            async move {
+                use sea_orm::sea_query::{LockBehavior, LockType};
+                use sea_orm::QuerySelect;
+
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    let probe = db.begin().await.expect("begin NOWAIT probe");
+                    let locked = milestone::Entity::find_by_id(milestone_id)
+                        .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+                        .one(&probe)
+                        .await;
+                    if let Err(err) = probe.rollback().await {
+                        let _ = err;
+                    }
+                    if locked.is_err() {
+                        return;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for collaborator to acquire milestone {milestone_id}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
+        // Interleaving (a): A holds PR row and inserts `bug` (uncommitted).
+        // Collaborator B runs `can_write_repo_in` (plain SELECT opening
+        // REPEATABLE READ snapshot) + `hold_milestone(ms_a)` (locks ms_a), then
+        // blocks on PR row lock. Probing `ms_a` with NOWAIT proves both completed
+        // before `tx_a.commit()` with zero `sleep`.
         let tx_a = db.begin().await.expect("begin tx_a");
         tx_a.execute_unprepared(&format!(
             "UPDATE pull_requests SET title = 'A adds bug' WHERE id = {}",
@@ -10351,12 +10404,12 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
                 Some(Some(ms_a)),
                 Some(vec!["bug".to_string()]),
-                owner,
+                writer,
                 None,
             )
             .await
         });
-        tokio::time::sleep(SETTLED).await;
+        wait_milestone_locked(ms_a).await;
         assert!(
             !task_b.is_finished(),
             "B must block on PR row lock held by A"
@@ -10370,7 +10423,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
         );
 
         // Interleaving (b): PR currently has `bug`. A holds PR row and removes `bug`
-        // (uncommitted). B sets milestone `ms_b` + `labels = ["bug"]`.
+        // (uncommitted). Collaborator B sets milestone `ms_b` + `labels = ["bug"]`.
         let ms_b = new_milestone().await;
         let tx_a2 = db.begin().await.expect("begin tx_a2");
         tx_a2
@@ -10397,12 +10450,12 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
                 Some(Some(ms_b)),
                 Some(vec!["bug".to_string()]),
-                owner,
+                writer,
                 None,
             )
             .await
         });
-        tokio::time::sleep(SETTLED).await;
+        wait_milestone_locked(ms_b).await;
         assert!(
             !task_b2.is_finished(),
             "B2 must block on PR row lock held by A2"
