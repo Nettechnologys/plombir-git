@@ -8715,8 +8715,12 @@ async fn external_runner_single_actions_upload_fails_on_storage_error_while_nati
 
         // Sabotage the deletion recovery journal so artifact publication fails
         // with a storage error on the server.
+        let journal = repo_root.join("_deleted/journal");
+        if journal.is_dir() {
+            std::fs::remove_dir_all(&journal).unwrap();
+        }
         std::fs::create_dir_all(repo_root.join("_deleted")).unwrap();
-        std::fs::write(repo_root.join("_deleted/journal"), b"not a directory").unwrap();
+        std::fs::write(&journal, b"not a directory").unwrap();
 
         let (registered, runner_token) = rg_db::ops::runner_ops::register_runner(
             &db,

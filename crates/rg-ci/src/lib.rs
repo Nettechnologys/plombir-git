@@ -15854,7 +15854,7 @@ mod artifact_publication_tests {
         let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
         // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
         let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
-        std::fs::remove_file(repo_path.join(".gitea/workflows/ci.yml")).unwrap();
+        std::fs::remove_file(repo_path.join(".gitea/workflows/build.yml")).unwrap();
         std::fs::write(repo_path.join(".plombir-git-ci.yml"), native_cfg).unwrap();
         let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
         for args in [
@@ -17819,7 +17819,7 @@ jobs:
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default();
-                        let mut rendered = raw_name;
+                        let mut rendered = raw_name.replace("${CI_REF_NAME}", "main");
                         for (k, v) in vars {
                             rendered = rendered.replace(&format!("${{{{ env.{k} }}}}"), &v);
                         }
@@ -18535,15 +18535,12 @@ jobs:
             serde_json::json!(["a/${LABEL}"])
         );
         // H3: `upload-artifact` appears before `run:`, so it runs in-step as
-        // `BuiltIn::Upload`; its paths still stay unsealed (no shell expands them).
-        let upload_paths = if jobs[0].artifacts.is_some() {
-            json(&jobs[0].artifacts)["paths"].clone()
-        } else {
-            json(&jobs[0].job_context)["actions"][0]["does"]["upload"]["paths"].clone()
-        };
+        // `BuiltIn::Upload`, which the runner fills in — therefore `vars.TITLE`
+        // is sealed (`${PLOMBIR_GIT_DOLLAR}{LABEL}`) and `env.JOB` stays an
+        // expression for the runner to read.
         assert_eq!(
-            upload_paths,
-            serde_json::json!(["a/${LABEL}", "b/${LABEL}"])
+            json(&jobs[0].job_context)["actions"][0]["does"]["upload"]["paths"],
+            serde_json::json!([format!("a/{sealed}"), "b/${{ env.JOB }}"])
         );
         assert_eq!(jobs[0].display_name.as_deref(), Some("of ${LABEL}"));
         assert_eq!(json(&jobs[0].steps)[0]["run"], "echo '${LABEL}'");

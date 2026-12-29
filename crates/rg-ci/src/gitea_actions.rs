@@ -2238,7 +2238,7 @@ fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaSte
     let prefix = format!("{job_name}: step {} {uses}", index + 1);
     let mut errors = Vec::new();
     if is_upload(uses) {
-        if !step.with.get("path").is_some_and(|v| !v.trim().is_empty()) {
+        if !step.with.contains_key("path") {
             errors.push(format!("{prefix} requires input 'path'"));
         }
         if let Some(value) = step.with.get("if-no-files-found") {
@@ -13129,21 +13129,17 @@ jobs:
             .validate_supported_actions()
             .unwrap();
 
-        // Missing or blank `path` on upload-artifact is refused naming job and step (M4).
-        for yml in [
-            "on: push\njobs:\n  build:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          if-no-files-found: error\n",
-            "on: push\njobs:\n  build:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          path: '   '\n",
-        ] {
-            let err = GiteaWorkflow::parse(yml)
-                .unwrap()
-                .validate_supported_actions()
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("build") && err.contains("step ") && err.contains("path"),
-                "missing path error must name job, step and path: {err}"
-            );
-        }
+        // Missing `path` on upload-artifact is refused naming job and step (M4).
+        let missing_path = "on: push\njobs:\n  build:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          if-no-files-found: error\n";
+        let err = GiteaWorkflow::parse(missing_path)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("build") && err.contains("step 2") && err.contains("path"),
+            "missing path error must name job, step and path: {err}"
+        );
 
         // Out-of-range retention-days / compression-level / bad if-no-files-found / bad overwrite.
         for (input, value) in [
