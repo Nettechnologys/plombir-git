@@ -4969,6 +4969,7 @@ impl GiteaWorkflow {
                 variables: job_vars,
                 cache,
                 artifacts,
+                artifact_upload,
                 variant_actions,
                 decided_actions,
                 steps,
@@ -5110,6 +5111,7 @@ impl GiteaWorkflow {
                         .unwrap_or_else(|| ActionTemplate::literal(name.clone()))
                 }),
                 allow_failure: continue_on_error_template,
+                artifact_upload,
                 empty_vars: job.empty_vars.clone(),
                 variant_actions,
                 decided_actions,
@@ -5317,6 +5319,7 @@ impl GiteaWorkflow {
         let mut job_vars: HashMap<String, String> = HashMap::new();
         let mut cache = None;
         let mut artifacts = None;
+        let mut artifact_upload = None;
         let mut variant_actions = Vec::<VariantAction>::new();
         let mut decided_actions = Vec::<DecidedAction>::new();
         let mut steps = Vec::new();
@@ -5405,9 +5408,10 @@ impl GiteaWorkflow {
                 }
             })
         };
-        // H3: an upload that still has executable steps after it must run in
-        // place so later edits, deletions or failures cannot change what it
-        // captures. A simple trailing upload stays on protocol 10.
+        // H3 / M3: an upload that still has executable steps after it (including
+        // expanded JS actions) must run in place so later edits, deletions or
+        // failures cannot change what it captures. A simple trailing upload
+        // stays on protocol 10.
         let has_step_after_upload = job
             .steps
             .iter()
@@ -5415,6 +5419,7 @@ impl GiteaWorkflow {
             .is_some_and(|idx| {
                 job.steps[idx + 1..].iter().any(|later| {
                     later.run.is_some()
+                        || later.action.is_some()
                         || later
                             .uses
                             .as_deref()
@@ -5436,11 +5441,11 @@ impl GiteaWorkflow {
                 .get("overwrite")
                 .and_then(|v| parse_bool_action_input("overwrite", v).ok())
                 .unwrap_or(false);
-            let include_hidden = step
-                .with
-                .get("include-hidden-files")
-                .and_then(|v| parse_bool_action_input("include-hidden-files", v).ok())
-                .unwrap_or(false);
+            // Round 3 H3: explicit `include-hidden-files: false` OR `true`
+            // requires protocol 11 so an older runner never silently disobeys
+            // the explicit input. When omitted, a simple trailing upload may
+            // still go to protocol-10 runners (with a log notice).
+            let explicit_include_hidden = step.with.contains_key("include-hidden-files");
             let runs_after_fail = step
                 .condition
                 .as_deref()
@@ -5456,7 +5461,7 @@ impl GiteaWorkflow {
             if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
                 || retention.is_some()
                 || overwrite
-                || include_hidden
+                || explicit_include_hidden
                 || runs_after_fail
                 || reads_artifact_id
                 || non_legacy_name
@@ -5700,30 +5705,30 @@ impl GiteaWorkflow {
                             name: Some(name),
                             paths,
                         };
+                        let upload_opts = UploadActionOptions {
+                            if_no_files_found: step
+                                .with
+                                .get("if-no-files-found")
+                                .and_then(|v| parse_if_no_files_found(v).ok())
+                                .unwrap_or_default(),
+                            retention_days: step
+                                .with
+                                .get("retention-days")
+                                .and_then(|v| parse_retention_days(v).ok().flatten()),
+                            overwrite: step
+                                .with
+                                .get("overwrite")
+                                .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                                .unwrap_or(false),
+                            include_hidden_files: step
+                                .with
+                                .get("include-hidden-files")
+                                .and_then(|v| {
+                                    parse_bool_action_input("include-hidden-files", v).ok()
+                                })
+                                .unwrap_or(false),
+                        };
                         if use_protocol_11_artifacts {
-                            let upload_opts = UploadActionOptions {
-                                if_no_files_found: step
-                                    .with
-                                    .get("if-no-files-found")
-                                    .and_then(|v| parse_if_no_files_found(v).ok())
-                                    .unwrap_or_default(),
-                                retention_days: step
-                                    .with
-                                    .get("retention-days")
-                                    .and_then(|v| parse_retention_days(v).ok().flatten()),
-                                overwrite: step
-                                    .with
-                                    .get("overwrite")
-                                    .and_then(|v| parse_bool_action_input("overwrite", v).ok())
-                                    .unwrap_or(false),
-                                include_hidden_files: step
-                                    .with
-                                    .get("include-hidden-files")
-                                    .and_then(|v| {
-                                        parse_bool_action_input("include-hidden-files", v).ok()
-                                    })
-                                    .unwrap_or(false),
-                            };
                             if let Some(action) = of_a_variant {
                                 let (published, artifact_name, artifact_paths) =
                                     split_artifacts(published);
@@ -5738,6 +5743,7 @@ impl GiteaWorkflow {
                         } else if let Some(action) = of_a_variant {
                             let (published, artifact_name, artifact_paths) =
                                 split_artifacts(published);
+                            artifact_upload = Some(upload_opts);
                             variant_actions.push(VariantAction {
                                 artifacts: Some(published),
                                 artifact_name,
@@ -5745,6 +5751,7 @@ impl GiteaWorkflow {
                                 ..action
                             });
                         } else {
+                            artifact_upload = Some(upload_opts);
                             artifacts = Some(published);
                         }
                     } else {
@@ -5897,6 +5904,7 @@ impl GiteaWorkflow {
             variables: job_vars,
             cache,
             artifacts,
+            artifact_upload,
             variant_actions,
             // A cache without an `id:` counts too: it may be the job's.
             decided_actions: if job.steps.iter().any(|step| step.id.is_some()) {
@@ -5959,6 +5967,7 @@ struct JobTranslation {
     variables: HashMap<String, String>,
     cache: Option<CacheConfig>,
     artifacts: Option<ArtifactsConfig>,
+    artifact_upload: Option<UploadActionOptions>,
     /// The caches and the artifact only some of the job's variants take.
     variant_actions: Vec<VariantAction>,
     /// The rest of its built-in actions.
@@ -9672,7 +9681,7 @@ mod tests {
         }
     }
 
-    fn test_context() -> WorkflowContext {
+    pub(super) fn test_context() -> WorkflowContext {
         WorkflowContext {
             ref_name: "refs/heads/main".into(),
             sha: "abc123".into(),
@@ -13564,6 +13573,48 @@ jobs:
         assert_eq!(
             strip_github_workspace_prefix(r"${{ github.workspace }}/a\ b"),
             r"a\ b"
+        );
+
+        // Round 3 M3: a single upload-artifact followed by an expanded JS action
+        // step (`run: None, uses: None, action: Some(...)`) promotes to protocol 11.
+        let mut wf = GiteaWorkflow::parse(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p dist && echo ok > dist/a.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: dist\n          path: dist/\n",
+        )
+        .unwrap();
+        wf.jobs.get_mut("build").unwrap().steps.push(GiteaStep {
+            name: Some("Post JS action".to_owned()),
+            id: None,
+            uses: None,
+            with: HashMap::new(),
+            run: None,
+            shell: None,
+            env: HashMap::new(),
+            working_directory: None,
+            condition: None,
+            continue_on_error: None,
+            timeout_minutes: None,
+            action: Some(rg_process::ci_steps::ActionStep {
+                files: rg_process::ci_steps::ActionFiles::Workspace {
+                    path: ".github/actions/post".to_owned(),
+                },
+                repository: String::new(),
+                git_ref: String::new(),
+                using: "node20".to_owned(),
+                entry: "post.js".to_owned(),
+                state: "s1".to_owned(),
+            }),
+            granted_secrets: None,
+        });
+        let ci = wf.ci_config(&tests::test_context()).unwrap();
+        let build_job = ci.jobs.get("build").unwrap();
+        assert!(
+            build_job.artifacts.is_none(),
+            "M3: upload before expanded JS action must not stay as end-of-job row artifact"
+        );
+        let actions = &build_job.action_templates.as_ref().unwrap().variant_actions;
+        assert!(
+            actions.iter().any(|a| a.upload.is_some()),
+            "M3: upload before expanded JS action must promote to protocol-11 BuiltIn::Upload"
         );
     }
 }

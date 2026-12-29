@@ -174,6 +174,7 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
 struct ServerArtifacts<'a> {
     runner: &'a PipelineRunner,
     job_id: i64,
+    attempt: i64,
 }
 
 impl rg_process::ci_steps::BuiltInArtifacts for ServerArtifacts<'_> {
@@ -183,7 +184,7 @@ impl rg_process::ci_steps::BuiltInArtifacts for ServerArtifacts<'_> {
     ) -> rg_process::ci_steps::ArtifactAnswer<'a, rg_process::ci_steps::Uploaded> {
         Box::pin(async move {
             self.runner
-                .publish_step_artifact(self.job_id, request)
+                .publish_step_artifact(self.job_id, self.attempt, request)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -982,11 +983,14 @@ impl PipelineRunner {
             return;
         }
         match pipeline_ops::hand_back_active_job(&self.db_write, job.id).await {
-            Ok(HandBack::Queued) => tracing::info!(
-                job_id = job.id,
-                pipeline_id = self.pipeline_id,
-                "server is stopping — interrupted CI job handed back as pending"
-            ),
+            Ok(HandBack::Queued) => {
+                self.purge_expired_artifacts(job.id).await;
+                tracing::info!(
+                    job_id = job.id,
+                    pipeline_id = self.pipeline_id,
+                    "server is stopping — interrupted CI job handed back as pending"
+                );
+            }
             Ok(HandBack::Ended(ended)) => {
                 tracing::info!(
                     job_id = job.id,
@@ -1416,6 +1420,7 @@ impl PipelineRunner {
                 match handed_back {
                     // How this attempt ended. The job is to have another one.
                     HandBack::Queued => {
+                        self.purge_expired_artifacts(job.id).await;
                         rg_core::metrics_hook::record_ci_job_finished("timeout", None);
                     }
                     HandBack::Ended(ended) => self.announce_ended_job(&ended).await,
@@ -2563,19 +2568,25 @@ impl PipelineRunner {
         let (live, receiver) = rg_process::live_log::LiveOutput::channel();
         let printed = live.printed();
         let live_mask = rg_core::auth::log_mask::LogMask::new(&secret_values);
+        let job_attempt = pipeline_ops::attempt_of_job(&self.db_write, job_id).await?;
         let mut live_log = EmbeddedLiveLog {
             db: &self.db_write,
             job_id,
-            attempt: pipeline_ops::attempt_of_job(&self.db_write, job_id).await?,
+            attempt: job_attempt,
             next: 0,
             notifier: self.notifications.notifier.as_deref(),
         };
+        // Round 3 M4: retire any expired artifacts from an earlier interrupted
+        // attempt of this job immediately so `[limits].repo_quota_mb` is freed
+        // before steps start; failures only warn and never block startup.
+        self.purge_expired_artifacts(job_id).await;
         // Each of them on the heap: they are large, and the futures around them
         // would each hold one on the stack of the thread that polls them.
         let run = async {
             if let Some(steps) = &steps {
                 Box::pin(self.run_job_steps(
                     job_id,
+                    job_attempt,
                     steps,
                     &job_context,
                     image,
@@ -2736,7 +2747,10 @@ impl PipelineRunner {
                     return Ok(None);
                 };
                 let published = match packed {
-                    Ok(Ok(packed)) => self.store_artifact(job_id, &name, &packed.0).await,
+                    Ok(Ok(packed)) => {
+                        self.store_artifact(job_id, Some(job_attempt), &name, &packed.0)
+                            .await
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(late) => Err(late.into()),
                 };
@@ -2937,6 +2951,7 @@ impl PipelineRunner {
     async fn run_job_steps(
         &self,
         job_id: i64,
+        attempt: i64,
         steps: &[rg_process::ci_steps::StepSpec],
         job_context: &rg_process::ci_steps::JobContext,
         image: Option<&str>,
@@ -2966,6 +2981,7 @@ impl PipelineRunner {
                 "failed to reset the job's steps; the job page may show the previous run's"
             );
         }
+        self.purge_expired_artifacts(job_id).await;
         let container_name = self.job_container_name(job_id);
         let image = image.map(|image| rg_process::ci_steps::StepsImage {
             program: self.docker_program.as_os_str(),
@@ -3001,6 +3017,7 @@ impl PipelineRunner {
         let artifacts = ServerArtifacts {
             runner: self,
             job_id,
+            attempt,
         };
         let tool_cache = rg_core::ci::tool_caches::of_pipeline(
             &self.db,
@@ -3623,6 +3640,17 @@ impl PipelineRunner {
         &self.storage_root
     }
 
+    async fn purge_expired_artifacts(&self, job_id: i64) {
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        rg_core::artifact::purge_expired_job_artifacts(
+            &self.db_write,
+            &storage,
+            self.storage_root(),
+            job_id,
+        )
+        .await;
+    }
+
     /// Restore `key` from this pipeline's ref, or else from the default
     /// branch — never from another branch (card_b7a25458b98b). Whether either
     /// had one.
@@ -3975,6 +4003,7 @@ impl PipelineRunner {
     async fn publish_step_artifact(
         &self,
         job_id: i64,
+        attempt: i64,
         request: rg_process::ci_steps::UploadRequest<'_>,
     ) -> Result<rg_process::ci_steps::Uploaded> {
         match pipeline_ops::touch_running_job(&self.db_write, job_id).await? {
@@ -4049,11 +4078,12 @@ impl PipelineRunner {
         let expires_at = Some(rg_db::ops::ci_retention_ops::expires_after(effective_days));
 
         let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        let created = rg_core::artifact::publish_from_file(
+        let created = rg_core::artifact::publish_from_file_for_running_job(
             &self.db,
             &storage,
             self.repo_id,
             job_id,
+            attempt,
             request.name,
             &packed.0,
             size,
@@ -4211,6 +4241,7 @@ impl PipelineRunner {
     async fn store_artifact(
         &self,
         job_id: i64,
+        attempt: Option<i64>,
         name: &str,
         archive: &std::path::Path,
     ) -> Result<Option<String>> {
@@ -4234,19 +4265,39 @@ impl PipelineRunner {
             policy?.artifact_retention_days,
         ));
         let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        let created = rg_core::artifact::publish_from_file(
-            &self.db,
-            &storage,
-            self.repo_id,
-            job_id,
-            name,
-            archive,
-            size,
-            Some(sha256),
-            expires_at,
-            &self.storage_limits,
-        )
-        .await?;
+        let created = match attempt {
+            Some(attempt) => {
+                rg_core::artifact::publish_from_file_for_running_job(
+                    &self.db,
+                    &storage,
+                    self.repo_id,
+                    job_id,
+                    attempt,
+                    name,
+                    archive,
+                    size,
+                    Some(sha256),
+                    expires_at,
+                    &self.storage_limits,
+                )
+                .await?
+            }
+            None => {
+                rg_core::artifact::publish_from_file(
+                    &self.db,
+                    &storage,
+                    self.repo_id,
+                    job_id,
+                    name,
+                    archive,
+                    size,
+                    Some(sha256),
+                    expires_at,
+                    &self.storage_limits,
+                )
+                .await?
+            }
+        };
         // M5 & Round 2 6a: warn on legacy end-of-job uploads too when an
         // artifact with the same name was already published in this pipeline.
         let warning = rg_db::ops::artifact_ops::existing_job_with_artifact_name(
@@ -6171,6 +6222,7 @@ mod tests {
         let result = runner
             .run_job_steps(
                 runner.pipeline_id,
+                1,
                 &steps,
                 &rg_process::ci_steps::JobContext::default(),
                 None,
@@ -8472,7 +8524,7 @@ esac
 
         async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
             let packed = self.pack_artifact(job_id, name, paths, true).await?;
-            self.store_artifact(job_id, name, &packed.0)
+            self.store_artifact(job_id, None, name, &packed.0)
                 .await
                 .map(|_| ())
         }
@@ -8766,6 +8818,54 @@ esac
             .trim()
             .to_owned();
         (db, repo, repo_path, commit_sha, user.id)
+    }
+
+    #[tokio::test]
+    async fn embedded_hand_back_frees_artifact_quota_before_another_attempt() {
+        for recovering in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), "freequota", "echo ok", None, 60).await;
+            assert!(pipeline_ops::start_job_if_active(&db, job.id, None)
+                .await
+                .unwrap());
+            let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            let root = runner.storage_root().join("_artifacts");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("old.tar");
+            std::fs::write(&path, b"old").unwrap();
+            rg_db::ops::artifact_ops::create_artifact(
+                &db,
+                job.id,
+                "old",
+                path.to_str().unwrap(),
+                3,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if recovering {
+                assert!(runner.take_back_interrupted_jobs().await.unwrap());
+            } else {
+                runner.hand_job_back(&job).await;
+            }
+            assert_eq!(
+                pipeline_ops::get_job(&db, job.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+            assert_eq!(
+                rg_db::ops::artifact_ops::repo_usage(&db, runner.repo_id)
+                    .await
+                    .unwrap(),
+                (0, 0)
+            );
+            assert!(!path.exists());
+        }
     }
 
     /// A one-job pipeline plus the embedded runner that will execute it.

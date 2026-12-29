@@ -54,6 +54,9 @@ pub enum Kept {
     Nothing,
     /// Directories, and no file in them.
     NoFile,
+    /// Existing files or directories matched, but all were hidden (starting
+    /// with `.`) and skipped because `include-hidden-files` is `false`.
+    SkippedHidden,
     Files,
 }
 
@@ -69,6 +72,10 @@ impl Kept {
             )),
             Self::NoFile => Some(format!(
                 "there is no file in the declared artifact paths: {paths}"
+            )),
+            Self::SkippedHidden => Some(format!(
+                "only hidden files or directories matched the declared artifact paths \
+                 (set `include-hidden-files: true` to include them): {paths}"
             )),
             Self::Files => None,
         }
@@ -104,6 +111,7 @@ pub struct WorkspaceArchive<W: Write> {
     declared: std::collections::HashMap<PathBuf, bool>,
     include_hidden: bool,
     has_files: bool,
+    skipped_hidden: bool,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -137,6 +145,7 @@ impl<W: Write> WorkspaceArchive<W> {
             declared: std::collections::HashMap::new(),
             include_hidden: true,
             has_files: false,
+            skipped_hidden: false,
         })
     }
 
@@ -197,10 +206,11 @@ impl<W: Write> WorkspaceArchive<W> {
         } else {
             found = self.append_selected(selection)?;
         }
-        Ok(match (found, self.has_files) {
-            (_, true) => Kept::Files,
-            (true, false) => Kept::NoFile,
-            (false, false) => Kept::Nothing,
+        Ok(match (found, self.has_files, self.skipped_hidden) {
+            (_, true, _) => Kept::Files,
+            (_, false, true) => Kept::SkippedHidden,
+            (true, false, false) => Kept::NoFile,
+            (false, false, false) => Kept::Nothing,
         })
     }
 
@@ -267,7 +277,28 @@ impl<W: Write> WorkspaceArchive<W> {
         sifting: Option<Sifting<'_>>,
     ) -> io::Result<bool> {
         if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
-            return Ok(false);
+            match self.root.find(relative, &names_of(&self.workspace)) {
+                Ok(held::Found::Directory(_) | held::Found::File(_)) => {
+                    self.skipped_hidden = true;
+                    return Ok(false);
+                }
+                Ok(held::Found::Other) | Err(held::NotFound::Absent) => return Ok(false),
+                Err(held::NotFound::Outside(target)) => {
+                    return Err(escapes_workspace(
+                        relative,
+                        &format!("a symlink resolves it to `{}`", target.display()),
+                    ));
+                }
+                Err(held::NotFound::Error(error)) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "failed to resolve the declared path `{}`: {error}",
+                            relative.display()
+                        ),
+                    ));
+                }
+            }
         }
         if self.is_added(relative) {
             return Ok(false);
@@ -368,9 +399,6 @@ impl<W: Write> WorkspaceArchive<W> {
         }
         for name in directory.names().map_err(|error| failed(path, error))? {
             self.builder.get_ref().stop.check()?;
-            if !self.include_hidden && crate::kept_paths::is_hidden_name(&name) {
-                continue;
-            }
             let place = match &mut sifting {
                 None => None,
                 Some(sifting) => {
@@ -386,6 +414,10 @@ impl<W: Write> WorkspaceArchive<W> {
             let sifted = sifting.as_ref().zip(place.as_ref());
             let is_kept = sifted.is_none_or(|(by, place)| by.selection.keeps(place));
             if !is_kept && sifted.is_some_and(|(by, place)| !by.selection.leads_on(place)) {
+                continue;
+            }
+            if !self.include_hidden && crate::kept_paths::is_hidden_name(&name) {
+                self.skipped_hidden = true;
                 continue;
             }
             let path = path.join(&name);
@@ -457,9 +489,6 @@ impl<W: Write> WorkspaceArchive<W> {
 
     #[cfg(not(unix))]
     fn append_found(&mut self, relative: &Path) -> io::Result<bool> {
-        if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
-            return Ok(false);
-        }
         let declared = relative.display();
         let source = match self.workspace.join(relative).canonicalize() {
             Ok(source) => source,
@@ -476,6 +505,10 @@ impl<W: Write> WorkspaceArchive<W> {
                 relative,
                 &format!("a symlink resolves it to `{}`", source.display()),
             ));
+        }
+        if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
+            self.skipped_hidden = true;
+            return Ok(false);
         }
         let metadata = std::fs::metadata(&source)?;
         if metadata.is_dir() {
@@ -504,6 +537,7 @@ impl<W: Write> WorkspaceArchive<W> {
             let entry = entry?;
             let name = entry.file_name();
             if crate::kept_paths::is_hidden_name(&name) {
+                self.skipped_hidden = true;
                 continue;
             }
             let child_src = entry.path();
@@ -612,16 +646,7 @@ pub(crate) fn unpack_artifact_part<R: Read>(
         let (unpacked, moved) = (beside.join("unpacked"), beside.join("moved"));
         std::fs::create_dir(&unpacked)?;
         std::fs::create_dir(&moved)?;
-        let from = unpack_tar_artifact(
-            reader,
-            &unpacked,
-            root,
-            MOST_CLOSED,
-            &workspace,
-            into,
-            budget,
-            stop,
-        )?;
+        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop)?;
         let laid = if into.as_os_str().is_empty() {
             from
         } else {
@@ -680,18 +705,19 @@ pub(crate) fn unpack_artifact_part_portable<R: Read>(
     let lay = || {
         let unpacked = beside.join("unpacked");
         std::fs::create_dir(&unpacked)?;
-        let from = unpack_tar_artifact(
-            reader,
-            &unpacked,
-            root,
-            MOST_CLOSED,
-            &workspace,
-            into,
-            budget,
-            stop,
-        )?;
-        let target_dir = ensure_portable_target_dir(&workspace, into)?;
-        lay_over_portable(&from, &target_dir, &workspace, budget, stop, 0)
+        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop)?;
+        let (target_dir, created_leaf) = ensure_portable_target_dir(&workspace, into)?;
+        let saved_root_perms = if created_leaf && !into.as_os_str().is_empty() {
+            temporarily_open_dir(&from)?
+        } else {
+            let _ = temporarily_open_dir(&from)?;
+            None
+        };
+        lay_over_portable(&from, &target_dir, &workspace, budget, stop, 0)?;
+        if let Some(perms) = saved_root_perms {
+            std::fs::set_permissions(&target_dir, perms)?;
+        }
+        Ok(())
     };
     let laid = lay();
     if let Err(error) = crate::job_directory::remove(&beside) {
@@ -701,16 +727,27 @@ pub(crate) fn unpack_artifact_part_portable<R: Read>(
 }
 
 #[cfg(any(not(unix), test))]
-fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<PathBuf> {
+fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<(PathBuf, bool)> {
     let mut cur = workspace.to_path_buf();
+    let mut created_leaf = false;
     for component in into.components() {
         let Component::Normal(part) = component else {
             continue;
         };
         cur.push(part);
+        created_leaf = false;
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let resolved = cur.canonicalize()?;
+                let resolved = match cur.canonicalize() {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_absent(&error) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "it is not a directory in the workspace",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !resolved.starts_with(workspace) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -737,11 +774,12 @@ fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<PathB
             }
             Err(error) if is_absent(&error) => {
                 std::fs::create_dir(&cur)?;
+                created_leaf = true;
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(cur)
+    Ok((cur, created_leaf))
 }
 
 #[cfg(all(unix, test))]
@@ -822,7 +860,16 @@ fn lay_over_portable(
                     lay_over_portable(&src, &dst, workspace, budget, stop, level + 1)?;
                 }
                 Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
-                    let resolved = dst.canonicalize()?;
+                    let resolved = match dst.canonicalize() {
+                        Ok(resolved) => resolved,
+                        Err(error) if is_absent(&error) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "it is not a directory in the workspace",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if !resolved.starts_with(workspace) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -861,14 +908,26 @@ fn lay_over_portable(
                 }
                 Ok(dst_meta) => {
                     #[cfg(not(unix))]
-                    if !dst_meta.file_type().is_symlink() && dst_meta.permissions().readonly() {
-                        let mut perms = dst_meta.permissions();
-                        perms.set_readonly(false);
-                        std::fs::set_permissions(&dst, perms).ok();
+                    {
+                        if dst_meta.file_type().is_symlink() {
+                            // On Windows a directory symlink / NTFS junction must be
+                            // removed with `remove_dir` while a file symlink uses
+                            // `remove_file`.
+                            std::fs::remove_file(&dst).or_else(|_| std::fs::remove_dir(&dst))?;
+                        } else {
+                            if dst_meta.permissions().readonly() {
+                                let mut perms = dst_meta.permissions();
+                                perms.set_readonly(false);
+                                std::fs::set_permissions(&dst, perms).ok();
+                            }
+                            std::fs::remove_file(&dst)?;
+                        }
                     }
                     #[cfg(unix)]
-                    let _ = dst_meta;
-                    std::fs::remove_file(&dst)?;
+                    {
+                        let _ = dst_meta;
+                        std::fs::remove_file(&dst)?;
+                    }
                 }
                 Err(error) if is_absent(&error) => {}
                 Err(error) => return Err(error),
@@ -960,20 +1019,53 @@ impl<R: Read> Read for StoppableReader<R> {
     }
 }
 
+/// Create `destination/rel` one component at a time without ever following a
+/// symlink, refusing any path that encounters a symlink or non-directory.
+fn ensure_dir_without_symlinks(destination: &Path, rel: &Path) -> io::Result<()> {
+    let mut cur = destination.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "artifact directory `{}` traverses symlink `{}`",
+                        rel.display(),
+                        part.to_string_lossy()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!(
+                        "artifact directory `{}` collides with non-directory `{}`",
+                        rel.display(),
+                        part.to_string_lossy()
+                    ),
+                ));
+            }
+            Err(error) if is_absent(&error) => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Unpack a downloaded artifact archive with strict entry count, byte size,
 /// entry type and symlink-target checks, returning the unpacked `root` path.
-///
-/// Symlink verification runs *before* restrictive directory permissions from
-/// `closed` are applied so `0o555`/`0o444`/`0o111`/`0o000` directories do not
-/// fail verification with `EACCES`.
-#[allow(clippy::too_many_arguments)]
 fn unpack_tar_artifact(
     reader: impl Read,
     destination: &Path,
     root: &Path,
     most_closed: usize,
-    workspace: &Path,
-    into: &Path,
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
 ) -> io::Result<PathBuf> {
@@ -1120,27 +1212,35 @@ fn unpack_tar_artifact(
         }
         closed.insert(path, (entry, size));
     }
-    // Create any still-absent closed directories with open permissions so
-    // `part_of` and symlink verification can traverse the entire unpacked tree
-    // before restrictive modes (`0o555`/`0o444`/`0o111`/`0o000`) are applied.
-    for path in closed.keys() {
+    // Create any still-absent closed directories strictly inside `root`
+    // component-by-component without following symlinks (H1), and skip closed
+    // ancestor directories above `root` (M5) because only `root` is laid into
+    // `workspace`.
+    let in_root = |path: &Path| root.as_os_str().is_empty() || path.starts_with(root);
+    for path in closed.keys().filter(|path| in_root(path)) {
         stop.check()?;
-        let dir = destination.join(path);
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir)?;
-        }
+        ensure_dir_without_symlinks(destination, path)?;
     }
     let from = part_of(destination, root)?;
-    verify_symlinks_stay_inside(&from, workspace, into, stop)?;
-    for (mut directory, _) in closed.into_values().rev() {
+    for (path, (mut directory, _)) in closed.into_iter().rev() {
         stop.check()?;
+        if !in_root(&path) {
+            continue;
+        }
         directory.unpack_in(destination)?;
     }
     Ok(from)
 }
 
-/// Refuse a symlink entry whose target is absolute or climbs above `root` (and
-/// therefore outside the destination directory once `root` is unpacked).
+/// Refuse a symlink entry whose target is absolute, empty, contains NUL, uses
+/// `..` after a normal path segment (`d/../..`), or starts with more `..`
+/// components than the symlink's real directory depth below `root`.
+///
+/// Because unpacking never traverses symlinks when creating parent directories,
+/// every symlink's parent is a real directory at depth `depth`. When every
+/// symlink in `workspace` obeys this rule (all `..` strictly at the front, count
+/// `<= depth`, followed only by normal components), no chain or replacement of
+/// symlinks across any number of artifacts can ever climb above `root`.
 fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Result<()> {
     let target_str = target.to_string_lossy();
     if target.as_os_str().is_empty() || target_str.contains('\0') {
@@ -1157,22 +1257,37 @@ fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Re
     } else {
         entry_path
     };
-    let mut depth = rel
+    let depth = rel
         .parent()
         .map(|parent| {
             parent
                 .components()
                 .filter(|part| matches!(part, Component::Normal(_)))
-                .count() as isize
+                .count()
         })
         .unwrap_or(0);
+    let mut leading_parents = 0usize;
+    let mut seen_normal = false;
     for component in target.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => {
+                seen_normal = true;
+            }
             Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
+                if seen_normal {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "symlink `{}` points to `{}`, which uses `..` after a path segment \
+                             (only leading `..` components are permitted)",
+                            entry_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                leading_parents += 1;
+                if leading_parents > depth {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
@@ -1197,220 +1312,6 @@ fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Re
         }
     }
     Ok(())
-}
-
-/// Verify that chained symlinks inside `root` never resolve outside `root` —
-/// both within the archive itself and when overlaid onto `workspace/into`
-/// (blocking multi-artifact symlink chains and pre-existing workspace links).
-///
-/// Dangling relative targets inside `root` (e.g. a link to a sibling artifact)
-/// are permitted only when no `..` follows a non-existent segment.
-fn verify_symlinks_stay_inside(
-    root: &Path,
-    workspace: &Path,
-    into: &Path,
-    stop: &Stop,
-) -> io::Result<()> {
-    let mut stack = vec![(root.to_path_buf(), PathBuf::new(), 0usize)];
-    while let Some((dir, rel_dir, level)) = stack.pop() {
-        stop.check()?;
-        if level > 256 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unpacked artifact directory tree is too deep",
-            ));
-        }
-        for entry in std::fs::read_dir(&dir)? {
-            stop.check()?;
-            let entry = entry?;
-            let name = entry.file_name();
-            let path = entry.path();
-            let rel = rel_dir.join(&name);
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                stack.push((path, rel, level + 1));
-            } else if kind.is_symlink() {
-                resolve_symlink_in_root(root, &rel, None, stop)?;
-                resolve_symlink_in_root(root, &rel, Some((workspace, into)), stop)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn resolve_symlink_in_root(
-    root: &Path,
-    symlink_rel: &Path,
-    overlay: Option<(&Path, &Path)>,
-    stop: &Stop,
-) -> io::Result<()> {
-    const MAX_HOPS: usize = 40;
-    let initial_target = std::fs::read_link(root.join(symlink_rel))?;
-    let mut current: Vec<std::ffi::OsString> = Vec::new();
-    if let Some((_, into)) = overlay {
-        for part in into.components() {
-            if let Component::Normal(name) = part {
-                current.push(name.to_os_string());
-            }
-        }
-    }
-    for part in symlink_rel.parent().into_iter().flat_map(Path::components) {
-        if let Component::Normal(name) = part {
-            current.push(name.to_os_string());
-        }
-    }
-    let mut pending: std::collections::VecDeque<std::ffi::OsString> = Vec::new().into();
-    let push_target = |target: &Path,
-                       pending: &mut std::collections::VecDeque<std::ffi::OsString>,
-                       front: bool|
-     -> io::Result<()> {
-        let mut parts = Vec::new();
-        for component in target.components() {
-            match component {
-                Component::CurDir => {}
-                Component::Normal(name) => parts.push(name.to_os_string()),
-                Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "symlink `{}` resolves through absolute path `{}`, which leaves the \
-                             destination directory",
-                            symlink_rel.display(),
-                            target.display()
-                        ),
-                    ));
-                }
-            }
-        }
-        if front {
-            for part in parts.into_iter().rev() {
-                pending.push_front(part);
-            }
-        } else {
-            pending.extend(parts);
-        }
-        Ok(())
-    };
-    push_target(&initial_target, &mut pending, false)?;
-    let mut hops = 0usize;
-    while let Some(part) = pending.pop_front() {
-        stop.check()?;
-        if part == ".." {
-            if current.pop().is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "symlink `{}` resolves to `{}`, which leaves the destination directory",
-                        symlink_rel.display(),
-                        initial_target.display()
-                    ),
-                ));
-            }
-            continue;
-        }
-        current.push(part);
-        let rel_candidate: PathBuf = current.iter().collect();
-        let lookup = lookup_overlay_entry(root, overlay, &rel_candidate)?;
-        match lookup {
-            OverlayEntry::Symlink(next_target) => {
-                hops += 1;
-                if hops > MAX_HOPS {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "symlink `{}` loops or exceeds {MAX_HOPS} levels of indirection",
-                            symlink_rel.display()
-                        ),
-                    ));
-                }
-                current.pop();
-                push_target(&next_target, &mut pending, true)?;
-            }
-            OverlayEntry::Present => {}
-            OverlayEntry::Absent => {
-                // Dangling target: forbid any `..` after a non-existent segment
-                // (on POSIX `missing/..` is only valid if another artifact or
-                // workspace step supplies a symlink at `missing`).
-                while let Some(rest) = pending.pop_front() {
-                    if rest == ".." {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "symlink `{}` points to `{}`, traversing `..` through \
-                                 non-existent path `{}` which could leave the destination \
-                                 directory",
-                                symlink_rel.display(),
-                                initial_target.display(),
-                                rel_candidate.display()
-                            ),
-                        ));
-                    }
-                    current.push(rest);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-enum OverlayEntry {
-    Symlink(PathBuf),
-    Present,
-    Absent,
-}
-
-fn lookup_overlay_entry(
-    root: &Path,
-    overlay: Option<(&Path, &Path)>,
-    rel_candidate: &Path,
-) -> io::Result<OverlayEntry> {
-    let Some((workspace, into)) = overlay else {
-        let candidate = root.join(rel_candidate);
-        return match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                Ok(OverlayEntry::Symlink(std::fs::read_link(&candidate)?))
-            }
-            Ok(_) => Ok(OverlayEntry::Present),
-            Err(error) if is_absent(&error) => Ok(OverlayEntry::Absent),
-            Err(error) => Err(error),
-        };
-    };
-    let in_root = if into.as_os_str().is_empty() {
-        Some(rel_candidate)
-    } else {
-        rel_candidate.strip_prefix(into).ok()
-    };
-    let ws_candidate = workspace.join(rel_candidate);
-    if let Some(rel_in_root) = in_root {
-        let root_candidate = root.join(rel_in_root);
-        match std::fs::symlink_metadata(&root_candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Ok(OverlayEntry::Symlink(std::fs::read_link(&root_candidate)?));
-            }
-            Ok(meta) if meta.is_dir() => {
-                // `lay_over` follows a pre-existing symlink directory in
-                // `workspace` when merging a directory into it.
-                match std::fs::symlink_metadata(&ws_candidate) {
-                    Ok(ws_meta) if ws_meta.file_type().is_symlink() => {
-                        return Ok(OverlayEntry::Symlink(std::fs::read_link(&ws_candidate)?));
-                    }
-                    Ok(_) | Err(_) => return Ok(OverlayEntry::Present),
-                }
-            }
-            Ok(_) => return Ok(OverlayEntry::Present),
-            Err(error) if is_absent(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    match std::fs::symlink_metadata(&ws_candidate) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Ok(OverlayEntry::Symlink(std::fs::read_link(&ws_candidate)?))
-        }
-        Ok(_) => Ok(OverlayEntry::Present),
-        Err(error) if is_absent(&error) => Ok(OverlayEntry::Absent),
-        Err(error) => Err(error),
-    }
 }
 
 /// The most an archive may say about a file before its content. A path has some

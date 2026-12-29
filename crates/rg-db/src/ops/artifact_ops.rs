@@ -39,6 +39,81 @@ pub async fn create_artifact(
     Ok(created)
 }
 
+/// Create a new artifact record only if `job_id` is still running at
+/// `expected_attempt` — verified under an exclusive lock on the `pipeline_jobs`
+/// row inside the same transaction as the insert.
+///
+/// The write-first `UPDATE` on `pipeline_jobs` acquires the row lock on
+/// PostgreSQL/MySQL/MariaDB and immediately upgrades SQLite to a write lock
+/// before reading, serializing cleanly against `requeue_job`, `cancel_pipeline`,
+/// and `finish_job` on every backend. Returns `Ok(None)` without inserting a
+/// row when the job was canceled, settled, or superseded by a newer attempt.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_artifact_if_job_running(
+    db: &DatabaseConnection,
+    job_id: i64,
+    expected_attempt: i64,
+    name: &str,
+    file_path: &str,
+    size: i64,
+    sha256: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<Option<Artifact>> {
+    use crate::entities::pipeline_job;
+
+    let now = Utc::now();
+    let transaction = db.begin().await.context("db: begin create artifact")?;
+    let locked = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Status.eq("running"))
+        .filter(pipeline_job::Column::Attempt.eq(expected_attempt))
+        .col_expr(
+            pipeline_job::Column::UpdatedAt,
+            sea_query::Expr::value(now.naive_utc()),
+        )
+        .exec(&transaction)
+        .await
+        .context("db: lock running job for artifact publication")?;
+    if locked.rows_affected != 1 {
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back stale artifact publication")?;
+        return Ok(None);
+    }
+
+    let active_model = ActiveModel {
+        id: NotSet,
+        job_id: Set(job_id),
+        name: Set(name.to_string()),
+        file_path: Set(file_path.to_string()),
+        size: Set(size),
+        created_at: Set(now),
+        expires_at: Set(expires_at.map(FarDate::from)),
+        sha256: Set(sha256),
+    };
+    let created = active_model
+        .insert(&transaction)
+        .await
+        .context("db: create artifact")?;
+    crate::commit_transaction(transaction, "db: commit create artifact").await?;
+    Ok(Some(created))
+}
+
+/// List expired artifacts owned by `job_id` so requeue/retry cleanup can retire
+/// their blobs and rows immediately and free repository quota before the next
+/// attempt starts.
+pub async fn list_expired_by_job(db: &DatabaseConnection, job_id: i64) -> Result<Vec<Artifact>> {
+    let now = FarDate::bound(db.get_database_backend(), Utc::now());
+    ArtifactEntity::find()
+        .filter(Column::JobId.eq(job_id))
+        .filter(Column::ExpiresAt.is_not_null())
+        .filter(Column::ExpiresAt.lte(now))
+        .all(db)
+        .await
+        .context("db: list expired artifacts of a job")
+}
+
 /// Check whether durable metadata owns an exact artifact blob key.
 ///
 /// Startup recovery is the only caller. Artifact publication writes a

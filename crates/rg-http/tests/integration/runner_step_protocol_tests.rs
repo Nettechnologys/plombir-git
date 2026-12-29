@@ -10313,3 +10313,393 @@ jobs:
         );
     }
 }
+
+/// Round 3 H2 + M4:
+/// - H2: `publish_from_file_for_running_job` on a canceled/requeued or
+///   superseded-attempt job returns `JobNotRunning`, inserts no row, and
+///   deletes the just-written blob from blob storage (zero orphan blobs).
+/// - M4: after a job is handed back (`after_hand_back` / `start_job`), its
+///   expired artifacts are purged immediately so `[limits].repo_quota_mb` is
+///   freed for the next attempt to publish a full-sized artifact without 413;
+///   and a cleanup failure never prevents the next attempt from starting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blob() {
+    use rg_core::blob_storage::BlobStorage as _;
+
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let quota = rg_core::storage_quota::StorageLimits {
+        repo_quota_bytes: Some(1024 * 1024), // 1 MiB
+        ..Default::default()
+    };
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root.clone(),
+        StateOverrides {
+            storage_limits: Some(quota),
+            ..StateOverrides::default()
+        },
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let seeded = seed(&base, &db, "r3-h2-m4").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+    let job_id = job(&db, seeded.stage_id, "build", &["echo ok"]).await;
+    let client = reqwest::Client::new();
+
+    // Attempt 1 polls, starts, and publishes a 700 KiB artifact (fits 1 MiB quota).
+    let polled1 = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled1.status(), StatusCode::OK);
+    let attempt1 = polled1.json::<serde_json::Value>().await.unwrap()["attempt"]
+        .as_i64()
+        .unwrap();
+    let start1 = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt1.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start1.status(), StatusCode::OK);
+
+    let big_file = dir.path().join("big1.tar");
+    std::fs::write(&big_file, vec![b'A'; 700 * 1024]).unwrap();
+    let staged1 = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt1),
+        },
+        &seeded.runner_token,
+        &big_file,
+    )
+    .await
+    .unwrap();
+    rg_runner::api::publish_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt1),
+        },
+        &seeded.runner_token,
+        "heavy",
+        &staged1,
+    )
+    .await
+    .unwrap();
+    let (_, used_after_1) = rg_db::ops::artifact_ops::repo_usage(&db, repo_id)
+        .await
+        .unwrap();
+    assert!(used_after_1 >= 700 * 1024, "used={used_after_1}");
+
+    // Hand job back to the queue via deregister holding attempt 1 (triggers M4
+    // immediate purge of attempt 1's expired artifacts).
+    let dereg = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/deregister",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(
+            rg_core::ci::HELD_JOBS_HEADER,
+            format!("{job_id}/{attempt1}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dereg.status(), StatusCode::OK);
+    let (_, used_after_requeue) = rg_db::ops::artifact_ops::repo_usage(&db, repo_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        used_after_requeue, 0,
+        "M4: requeue must purge expired attempt-1 artifact and free quota immediately"
+    );
+
+    // H2: a late publication from attempt 1 after requeue/attempt 2 must fail
+    // with JobNotRunning AND clean up its just-written blob.
+    let stale_file = dir.path().join("stale.tar");
+    std::fs::write(&stale_file, b"stale-attempt-bytes").unwrap();
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let err = rg_core::artifact::publish_from_file_for_running_job(
+        &db,
+        &storage,
+        repo_id,
+        job_id,
+        attempt1,
+        "late-attempt-1",
+        &stale_file,
+        19,
+        None,
+        None,
+        &quota,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<rg_core::artifact::JobNotRunning>()
+            .is_some(),
+        "expected JobNotRunning, got {err:#}"
+    );
+    let prefix =
+        rg_core::blob_storage::BlobKey::from_segments(["artifacts", "jobs", &job_id.to_string()])
+            .unwrap();
+    let remaining_blobs = storage.list(Some(&prefix)).await.unwrap_or_default();
+    assert!(
+        remaining_blobs.is_empty(),
+        "H2: uncommitted blob from stale attempt must be deleted: {remaining_blobs:?}"
+    );
+
+    // Attempt 2 polls, starts, and uploads a fresh 700 KiB artifact — MUST succeed
+    // under the 1 MiB quota because attempt 1's space was freed!
+    let polled2 = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(polled2.status(), StatusCode::OK);
+    let attempt2 = polled2.json::<serde_json::Value>().await.unwrap()["attempt"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(attempt2, attempt1 + 1);
+    let start2 = client
+        .post(format!(
+            "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+            seeded.runner_id
+        ))
+        .bearer_auth(&seeded.runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt2.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start2.status(), StatusCode::OK);
+
+    let big_file2 = dir.path().join("big2.tar");
+    std::fs::write(&big_file2, vec![b'B'; 700 * 1024]).unwrap();
+    let staged2 = rg_runner::api::stage_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt2),
+        },
+        &seeded.runner_token,
+        &big_file2,
+    )
+    .await
+    .unwrap();
+    rg_runner::api::publish_artifact(
+        &client,
+        &base,
+        seeded.runner_id,
+        rg_core::ci::ClaimedJob {
+            id: job_id,
+            attempt: Some(attempt2),
+        },
+        &seeded.runner_token,
+        "heavy",
+        &staged2,
+    )
+    .await
+    .unwrap();
+}
+
+/// Round 3 H3:
+/// - explicit `include-hidden-files: false` OR `true` requires protocol 11
+///   (protocol-10 runner gets 426; protocol-11 runner gets 200).
+/// - omitted `include-hidden-files` on a simple trailing upload still runs on
+///   a protocol-10 runner, and the job log explicitly notes that runners below
+///   protocol 11 still include hidden files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn include_hidden_files_explicit_requires_protocol_11_and_omitted_warns_runner_10() {
+    let client = reqwest::Client::new();
+
+    for explicit_val in ["false", "true"] {
+        let wf = format!(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p dist && echo ok > dist/a.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: dist\n          path: dist/\n          include-hidden-files: {explicit_val}\n"
+        );
+        let (base, _db, runner_id, runner_token, _dir) = push_workflow_for_poll(&wf).await;
+        let poll_url = format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1");
+        let refused = client
+            .get(&poll_url)
+            .bearer_auth(&runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "H3: explicit include-hidden-files: {explicit_val} must require protocol 11"
+        );
+        let accepted = client
+            .get(&poll_url)
+            .bearer_auth(&runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "protocol-11 runner must accept explicit include-hidden-files: {explicit_val}"
+        );
+    }
+
+    // Omitted `include-hidden-files`: protocol-10 runner takes the job, and
+    // uploading its log appends the notice that hidden files are still included.
+    let wf_omitted = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir -p dist && echo ok > dist/a.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+"#;
+    let (base, db, runner_id, runner_token, _dir) = push_workflow_for_poll(wf_omitted).await;
+    let polled = client
+        .get(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        polled.status(),
+        StatusCode::OK,
+        "omitted include-hidden-files must stay runnable on protocol-10 runner"
+    );
+    let body = polled.json::<serde_json::Value>().await.unwrap();
+    let job_id = body["job_id"].as_i64().unwrap();
+    let attempt = body["attempt"].as_i64().unwrap();
+    let started = client
+        .post(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/{job_id}/start"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let sent = client
+        .post(format!(
+            "{base}/api/v1/runners/{runner_id}/jobs/{job_id}/log"
+        ))
+        .bearer_auth(&runner_token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .header("x-job-log-mode", "replace")
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+        .body("built ok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::OK);
+    let log = log_of(&db, job_id).await;
+    assert!(
+        log.contains("actions/upload-artifact ran on a runner below protocol 11")
+            && log.contains("hidden files"),
+        "H3: job log for protocol-10 runner must mention hidden files:\n{log}"
+    );
+}
+
+/// Round 3 H4 + M2:
+/// - H4: matrix promotion with a non-legacy name (`SARIF file`) takes
+///   `include-hidden-files` from the step (default `false`), never hardcoded `true`.
+/// - M2: when ONLY hidden files match, the warning/error explicitly mentions
+///   hidden files and hints `include-hidden-files: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn matrix_promoted_upload_excludes_hidden_files_and_hidden_only_warns_clearly() {
+    let workflow = r#"
+on: push
+jobs:
+  matrix_up:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        label: ["SARIF file"]
+    steps:
+      - run: |
+          mkdir -p dist
+          echo visible > dist/app.txt
+          echo secret > dist/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/
+
+  only_hidden:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p secret_dir
+          echo hidden-only > secret_dir/.env
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hidden-only
+          path: secret_dir/
+          if-no-files-found: warn
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        let rows = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id)
+            .await
+            .unwrap();
+        let sarif = rows
+            .iter()
+            .find(|r| r.name == "SARIF file")
+            .expect("SARIF file row");
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "{}/api/v1/artifacts/{}/download",
+                ran.base, sarif.id
+            ))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{runner}");
+        let bytes = resp.bytes().await.unwrap();
+        let mut ar = tar::Archive::new(std::io::Cursor::new(bytes));
+        let paths: Vec<String> = ar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "dist/app.txt"),
+            "{runner}: missing dist/app.txt: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with(".env")),
+            "{runner}: H4: matrix-promoted upload must NOT include .env by default: {paths:?}"
+        );
+
+        let hidden_log = ran.log("only_hidden");
+        assert!(
+            hidden_log.contains("only hidden files")
+                && hidden_log.contains("include-hidden-files: true"),
+            "{runner}: M2: hidden-only upload must tell the user about hidden files:\n{hidden_log}"
+        );
+    }
+}

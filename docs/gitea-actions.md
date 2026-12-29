@@ -1146,12 +1146,14 @@ it is declared in. One below protocol 11 is not handed a job that uses
 `actions/upload-artifact` followed by later steps, any `actions/upload-artifact`
 in a workflow that also uses `actions/download-artifact`,
 `if-no-files-found: error|ignore`, `retention-days` (other than `0`),
-`overwrite: true`, `include-hidden-files: true`, `if: always()` / `failure()`
-on an upload, a runtime-evaluated or non-legacy artifact name, or reads
-`steps.<id>.outputs.artifact-id` (including in `environment.url`); a job whose
-only `actions/upload-artifact` is a simple trailing step in a workflow with no
+`overwrite: true`, an explicit `include-hidden-files` (`false` or `true`),
+`if: always()` / `failure()` on an upload, a runtime-evaluated or non-legacy
+artifact name, or reads `steps.<id>.outputs.artifact-id` (including in
+`environment.url`); a job whose only `actions/upload-artifact` is a simple
+trailing step with `include-hidden-files` omitted in a workflow with no
 downloads still runs on older runners (which pack workspace-relative paths
-without a global PAX root header).
+without a global PAX root header and still include hidden files — noted in the
+job log).
 One below protocol 12 is not handed a job that uses `actions/cache/restore`,
 `actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
 `fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
@@ -1174,7 +1176,10 @@ says, and the job's log then names what was different:
   of another job reads `env.*` as its `outputs:` do;
 - the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
   `endsWith` tell upper case from lower case there, `==` and `!=` take `true` and
-  `'true'` for equal, and tell a letter beyond a–z from its capital.
+  `'true'` for equal, and tell a letter beyond a–z from its capital;
+- on runners below protocol 11, a trailing `actions/upload-artifact` with
+  `include-hidden-files` omitted still packs hidden files (set
+  `include-hidden-files: false` explicitly to require protocol 11).
 
 The last is named for every `if:` whose answer could differ, whether it did or
 not: `startsWith(github.ref, 'refs/tags/v')` is, `env.DEPLOY == 'true'` and
@@ -1755,11 +1760,14 @@ merge-multiple
   `Dist`) map to the same `path/<artifact-name>` directory when
   `merge-multiple: false`, and later downloads overwrite colliding files.
 - Unpacking treats archives as untrusted: SHA-256 digests are verified, symlinks
-  pointing outside the destination or to absolute paths fail the step naming the
-  symlink (normal relative symlinks inside the tree pass), hard links may target
-  only regular files from the same archive, special files are refused, and hard
-  limits apply (128 artifacts and 200 000 entries per step, 100 000 entries per
-  archive, unpacked bytes capped by `[ci].archive_max_mb` or 4 GiB when unlimited).
+  pointing to absolute paths, climbing above the destination directory, or using
+  `..` after a normal path segment (`dir/../..`) fail the step naming the symlink
+  (leading relative `..` stays within the destination, so `node_modules/.bin`,
+  `libfoo.so -> libfoo.so.1`, and macOS frameworks `Versions/Current/X` pass),
+  hard links may target only regular files from the same archive, special files
+  are refused, and hard limits apply (128 artifacts and 200 000 entries per step,
+  100 000 entries per archive, unpacked bytes capped by `[ci].archive_max_mb` or
+  4 GiB when unlimited).
 
 ## Expressions
 

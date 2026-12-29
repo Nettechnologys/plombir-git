@@ -1127,6 +1127,11 @@ async fn ci_artifacts_are_checked_and_counted_against_the_budget() {
     .unwrap();
 
     let job = create_cached_job(&db, repo_id, runner.id, "artifacts").await;
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, job, None)
+            .await
+            .unwrap()
+    );
     let refused =
         stage_and_publish_artifact(&base, runner.id, &runner_token, job, "big", &[7_u8; 65]).await;
     assert_eq!(
