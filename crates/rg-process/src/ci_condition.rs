@@ -960,7 +960,11 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
 /// Other double-underscore names can be ordinary workflow ids.
 fn generated_step_id(id: &str) -> bool {
     id.strip_prefix("__step")
-        .or_else(|| id.strip_prefix("__action"))
+        .or_else(|| {
+            // Unnamed composites prefix their internal steps with __actionN__.
+            id.strip_prefix("__action")
+                .map(|rest| rest.split_once("__").map_or(rest, |(number, _)| number))
+        })
         .is_some_and(|n| {
             !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
         })

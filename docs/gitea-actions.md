@@ -1153,10 +1153,15 @@ trailing step with `include-hidden-files` omitted in a workflow with no
 downloads still runs on older runners (which pack workspace-relative paths
 without a global PAX root header and still include hidden files — noted in the
 job log).
-One below protocol 12 is not handed a job that uses `actions/cache/restore`,
+Upgrade the server first, then upgrade the runners immediately. A newer runner
+requires the server's versioned cache restore endpoint. Running a new runner
+against an older server is unsupported.
+
+A runner below protocol 12 is not handed a job that uses `actions/cache/restore`,
 `actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
 `fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
-in step or action conditions, cache inputs, `run`, `env` or `working-directory`,
+in step or action conditions, cache or artifact inputs, workflow, job or step
+`env`, job outputs, `run` or `working-directory`,
 uses a non-ASCII Actions cache key, or reads `cache-matched-key` /
 `cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
 still runs on older runners.
@@ -1481,12 +1486,16 @@ stem from running `pre` inline rather than in a separate pre-job phase: under
 `post` steps run in reverse order of entry rather than running the `pre`-bearing
 action's `post` last.)
 
-Built-in actions (`actions/checkout`, `actions/cache`, `actions/upload-artifact`)
+Step IDs `__step<N>`, `__action<N>` and `__action<N>__…` (positive decimal
+`<N>`) are reserved for generated steps and omitted from `steps.*` filters.
+
+Built-in actions (`actions/checkout`, `actions/cache`, `actions/cache/restore`,
+`actions/cache/save`, `actions/upload-artifact` and `actions/download-artifact`)
 inside a composite action keep their normal semantics whenever neither the
 calling step nor the inner step asks to run after a job failure — including
 when the calling step sets `continue-on-error: true` (a failing earlier step
 inside the composite action skips later built-in cache/artifact steps, and a
-runtime failure of `actions/cache` or `actions/upload-artifact` stops later
+runtime failure of any of these cache or artifact actions stops later
 normal steps of the action and marks the action's `outcome` as `failure`
 without failing the outer job). If the calling or inner `if:` asks a built-in
 action to run after a job failure (`always()`, `failure()`, `!cancelled()`),
@@ -1672,7 +1681,10 @@ name.
   never collide on exact or prefix restores. Positive-only lists are sorted and
   deduplicated. With exclusions, order matters and a space after `!` is literal.
   The root `.git` directory is excluded from saves and restores. The job log
-  warns about this. Cache extraction uses the same entry and unpacked-byte
+  warns about this. Links to the root `.git` are refused on restore. Cache
+  archives can preserve links to tools outside the workspace, but extraction
+  cannot write through them. Packing skips FIFOs and logs one warning per
+  affected archive. Cache extraction uses the same entry and unpacked-byte
   limits as artifact downloads.
 - A simple `actions/cache` and a separate restore or save can share an entry.
   After upgrading, the first lookup of an old unversioned Actions entry can
