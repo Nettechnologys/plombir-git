@@ -8,6 +8,8 @@ export interface Milestone {
   description: string | null;
   state: 'open' | 'closed';
   due_date: string | null;
+  open_issues: number;
+  closed_issues: number;
   created_at: string;
   updated_at: string;
 }

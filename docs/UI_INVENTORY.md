@@ -23,7 +23,7 @@
 | Reachable from the browser | 339 (69%) |
 | Layout modules | 3 |
 | Pages | 76 |
-| Interactive controls | 1170 |
+| Interactive controls | 1177 |
 | Controls calling an API | 399 |
 | Controls from shared components | 492 |
 | Browser sweep: scenarios / inventory entries / routes | 55 / 207 / 197 |
@@ -62,16 +62,16 @@
 | `/[owner]/[repo]/boards` | 43 | 15 | 15 |
 | `/[owner]/[repo]` | 34 | 5 | 17 |
 | `/orgs/[name]` | 34 | 12 | 5 |
+| `/[owner]/[repo]/pulls` | 31 | 9 | 13 |
 | `/[owner]/[repo]/pipelines` | 30 | 13 | 16 |
-| `/[owner]/[repo]/pulls` | 29 | 9 | 13 |
+| `/[owner]/[repo]/issues` | 29 | 6 | 13 |
 | `/[owner]/[repo]/releases` | 28 | 13 | 11 |
 | `/admin/users` 🔒 | 28 | 9 | 5 |
-| `/[owner]/[repo]/issues` | 27 | 6 | 13 |
+| `/[owner]/[repo]/milestones` | 25 | 8 | 13 |
 | `/settings/agents` | 25 | 8 | 14 |
 | `/settings/security` | 25 | 11 | 7 |
 | `/[owner]/[repo]/blob/[...path]` | 24 | 9 | 10 |
 | `/[owner]/[repo]/wiki/[title]` | 24 | 9 | 13 |
-| `/[owner]/[repo]/milestones` | 22 | 8 | 13 |
 | `/[owner]/[repo]/packages` | 22 | 11 | 11 |
 | `/[owner]/[repo]/time_tracking` | 22 | 10 | 15 |
 | `/[owner]/[repo]/branches` | 21 | 6 | 11 |
@@ -329,10 +329,10 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:issues.new | :289 | `GET /api/v1/repos/{owner}/{name}/issue_templates` | `RepoRead` | rust+web+browser |
-| i18n:issues.new | :289 | `GET /api/v1/repos/{owner}/{name}/issue_config` | `RepoRead` | rust+web+browser |
-| toggleLabel(label.name, event.currentTarget.checked)} /> }> | :337 | `POST /api/v1/repos/{owner}/{name}/issues` | `RepoAuthRead` | rust+web+browser |
-| toggleLabel(label.name, event.currentTarget.checked)} /> }> | :337 | `GET /api/v1/repos/{owner}/{name}/issues` | `RepoRead` | rust+web+browser |
+| i18n:issues.new | :338 | `GET /api/v1/repos/{owner}/{name}/issue_templates` | `RepoRead` | rust+web+browser |
+| i18n:issues.new | :338 | `GET /api/v1/repos/{owner}/{name}/issue_config` | `RepoRead` | rust+web+browser |
+| toggleLabel(label.name, event.currentTarget.checked)} /> }> | :396 | `POST /api/v1/repos/{owner}/{name}/issues` | `RepoAuthRead` | rust+web+browser |
+| toggleLabel(label.name, event.currentTarget.checked)} /> }> | :396 | `GET /api/v1/repos/{owner}/{name}/issues` | `RepoRead` | rust+web+browser |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -340,6 +340,7 @@ succeed and which must be denied.
 | 👁 | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
 | ⚡ | `RepoHeader` | `POST /api/v1/repos/{owner}/{name}/fork` | `RepoAuthRead` | rust+web+smoke |
 | i18n:repo.download_zip | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/archive/{archive}` | `RepoRead` | rust+web |
+| _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoRead` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
 
@@ -402,7 +403,7 @@ succeed and which must be denied.
 | i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
 | i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
 | i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:common.deleting | :846 | `DELETE /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoAdmin` | web+browser |
+| i18n:common.deleting | :846 | `DELETE /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoAdmin` | rust+web+browser |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -434,14 +435,14 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:milestones.name | :256 | `POST /api/v1/repos/{owner}/{name}/milestones` | `RepoWrite` | rust+web+browser |
-| i18n:milestones.name | :256 | `PATCH /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+web+browser |
-| i18n:milestones.name | :256 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web+browser |
-| i18n:common.edit | :318 | `GET /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoRead` | rust+web+browser |
-| i18n:milestones.close | :319 | `PATCH /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+web |
-| i18n:milestones.close | :319 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:common.delete | :322 | `DELETE /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+browser |
-| i18n:common.delete | :322 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:milestones.name | :275 | `POST /api/v1/repos/{owner}/{name}/milestones` | `RepoWrite` | rust+web+browser |
+| i18n:milestones.name | :275 | `PATCH /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+web+browser |
+| i18n:milestones.name | :275 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web+browser |
+| i18n:common.edit | :365 | `GET /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoRead` | rust+web+browser |
+| i18n:milestones.close | :366 | `PATCH /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+web |
+| i18n:milestones.close | :366 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:common.delete | :369 | `DELETE /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoWrite` | rust+browser |
+| i18n:common.delete | :369 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -589,12 +590,12 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:pulls.new | :399 | `GET /api/v1/repos/{owner}/{name}/pull_request_template` | `RepoRead` | rust+web+browser |
-| i18n:common.retry | :410 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
-| selectHeadRepo(event.currentTarget.value)} disabled= > / / ` | :420 | `POST /api/v1/repos/{owner}/{name}/pulls` | `RepoAuthRead` | rust+web+browser |
-| selectHeadRepo(event.currentTarget.value)} disabled= > / / ` | :420 | `GET /api/v1/repos/{owner}/{name}/pulls` | `RepoRead` | rust+web+browser |
-| / / ` : ''} | :424 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
-| i18n:common.retry | :445 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
+| i18n:pulls.new | :447 | `GET /api/v1/repos/{owner}/{name}/pull_request_template` | `RepoRead` | rust+web+browser |
+| i18n:common.retry | :468 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
+| selectHeadRepo(event.currentTarget.value)} disabled= > / / ` | :478 | `POST /api/v1/repos/{owner}/{name}/pulls` | `RepoAuthRead` | rust+web+browser |
+| selectHeadRepo(event.currentTarget.value)} disabled= > / / ` | :478 | `GET /api/v1/repos/{owner}/{name}/pulls` | `RepoRead` | rust+web+browser |
+| / / ` : ''} | :482 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
+| i18n:common.retry | :503 | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -602,6 +603,7 @@ succeed and which must be denied.
 | 👁 | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
 | ⚡ | `RepoHeader` | `POST /api/v1/repos/{owner}/{name}/fork` | `RepoAuthRead` | rust+web+smoke |
 | i18n:repo.download_zip | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/archive/{archive}` | `RepoRead` | rust+web |
+| _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/milestones/{id}` | `RepoRead` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/forks` | `RepoRead` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
 
@@ -820,7 +822,7 @@ succeed and which must be denied.
 | i18n:common.deleting | :1466 | `GET /api/v1/repos/{owner}/{name}/pulls/{number}/timeline` | `RepoRead` | rust+web |
 | i18n:common.deleting | :1466 | `GET /api/v1/repos/{owner}/{name}/pulls/{number}/reviewers` | `RepoRead` | rust+web |
 | i18n:common.deleting | :1466 | `GET /api/v1/repos/{owner}/{name}/merge-queue` | `RepoRead` | rust+web |
-| i18n:common.deleting | :1482 | `DELETE /api/v1/repos/{owner}/{name}/pulls/{number}` | `RepoAdmin` | web+browser |
+| i18n:common.deleting | :1482 | `DELETE /api/v1/repos/{owner}/{name}/pulls/{number}` | `RepoAdmin` | rust+web+browser |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |

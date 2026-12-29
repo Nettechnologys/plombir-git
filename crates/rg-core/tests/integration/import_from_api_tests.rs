@@ -762,6 +762,8 @@ async fn a_number_taken_by_another_issue_is_named() {
         None,
         None,
         None,
+        None,
+        None,
     )
     .await
     .expect("an issue of the target's own");

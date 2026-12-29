@@ -134,6 +134,8 @@ async fn filing_an_issue_outlasts_a_writer_that_holds_the_database_for_seconds()
         None,
         None,
         None,
+        None,
+        None,
     )
     .await;
 

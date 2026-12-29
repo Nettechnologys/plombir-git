@@ -61,6 +61,9 @@ pub struct IssueListQuery {
     #[serde(default)]
     #[param(schema_with = crate::api::list_state::issue_states)]
     pub state: Option<String>,
+    /// Filter to issues assigned to this milestone id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     /// Max results (1-100, default 20)
     #[serde(default)]
     pub limit: Option<i64>,
@@ -74,6 +77,9 @@ pub struct PrListQuery {
     #[serde(default)]
     #[param(schema_with = crate::api::list_state::pull_request_states)]
     pub state: Option<String>,
+    /// Filter to pull requests assigned to this milestone id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     /// Max results (1-100, default 20)
     #[serde(default)]
     pub limit: Option<i64>,
@@ -187,10 +193,16 @@ pub async fn ai_list_issues(
     // documented maximum on the way out while ignoring it on the way in: the
     // cost of `?limit=20` was set by the repository's issue count, and this is
     // the surface an agent polls.
-    let (issues, _total) =
-        rg_core::issue::service::list_issues_paginated(&state.db, repo.id, state_filter, 0, limit)
-            .await
-            .map_err(AppError::from)?;
+    let (issues, _total) = rg_core::issue::service::list_issues_paginated(
+        &state.db,
+        repo.id,
+        state_filter,
+        params.milestone_id,
+        0,
+        limit,
+    )
+    .await
+    .map_err(AppError::from)?;
     // An agent run reads the titles of issues by people who can write, and
     // its own issue's; the rest list with a marker (card_f913f12a2bce).
     let issues = match rg_core::agent::trust::RunReader::for_request(
@@ -261,6 +273,7 @@ pub async fn ai_list_prs(
         &state.db,
         repo.id,
         state_filter,
+        params.milestone_id,
         0,
         limit,
     )

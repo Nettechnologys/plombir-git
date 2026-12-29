@@ -296,6 +296,11 @@ pub struct ListQuery {
     /// anything else is a `400` (card_8d29eeb02ee1).
     #[param(schema_with = crate::api::list_state::pull_request_states)]
     pub state: Option<String>,
+    /// Filter to pull requests assigned to this milestone id. A milestone from
+    /// another repository matches no pull requests here, identical to a
+    /// nonexistent id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     #[serde(flatten)]
     #[param(ignore)]
     pub pagination: PaginationParams,
@@ -343,6 +348,7 @@ pub async fn list_prs(
         &state.db,
         repository.id,
         state_filter,
+        params.milestone_id,
         pagination.offset(),
         pagination.limit(),
     )

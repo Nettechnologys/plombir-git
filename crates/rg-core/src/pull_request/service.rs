@@ -828,10 +828,11 @@ pub async fn list_prs_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<PullRequest>, i64)> {
-    pull_request_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
+    pull_request_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
 /// Get a single PR.

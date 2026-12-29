@@ -29,6 +29,8 @@ async fn closing(name: &str) -> (Fixture, i64) {
         None,
         None,
         None,
+        None,
+        None,
     )
     .await
     .expect("open an issue");
