@@ -7181,11 +7181,10 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
             .unwrap();
         rows.push((step.status, step.conclusion));
         if number == 3 {
-            let log = step.log.unwrap_or_default();
+            let log = step.log.as_deref().unwrap_or("");
             assert!(log.contains("caught"), "{log}");
-        }
-        if number == 5 {
-            let log = step.log.unwrap_or_default();
+        } else if number == 5 {
+            let log = step.log.as_deref().unwrap_or("");
             assert!(log.contains("out=failure/success"), "{log}");
         }
     }
