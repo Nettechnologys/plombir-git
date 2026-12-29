@@ -51,7 +51,7 @@ pub async fn refs_of_pipeline(
                 pipeline.repo_id
             )
         })?;
-    let default = tool_cache::qualified_ref(&repository.default_branch);
+    let default = format!("refs/heads/{}", repository.default_branch);
     Ok(Some(ToolCacheRefs { own, default }))
 }
 

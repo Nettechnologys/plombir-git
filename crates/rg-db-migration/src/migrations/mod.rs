@@ -223,6 +223,7 @@ pub mod m20261228_000070_job_environment_url;
 pub mod m20261228_000071_job_in_place_of;
 pub mod m20261228_000072_oci_upload_account;
 pub mod m20261228_000073_agent_run_questions;
+pub mod m20261229_000074_ci_cache_scope_and_key;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -647,6 +648,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000071_job_in_place_of::Migration),
             Box::new(m20261228_000072_oci_upload_account::Migration),
             Box::new(m20261228_000073_agent_run_questions::Migration),
+            Box::new(m20261229_000074_ci_cache_scope_and_key::Migration),
         ]
     }
 }

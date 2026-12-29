@@ -429,10 +429,11 @@ pub async fn create_release(
         .unwrap_or_else(|| repo.default_branch.clone());
     let (link_owner, link_name) = (owner.clone(), name.clone());
     let owned_state = state.clone();
+    let release_ci_state = state.clone();
     let repo_id = repo.id;
     match state
         .tracked_ref_operation(async move {
-            rg_core::release::service::publish_release(
+            let release = rg_core::release::service::publish_release(
                 &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 &repo_path,
                 repo_id,
@@ -452,7 +453,21 @@ pub async fn create_release(
                     );
                 },
             )
-            .await
+            .await?;
+            if !release.is_draft {
+                let action = if release.is_prerelease {
+                    rg_core::ci::RELEASE_ACTION_DIRECT_PRERELEASE
+                } else {
+                    rg_core::ci::RELEASE_ACTION_DIRECT
+                };
+                release_ci_state.spawn_release_ci(
+                    repo_id,
+                    user_id,
+                    release.tag_name.clone(),
+                    action,
+                );
+            }
+            Ok(release)
         })
         .await
     {
@@ -577,7 +592,7 @@ pub async fn update_release(
                     );
                 }
             }
-            rg_core::release::service::update_release(
+            let (updated, published) = rg_core::release::service::update_release_with_published(
                 &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 release.id,
                 body.title.as_deref(),
@@ -586,7 +601,16 @@ pub async fn update_release(
                 body.is_prerelease,
                 actor_id,
             )
-            .await
+            .await?;
+            if published {
+                let action = if updated.is_prerelease {
+                    rg_core::ci::RELEASE_ACTION_FROM_DRAFT_PRERELEASE
+                } else {
+                    rg_core::ci::RELEASE_ACTION_FROM_DRAFT
+                };
+                owned_state.spawn_release_ci(repo.id, actor_id, updated.tag_name.clone(), action);
+            }
+            Ok(updated)
         })
         .await
     {

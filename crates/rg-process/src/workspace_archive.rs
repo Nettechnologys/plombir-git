@@ -54,6 +54,9 @@ pub enum Kept {
     Nothing,
     /// Directories, and no file in them.
     NoFile,
+    /// Existing files or directories matched, but all were hidden (starting
+    /// with `.`) and skipped because `include-hidden-files` is `false`.
+    SkippedHidden,
     Files,
 }
 
@@ -70,6 +73,10 @@ impl Kept {
             Self::NoFile => Some(format!(
                 "there is no file in the declared artifact paths: {paths}"
             )),
+            Self::SkippedHidden => Some(format!(
+                "only hidden files or directories matched the declared artifact paths \
+                 (set `include-hidden-files: true` to include them): {paths}"
+            )),
             Self::Files => None,
         }
     }
@@ -85,6 +92,7 @@ impl Kept {
 
 /// A `tar` writer whose entries can only come from inside one workspace.
 pub struct WorkspaceArchive<W: Write> {
+    cache: bool,
     builder: tar::Builder<Stoppable<W>>,
     /// The workspace with every symlink resolved — the prefix a declared
     /// path's own resolution has to stay under.
@@ -102,7 +110,11 @@ pub struct WorkspaceArchive<W: Write> {
     /// another is added with it or by itself, whichever comes first.
     #[cfg(unix)]
     declared: std::collections::HashMap<PathBuf, bool>,
+    include_hidden: bool,
     has_files: bool,
+    skipped_hidden: bool,
+    #[cfg(unix)]
+    warned_fifo: bool,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -134,14 +146,55 @@ impl<W: Write> WorkspaceArchive<W> {
             symlinks: std::collections::HashSet::new(),
             #[cfg(unix)]
             declared: std::collections::HashMap::new(),
+            cache: false,
+            include_hidden: true,
             has_files: false,
+            skipped_hidden: false,
+            #[cfg(unix)]
+            warned_fifo: false,
         })
     }
 
     /// Give up, with an error, once `stop` says so.
+    pub fn for_cache(mut self) -> Self {
+        self.cache = true;
+        self
+    }
+
     pub fn stopped_by(mut self, stop: &Stop) -> Self {
         self.builder.get_mut().stop = stop.clone();
         self
+    }
+
+    /// Whether files and directories whose names start with `.` are packed.
+    /// Defaults to `true` (matching Plombir Git's existing behavior).
+    pub fn include_hidden_files(mut self, include: bool) -> Self {
+        self.include_hidden = include;
+        self
+    }
+
+    /// Have the archive say where the declared `paths` of an artifact begin
+    /// ([`crate::artifact_files`]). Must be called before anything else is added.
+    pub fn of_an_artifact(mut self, paths: &[String]) -> io::Result<Self> {
+        let workspace = self.workspace.clone();
+        #[cfg(unix)]
+        let is_file = |path: &Path| {
+            matches!(
+                self.root.find(path, &names_of(&workspace)),
+                Ok(held::Found::File(_))
+            )
+        };
+        #[cfg(not(unix))]
+        let is_file = |path: &Path| {
+            workspace
+                .join(path)
+                .canonicalize()
+                .ok()
+                .filter(|resolved| resolved.starts_with(&workspace))
+                .is_some_and(|resolved| resolved.is_file())
+        };
+        crate::artifact_files::write_root(&mut self.builder, paths, is_file)?;
+        Ok(self)
     }
 
     /// Add what the declared `paths` name ([`crate::kept_paths`]), each under its
@@ -164,10 +217,11 @@ impl<W: Write> WorkspaceArchive<W> {
         } else {
             found = self.append_selected(selection)?;
         }
-        Ok(match (found, self.has_files) {
-            (_, true) => Kept::Files,
-            (true, false) => Kept::NoFile,
-            (false, false) => Kept::Nothing,
+        Ok(match (found, self.has_files, self.skipped_hidden) {
+            (_, true, _) => Kept::Files,
+            (_, false, true) => Kept::SkippedHidden,
+            (true, false, false) => Kept::NoFile,
+            (false, false, false) => Kept::Nothing,
         })
     }
 
@@ -233,6 +287,33 @@ impl<W: Write> WorkspaceArchive<W> {
         relative: &Path,
         sifting: Option<Sifting<'_>>,
     ) -> io::Result<bool> {
+        if self.cache && root_git(relative) {
+            return Ok(false);
+        }
+        if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
+            match self.root.find(relative, &names_of(&self.workspace)) {
+                Ok(held::Found::Directory(_) | held::Found::File(_)) => {
+                    self.skipped_hidden = true;
+                    return Ok(false);
+                }
+                Ok(held::Found::Other) | Err(held::NotFound::Absent) => return Ok(false),
+                Err(held::NotFound::Outside(target)) => {
+                    return Err(escapes_workspace(
+                        relative,
+                        &format!("a symlink resolves it to `{}`", target.display()),
+                    ));
+                }
+                Err(held::NotFound::Error(error)) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "failed to resolve the declared path `{}`: {error}",
+                            relative.display()
+                        ),
+                    ));
+                }
+            }
+        }
         if self.is_added(relative) {
             return Ok(false);
         }
@@ -349,7 +430,14 @@ impl<W: Write> WorkspaceArchive<W> {
             if !is_kept && sifted.is_some_and(|(by, place)| !by.selection.leads_on(place)) {
                 continue;
             }
+            if !self.include_hidden && crate::kept_paths::is_hidden_name(&name) {
+                self.skipped_hidden = true;
+                continue;
+            }
             let path = path.join(&name);
+            if self.cache && root_git(&path) {
+                continue;
+            }
             let Ok(stat) = directory.stat(&name) else {
                 continue;
             };
@@ -388,6 +476,12 @@ impl<W: Write> WorkspaceArchive<W> {
                     found = true;
                 }
                 // Named, never opened: that waits for whoever writes to it.
+                FileType::Fifo if self.cache => {
+                    if !self.warned_fifo {
+                        tracing::warn!("skipping FIFOs in CI cache archive");
+                        self.warned_fifo = true;
+                    }
+                }
                 FileType::Fifo => {
                     let mut header = nameless_header(&stat, tar::EntryType::Fifo);
                     self.builder.append_data(&mut header, &path, io::empty())?;
@@ -435,16 +529,57 @@ impl<W: Write> WorkspaceArchive<W> {
                 &format!("a symlink resolves it to `{}`", source.display()),
             ));
         }
+        if self.cache && root_git(relative) {
+            return Ok(false);
+        }
+        if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
+            self.skipped_hidden = true;
+            return Ok(false);
+        }
         let metadata = std::fs::metadata(&source)?;
         if metadata.is_dir() {
-            self.builder.append_dir_all(relative, &source)?;
+            if self.include_hidden && !self.cache {
+                self.builder.append_dir_all(relative, &source)?;
+                self.has_files = true;
+            } else {
+                self.append_dir_filtered(relative, &source)?;
+            }
         } else if metadata.is_file() {
             self.builder.append_path_with_name(&source, relative)?;
+            self.has_files = true;
         } else {
             return Ok(false);
         }
-        self.has_files = true;
         Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    fn append_dir_filtered(&mut self, relative: &Path, source: &Path) -> io::Result<()> {
+        if relative != Path::new("") && relative != Path::new(".") {
+            self.builder.append_dir(relative, source)?;
+        }
+        for entry in std::fs::read_dir(source)? {
+            self.builder.get_ref().stop.check()?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if self.cache && root_git(&relative.join(&name)) {
+                continue;
+            }
+            if !self.include_hidden && crate::kept_paths::is_hidden_name(&name) {
+                self.skipped_hidden = true;
+                continue;
+            }
+            let child_src = entry.path();
+            let child_rel = relative.join(&name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                self.append_dir_filtered(&child_rel, &child_src)?;
+            } else if kind.is_file() || kind.is_symlink() {
+                self.builder.append_path_with_name(&child_src, &child_rel)?;
+                self.has_files = true;
+            }
+        }
+        Ok(())
     }
 
     /// Write the archive trailer and hand the writer back.
@@ -478,7 +613,6 @@ fn nameless_header(stat: &rustix::fs::Stat, kind: tar::EntryType) -> tar::Header
 
 /// What an absolute link in a workspace may start with and stay in it: the
 /// workspace here, and in the job's container.
-#[cfg(unix)]
 fn names_of(workspace: &Path) -> [&Path; 2] {
     [workspace, Path::new(crate::ci_steps::CONTAINER_WORKSPACE)]
 }
@@ -516,6 +650,866 @@ pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
 pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
     std::fs::create_dir_all(destination)?;
     unpack_tar(reader, &destination.canonicalize()?, MOST_CLOSED)
+}
+
+/// Unpack what is in the directory `root` of a downloaded artifact archive into
+/// `into` inside `workspace`, enforcing strict artifact security and resource
+/// limits (`budget`, `stop`, symlink containment, entry type allowlist).
+pub(crate) fn unpack_artifact_part<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+) -> io::Result<()> {
+    unpack_part(reader, root, workspace, into, budget, stop, false)
+}
+
+pub fn unpack_cache<R: Read>(
+    reader: R,
+    workspace: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+) -> io::Result<()> {
+    std::fs::create_dir_all(workspace)?;
+    unpack_part(
+        reader,
+        Path::new(""),
+        workspace,
+        Path::new(""),
+        budget,
+        stop,
+        true,
+    )
+}
+
+fn root_git(path: &Path) -> bool {
+    path.components()
+        .find_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+#[cfg(unix)]
+fn unpack_part<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache: bool,
+) -> io::Result<()> {
+    let workspace = workspace.canonicalize()?;
+    let beside = crate::job_directory::unpacked_beside(&workspace);
+    crate::job_directory::remove(&beside)?;
+    std::fs::create_dir(&beside)?;
+    let lay = || {
+        // The files come under their new path before they meet the workspace, so that
+        // one way of laying them over it is enough.
+        let (unpacked, moved) = (beside.join("unpacked"), beside.join("moved"));
+        std::fs::create_dir(&unpacked)?;
+        std::fs::create_dir(&moved)?;
+        let from = unpack_tar_artifact(
+            reader,
+            &unpacked,
+            root,
+            MOST_CLOSED,
+            budget,
+            stop,
+            cache.then_some(workspace.as_path()),
+        )?;
+        stop.check()?;
+        let laid = if into.as_os_str().is_empty() {
+            from
+        } else {
+            let to = moved.join(into);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            held::Directory::rename_directory(&from, &to)?;
+            moved
+        };
+        held::lay_over(
+            &held::Directory::open_unpacked(&laid)?,
+            &held::Directory::open(&workspace)?,
+            &names_of(&workspace),
+        )
+    };
+    let laid = lay();
+    if let Err(error) = crate::job_directory::remove(&beside) {
+        tracing::warn!(path = %beside.display(), %error, "failed to remove what was unpacked");
+    }
+    laid
+}
+
+#[cfg(not(unix))]
+fn unpack_part<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache: bool,
+) -> io::Result<()> {
+    unpack_portable(reader, root, workspace, into, budget, stop, cache)
+}
+
+/// Platform-independent artifact unpacker used on non-Unix platforms (and
+/// directly exercised by Linux unit tests).
+///
+/// Unpacks into `<workspace>.unpacked` (recognised by `BESIDE_A_WORKSPACE` so
+/// runner startup cleanup sweeps leftovers after an abrupt kill) and moves
+/// entries straight into `workspace/into` without re-packing via `tar::Builder`,
+/// preserving hard links and enforcing `budget` and `stop` on every entry.
+#[cfg(any(not(unix), test))]
+#[cfg(test)]
+pub(crate) fn unpack_artifact_part_portable<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+) -> io::Result<()> {
+    unpack_portable(reader, root, workspace, into, budget, stop, false)
+}
+
+#[cfg(any(not(unix), test))]
+fn unpack_portable<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache: bool,
+) -> io::Result<()> {
+    let workspace = workspace.canonicalize()?;
+    let beside = crate::job_directory::unpacked_beside(&workspace);
+    crate::job_directory::remove(&beside)?;
+    std::fs::create_dir(&beside)?;
+    let lay = || {
+        let unpacked = beside.join("unpacked");
+        std::fs::create_dir(&unpacked)?;
+        let from = unpack_tar_artifact(
+            reader,
+            &unpacked,
+            root,
+            MOST_CLOSED,
+            budget,
+            stop,
+            cache.then_some(workspace.as_path()),
+        )?;
+        stop.check()?;
+        let (target_dir, created_leaf) = ensure_portable_target_dir(&workspace, into)?;
+        let saved_root_perms = if created_leaf && !into.as_os_str().is_empty() {
+            temporarily_open_dir(&from)?
+        } else {
+            let _ = temporarily_open_dir(&from)?;
+            None
+        };
+        lay_over_portable(&from, &target_dir, &workspace, budget, stop, 0)?;
+        if let Some(perms) = saved_root_perms {
+            std::fs::set_permissions(&target_dir, perms)?;
+        }
+        Ok(())
+    };
+    let laid = lay();
+    if let Err(error) = crate::job_directory::remove(&beside) {
+        tracing::warn!(path = %beside.display(), %error, "failed to remove what was unpacked");
+    }
+    laid
+}
+
+#[cfg(any(not(unix), test))]
+fn portable_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+#[cfg(any(not(unix), test))]
+fn check_portable_destination(workspace: &Path, destination: &Path) -> io::Result<()> {
+    if destination.strip_prefix(workspace).is_ok_and(root_git) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot unpack into the workspace .git",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<(PathBuf, bool)> {
+    let mut cur = workspace.to_path_buf();
+    let mut created_leaf = false;
+    for component in into.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        cur.push(part);
+        check_portable_destination(workspace, &cur)?;
+        created_leaf = false;
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if portable_link(&meta) => {
+                let resolved = match cur.canonicalize() {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_absent(&error) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "it is not a directory in the workspace",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                check_portable_destination(workspace, &resolved)?;
+                if !resolved.starts_with(workspace) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "a link leads it out of the workspace, to `{}`",
+                            resolved.display()
+                        ),
+                    ));
+                }
+                if !resolved.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "it is not a directory in the workspace",
+                    ));
+                }
+                cur = resolved;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "it is not a directory in the workspace",
+                ));
+            }
+            Err(error) if is_absent(&error) => {
+                std::fs::create_dir(&cur)?;
+                created_leaf = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((cur, created_leaf))
+}
+
+#[cfg(all(unix, test))]
+fn temporarily_open_dir(path: &Path) -> io::Result<Option<std::fs::Permissions>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let perms = std::fs::symlink_metadata(path)?.permissions();
+    let mode = perms.mode();
+    if mode & 0o700 == 0o700 {
+        return Ok(None);
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700))?;
+    Ok(Some(perms))
+}
+
+#[cfg(not(unix))]
+fn temporarily_open_dir(path: &Path) -> io::Result<Option<std::fs::Permissions>> {
+    let perms = std::fs::symlink_metadata(path)?.permissions();
+    if !perms.readonly() {
+        return Ok(None);
+    }
+    let mut writable = perms.clone();
+    writable.set_readonly(false);
+    std::fs::set_permissions(path, writable)?;
+    Ok(Some(perms))
+}
+
+#[cfg(any(not(unix), test))]
+fn lay_over_portable(
+    from_dir: &Path,
+    to_dir: &Path,
+    workspace: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    level: usize,
+) -> io::Result<()> {
+    stop.check()?;
+    if level > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unpacked directory tree is too deep",
+        ));
+    }
+    let _ = temporarily_open_dir(from_dir)?;
+    for entry in std::fs::read_dir(from_dir)? {
+        stop.check()?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let src = from_dir.join(&name);
+        let dst = to_dir.join(&name);
+        check_portable_destination(workspace, &dst)?;
+        let src_meta = std::fs::symlink_metadata(&src)?;
+        if src_meta.is_dir() {
+            match std::fs::symlink_metadata(&dst) {
+                Err(error) if is_absent(&error) => {
+                    let saved = temporarily_open_dir(&src)?;
+                    match std::fs::rename(&src, &dst) {
+                        Ok(()) => {
+                            if let Some(perms) = saved {
+                                std::fs::set_permissions(&dst, perms)?;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                            std::fs::create_dir(&dst)?;
+                            lay_over_portable(&src, &dst, workspace, budget, stop, level + 1)?;
+                            if let Some(perms) = saved {
+                                std::fs::set_permissions(&dst, perms)?;
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(perms) = saved {
+                                std::fs::set_permissions(&src, perms).ok();
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(dst_meta) if dst_meta.is_dir() && !portable_link(&dst_meta) => {
+                    lay_over_portable(&src, &dst, workspace, budget, stop, level + 1)?;
+                }
+                Ok(dst_meta) if portable_link(&dst_meta) => {
+                    let resolved = match dst.canonicalize() {
+                        Ok(resolved) => resolved,
+                        Err(error) if is_absent(&error) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "it is not a directory in the workspace",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    check_portable_destination(workspace, &resolved)?;
+                    if !resolved.starts_with(workspace) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "a link leads it out of the workspace, to `{}`",
+                                resolved.display()
+                            ),
+                        ));
+                    }
+                    if !resolved.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "it is not a directory in the workspace",
+                        ));
+                    }
+                    lay_over_portable(&src, &resolved, workspace, budget, stop, level + 1)?;
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "it is not a directory in the workspace",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            // File or symlink (including hard-linked files): remove an existing
+            // non-directory destination first so we never write through a symlink
+            // and Windows rename does not fail on an existing read-only target.
+            match std::fs::symlink_metadata(&dst) {
+                Ok(dst_meta) if dst_meta.is_dir() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::IsADirectory,
+                        format!("cannot replace directory `{}` with file", dst.display()),
+                    ));
+                }
+                Ok(dst_meta) => {
+                    #[cfg(not(unix))]
+                    {
+                        if dst_meta.file_type().is_symlink() {
+                            // On Windows a directory symlink / NTFS junction must be
+                            // removed with `remove_dir` while a file symlink uses
+                            // `remove_file`.
+                            std::fs::remove_file(&dst).or_else(|_| std::fs::remove_dir(&dst))?;
+                        } else {
+                            if dst_meta.permissions().readonly() {
+                                let mut perms = dst_meta.permissions();
+                                perms.set_readonly(false);
+                                std::fs::set_permissions(&dst, perms).ok();
+                            }
+                            std::fs::remove_file(&dst)?;
+                        }
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = dst_meta;
+                        std::fs::remove_file(&dst)?;
+                    }
+                }
+                Err(error) if is_absent(&error) => {}
+                Err(error) => return Err(error),
+            }
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                    copy_entry_within_budget(&src, &dst, &src_meta, budget, stop)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+fn copy_entry_within_budget(
+    src: &Path,
+    dst: &Path,
+    src_meta: &std::fs::Metadata,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+) -> io::Result<()> {
+    if src_meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, dst)?;
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(&target, dst)
+                .or_else(|_| std::os::windows::fs::symlink_dir(&target, dst))?;
+        }
+        return Ok(());
+    }
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        stop.check()?;
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = n as u64;
+        if chunk > budget.bytes_left {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file `{}` unpacked past the {}-byte unpacked size limit",
+                    dst.display(),
+                    budget.max_bytes
+                ),
+            ));
+        }
+        budget.bytes_left -= chunk;
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(())
+}
+
+/// The directory `root` of what was unpacked into `unpacked`, which no symlink leads to.
+fn part_of(unpacked: &Path, root: &Path) -> io::Result<PathBuf> {
+    let mut part = unpacked.to_path_buf();
+    for name in root.components() {
+        part.push(name);
+        if !std::fs::symlink_metadata(&part)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the archive has no directory `{}`", root.display()),
+            ));
+        }
+    }
+    Ok(part)
+}
+
+/// A reader that stops as soon as [`Stop`] is set.
+struct StoppableReader<R> {
+    inner: R,
+    stop: Stop,
+}
+
+impl<R: Read> Read for StoppableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stop.check()?;
+        self.inner.read(buf)
+    }
+}
+
+/// Create `destination/rel` one component at a time without ever following a
+/// symlink, refusing any path that encounters a symlink or non-directory.
+fn ensure_dir_without_symlinks(destination: &Path, rel: &Path) -> io::Result<()> {
+    let mut cur = destination.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "archive directory `{}` traverses symlink `{}`",
+                        rel.display(),
+                        part.to_string_lossy()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!(
+                        "archive directory `{}` collides with non-directory `{}`",
+                        rel.display(),
+                        part.to_string_lossy()
+                    ),
+                ));
+            }
+            Err(error) if is_absent(&error) => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a downloaded artifact archive with strict entry count, byte size,
+/// entry type and symlink-target checks, returning the unpacked `root` path.
+fn unpack_tar_artifact(
+    reader: impl Read,
+    destination: &Path,
+    root: &Path,
+    most_closed: usize,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache_workspace: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let (kind, operation) = if cache_workspace.is_some() {
+        ("cache", "cache restore")
+    } else {
+        ("artifact", "download-artifact step")
+    };
+    const OPEN: u32 = 0o700;
+    let reader = StoppableReader {
+        inner: reader,
+        stop: stop.clone(),
+    };
+    let (reader, headers) = crate::tar_headers::limited(reader, MOST_HEADERS, u64::MAX);
+    let mut archive = tar::Archive::new(reader);
+    let mut closed = BTreeMap::new();
+    let mut held = 0;
+    let mut brought = Brought::default();
+    let mut archive_entries = 0_u64;
+    for entry in archive.entries()? {
+        stop.check()?;
+        let mut entry = entry?;
+        let said = headers.allow(&mut entry)?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_global_extensions() {
+            continue;
+        }
+        archive_entries += 1;
+        if archive_entries > crate::artifact_files::MAX_ARCHIVE_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{kind} archive exceeds the limit of {} entries",
+                    crate::artifact_files::MAX_ARCHIVE_ENTRIES
+                ),
+            ));
+        }
+        if budget.entries_left == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{operation} exceeds the limit of {} unpacked entries",
+                    crate::artifact_files::MAX_DOWNLOAD_STEP_ENTRIES
+                ),
+            ));
+        }
+        budget.entries_left -= 1;
+
+        let raw_path = entry.path()?.into_owned();
+        if raw_path.as_os_str().to_string_lossy().contains('\0')
+            || !raw_path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{kind} entry `{}` escapes the destination directory",
+                    raw_path.display()
+                ),
+            ));
+        }
+        let path = plain(&raw_path);
+        if cache_workspace.is_some() && root_git(&path) {
+            tracing::warn!("skipping .git in CI cache archive");
+            continue;
+        }
+        #[cfg(windows)]
+        for part in path.components() {
+            if let Component::Normal(name) = part {
+                if let Some(name) = name.to_str() {
+                    crate::kept_files::check_windows_artifact_dir_name(name)
+                        .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
+                }
+            }
+        }
+
+        if entry_type.is_hard_link() {
+            unpack_hard_link(&mut entry, destination, &mut brought)?;
+            continue;
+        }
+        if entry_type.is_symlink() {
+            let target = entry.link_name()?.unwrap_or_default().into_owned();
+            if let Some(workspace) = cache_workspace {
+                check_cache_target(workspace, &path, &target)?;
+            } else {
+                check_symlink_target(&path, &target, root)?;
+            }
+            if entry.unpack_in(destination)? {
+                brought.note(destination, &path);
+            }
+            continue;
+        }
+        if entry_type.is_file() || entry_type.is_gnu_sparse() {
+            let declared = entry.size();
+            if declared > budget.bytes_left {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{kind} `{}` would unpack past the {}-byte unpacked size limit",
+                        path.display(),
+                        budget.max_bytes
+                    ),
+                ));
+            }
+            if entry.unpack_in(destination)? {
+                let actual = place_of(destination, &path)
+                    .and_then(|place| std::fs::symlink_metadata(place).ok())
+                    .map(|meta| meta.len())
+                    .unwrap_or(declared);
+                let charged = declared.max(actual);
+                if charged > budget.bytes_left {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{kind} `{}` unpacked past the {}-byte unpacked size limit",
+                            path.display(),
+                            budget.max_bytes
+                        ),
+                    ));
+                }
+                budget.bytes_left -= charged;
+                brought.note(destination, &path);
+            }
+            continue;
+        }
+        if !entry_type.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{kind} entry `{}` has unsupported file type {:?}",
+                    path.display(),
+                    entry_type
+                ),
+            ));
+        }
+
+        let waits = entry.header().mode().is_ok_and(|mode| mode & OPEN != OPEN);
+        let there = place_of(destination, &path);
+        if let Some(link) = there.filter(|there| there.is_symlink()) {
+            std::fs::remove_file(link)?;
+        }
+        if let Some((_, size)) = closed.remove(&path) {
+            held -= size;
+        }
+        if !waits {
+            entry.unpack_in(destination)?;
+            continue;
+        }
+        let size = size_of_val(&entry) + path.as_os_str().len() + said as usize;
+        held += size;
+        if held > most_closed {
+            return Err(io::Error::other(format!(
+                "the archive has too many directories that nobody may write to: they take \
+                 more than {most_closed} bytes of memory"
+            )));
+        }
+        closed.insert(path, (entry, size));
+    }
+    // Create any still-absent closed directories strictly inside `root`
+    // component-by-component without following symlinks (H1), and skip closed
+    // ancestor directories above `root` (M5) because only `root` is laid into
+    // `workspace`.
+    let in_root = |path: &Path| root.as_os_str().is_empty() || path.starts_with(root);
+    for path in closed.keys().filter(|path| in_root(path)) {
+        stop.check()?;
+        ensure_dir_without_symlinks(destination, path)?;
+    }
+    let from = part_of(destination, root)?;
+    for (path, (mut directory, _)) in closed.into_iter().rev() {
+        stop.check()?;
+        if !in_root(&path) {
+            continue;
+        }
+        directory.unpack_in(destination)?;
+    }
+    Ok(from)
+}
+
+/// Refuse a symlink entry whose target is absolute, empty, contains NUL, uses
+/// `..` after a normal path segment (`d/../..`), or starts with more `..`
+/// components than the symlink's real directory depth below `root`.
+///
+/// Because unpacking never traverses symlinks when creating parent directories,
+/// every symlink's parent is a real directory at depth `depth`. When every
+/// symlink in `workspace` obeys this rule (all `..` strictly at the front, count
+/// `<= depth`, followed only by normal components), no chain or replacement of
+/// symlinks across any number of artifacts can ever climb above `root`.
+// Cache links may point to system tools and sibling dependency stores.
+// Inspect links inside either workspace namespace without opening their targets.
+fn check_cache_target(workspace: &Path, entry: &Path, target: &Path) -> io::Result<()> {
+    if target.as_os_str().is_empty() || target.to_string_lossy().contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cache symlink has an empty or NUL target",
+        ));
+    }
+    let base = entry.parent().unwrap_or(Path::new(""));
+    let mut path = workspace.join(base).join(target);
+    let names = names_of(workspace);
+    // Bound existing workspace link chains, including cycles.
+    'resolve: for _ in 0..40 {
+        let mut resolved = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    resolved.pop();
+                    continue;
+                }
+                _ => resolved.push(part),
+            }
+            let Some(relative) = names
+                .iter()
+                .find_map(|name| resolved.strip_prefix(name).ok())
+            else {
+                continue;
+            };
+            if root_git(relative) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache symlink `{}` points into the workspace .git",
+                        entry.display()
+                    ),
+                ));
+            }
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(link) = std::fs::read_link(workspace.join(relative)) {
+                resolved.pop();
+                path = resolved.join(link).join(parts.as_path());
+                continue 'resolve;
+            }
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "too many links in cache symlink target",
+    ))
+}
+
+fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Result<()> {
+    let target_str = target.to_string_lossy();
+    if target.as_os_str().is_empty() || target_str.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "symlink `{}` has an empty or NUL target",
+                entry_path.display()
+            ),
+        ));
+    }
+    let rel = if !root.as_os_str().is_empty() {
+        entry_path.strip_prefix(root).unwrap_or(entry_path)
+    } else {
+        entry_path
+    };
+    let depth = rel
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    let mut leading_parents = 0usize;
+    let mut seen_normal = false;
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                seen_normal = true;
+            }
+            Component::ParentDir => {
+                if seen_normal {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "symlink `{}` points to `{}`, which uses `..` after a path segment \
+                             (only leading `..` components are permitted)",
+                            entry_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+                leading_parents += 1;
+                if leading_parents > depth {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "symlink `{}` points to `{}`, which leaves the destination directory",
+                            entry_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "symlink `{}` points to absolute path `{}`, which leaves the destination \
+                         directory",
+                        entry_path.display(),
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The most an archive may say about a file before its content. A path has some
@@ -1769,5 +2763,271 @@ mod tests {
                 ("dist/inner/z.txt".to_string(), b"beside it".to_vec()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::artifact_files::UnpackBudget;
+
+    #[cfg(unix)]
+    fn restore(
+        portable: bool,
+        workspace: &Path,
+        link: Option<&Path>,
+        child: bool,
+    ) -> io::Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        if let Some(target) = link {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_mode(0o777);
+            h.set_size(0);
+            archive.append_link(&mut h, "alias", target).unwrap();
+        }
+        if child {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_size(1);
+            archive
+                .append_data(&mut h, "alias/config", &b"x"[..])
+                .unwrap();
+        }
+        let bytes = archive.into_inner().unwrap();
+        let budget = &mut UnpackBudget::for_step(None);
+        let stop = &Stop::default();
+        if portable {
+            unpack_portable(
+                &bytes[..],
+                Path::new(""),
+                workspace,
+                Path::new(""),
+                budget,
+                stop,
+                true,
+            )
+        } else {
+            unpack_cache(&bytes[..], workspace, budget, stop)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_links_keep_external_targets_but_never_write_through_them() {
+        for portable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().join("job");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            for target in [
+                Path::new("/usr/bin/python3"),
+                Path::new("../outside"),
+                outside.as_path(),
+            ] {
+                restore(portable, &workspace, Some(target), false).unwrap();
+                assert_eq!(std::fs::read_link(workspace.join("alias")).unwrap(), target);
+                assert!(restore(portable, &workspace, None, true).is_err());
+                assert!(!outside.join("config").exists());
+                std::fs::remove_file(workspace.join("alias")).unwrap();
+            }
+            assert!(restore(portable, &workspace, Some(&outside), true).is_err());
+            assert!(!outside.join("config").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_refuses_links_to_root_git() {
+        for portable in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let git = workspace.path().join(".git");
+            std::fs::create_dir(&git).unwrap();
+            std::os::unix::fs::symlink(".git", workspace.path().join("inner")).unwrap();
+            for target in [
+                Path::new(".git"),
+                Path::new("dir/../.git/config"),
+                Path::new("/workspace/.git/config"),
+                Path::new("inner/config"),
+                git.as_path(),
+            ] {
+                assert!(
+                    restore(portable, workspace.path(), Some(target), false).is_err(),
+                    "{target:?}, portable={portable}"
+                );
+                assert!(workspace.path().join("alias").symlink_metadata().is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_overlay_never_writes_through_an_existing_git_alias() {
+        for portable in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let git = workspace.path().join(".git");
+            std::fs::create_dir(&git).unwrap();
+            std::os::unix::fs::symlink(".git", workspace.path().join("inner")).unwrap();
+            std::os::unix::fs::symlink("inner", workspace.path().join("alias")).unwrap();
+            let result = restore(portable, workspace.path(), None, true);
+            assert!(!git.join("config").exists(), "portable={portable}");
+            assert!(result.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_skips_fifos_and_still_restores_the_directory() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("data"), b"file").unwrap();
+        for name in ["pipe1", "pipe2"] {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(src.path().join(name))
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut archive = WorkspaceArchive::new(src.path(), Vec::new())
+            .unwrap()
+            .for_cache();
+        archive.append_declared(&[".".into()]).unwrap();
+        let bytes = archive.finish().unwrap();
+        unpack_cache(
+            &bytes[..],
+            dst.path(),
+            &mut UnpackBudget::for_step(None),
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dst.path().join("data")).unwrap(), b"file");
+        assert!(!dst.path().join("pipe1").exists());
+        assert!(!dst.path().join("pipe2").exists());
+    }
+
+    #[test]
+    fn cache_does_not_transfer_git_or_exceed_the_download_budget() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for (dir, bytes) in [(&src, "before"), (&dst, "after")] {
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            std::fs::write(dir.path().join(".git/config"), bytes).unwrap();
+        }
+        std::fs::write(src.path().join(".lock"), b"1234").unwrap();
+        let archive = |cache: bool| {
+            let mut out = WorkspaceArchive::new(src.path(), Vec::new()).unwrap();
+            if cache {
+                out = out.for_cache();
+            }
+            out.append_declared(&[".".into()]).unwrap();
+            out.finish().unwrap()
+        };
+        let packed = archive(true);
+        assert!(tar::Archive::new(&packed[..])
+            .entries()
+            .unwrap()
+            .all(|e| !root_git(&e.unwrap().path().unwrap())));
+        let stop = Stop::default();
+        for bytes in [&packed, &archive(false)] {
+            unpack_cache(
+                &bytes[..],
+                dst.path(),
+                &mut UnpackBudget::for_step(None),
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(dst.path().join(".git/config")).unwrap(),
+                b"after"
+            );
+            assert_eq!(std::fs::read(dst.path().join(".lock")).unwrap(), b"1234");
+        }
+        let mut budget = UnpackBudget::for_step(Some(3));
+        assert!(unpack_cache(&packed[..], dst.path(), &mut budget, &stop)
+            .unwrap_err()
+            .to_string()
+            .contains("size limit"));
+        let mut budget = UnpackBudget::for_step(None);
+        budget.entries_left = 0;
+        assert!(unpack_cache(&packed[..], dst.path(), &mut budget, &stop)
+            .unwrap_err()
+            .to_string()
+            .contains("entries"));
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Fifo);
+        tar.append_data(&mut header, "pipe", io::empty()).unwrap();
+        let archive = tar.into_inner().unwrap();
+        let error = unpack_cache(
+            &archive[..],
+            dst.path(),
+            &mut UnpackBudget::for_step(None),
+            &stop,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("cache entry") && error.contains("unsupported"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_cleanup_waits_for_canceled_unpack() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().to_owned();
+        let work = crate::work_lock::WorkLock::new(None, ());
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, go) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(work.clone().scope(async move {
+            let stopping = crate::packing::StopOnDrop::default();
+            let stop = stopping.stop();
+            crate::work_lock::run_blocking(move || {
+                let mut tar = tar::Builder::new(Vec::new());
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(65536);
+                tar.append_data(&mut header, "payload", io::repeat(1).take(65536))
+                    .unwrap();
+                let mut bytes = io::Cursor::new(tar.into_inner().unwrap());
+                let mut entered = Some(entered);
+                let read = move |buf: &mut [u8]| {
+                    if bytes.position() >= 512 {
+                        if let Some(entered) = entered.take() {
+                            entered.send(()).unwrap();
+                            go.recv().unwrap();
+                        }
+                    }
+                    bytes.read(buf)
+                };
+                struct Reader<F>(F);
+                impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Reader<F> {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        (self.0)(buf)
+                    }
+                }
+                unpack_cache(
+                    Reader(read),
+                    &target,
+                    &mut UnpackBudget::for_step(None),
+                    &stop,
+                )
+            })
+            .await
+        }));
+        started.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), work.drain())
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        work.drain().await;
+        assert!(!workspace.path().join("payload").exists());
     }
 }

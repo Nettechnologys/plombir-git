@@ -149,7 +149,7 @@ struct RouteExpectation {
 /// holds every recorded request to the row that claims it, so a probe pointed at
 /// another route — or a route renamed on either side — fails here instead of
 /// quietly changing what the artefact claims.
-const ROUTE_EXPECTATIONS: [RouteExpectation; 15] = [
+const ROUTE_EXPECTATIONS: [RouteExpectation; 18] = [
     RouteExpectation {
         probe: "register_runner",
         method: "POST",
@@ -201,6 +201,11 @@ const ROUTE_EXPECTATIONS: [RouteExpectation; 15] = [
         route: "/api/v1/runners/{id}/jobs/{job_id}/cache",
     },
     RouteExpectation {
+        probe: "restore_cache_versioned",
+        method: "POST",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/cache/restore",
+    },
+    RouteExpectation {
         probe: "save_cache",
         method: "PUT",
         route: "/api/v1/runners/{id}/jobs/{job_id}/cache",
@@ -214,6 +219,16 @@ const ROUTE_EXPECTATIONS: [RouteExpectation; 15] = [
         probe: "publish_artifact",
         method: "POST",
         route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts",
+    },
+    RouteExpectation {
+        probe: "list_job_artifacts",
+        method: "GET",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts",
+    },
+    RouteExpectation {
+        probe: "download_job_artifact",
+        method: "GET",
+        route: "/api/v1/runners/{id}/jobs/{job_id}/artifacts/{artifact_id}",
     },
     RouteExpectation {
         probe: "deregister_runner",
@@ -235,6 +250,7 @@ fn probe_path(route: &str, runner_id: i64, job_id: i64) -> String {
         // The step probe reports step 1.
         .replace("{number}", "1")
         .replace("{key}", PROBE_ACTION_KEY)
+        .replace("{artifact_id}", "1")
 }
 
 /// The archive key the action probe asks for.
@@ -532,6 +548,26 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
         .await,
     );
     record_probe(
+        "restore_cache_versioned",
+        probe(&recorder, "restore_cache_versioned", async {
+            rg_runner::api::restore_cache_versioned(
+                &client,
+                &base,
+                runner_id,
+                job_id,
+                token,
+                cache_key,
+                &[],
+                &"0".repeat(64),
+                true,
+                &workspace,
+                None,
+            )
+            .await
+        })
+        .await,
+    );
+    record_probe(
         "save_cache",
         probe(&recorder, "save_cache", async {
             rg_runner::api::save_cache(
@@ -568,6 +604,24 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 token,
                 "probe.tar",
                 artifact.to_string_lossy().as_ref(),
+            )
+            .await
+        })
+        .await,
+    );
+    record_probe(
+        "list_job_artifacts",
+        probe(&recorder, "list_job_artifacts", async {
+            rg_runner::api::list_job_artifacts(&client, &base, runner_id, job_id, token).await
+        })
+        .await,
+    );
+    record_probe(
+        "download_job_artifact",
+        probe(&recorder, "download_job_artifact", async {
+            let spool = workspace.join("probe-download.tar");
+            rg_runner::api::download_job_artifact(
+                &client, &base, runner_id, job_id, token, 1, &spool, 1024, None,
             )
             .await
         })

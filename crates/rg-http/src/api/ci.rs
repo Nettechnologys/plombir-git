@@ -1181,6 +1181,7 @@ pub async fn trigger_pipeline(
             // The event a workflow can actually declare. See
             // `rg_core::ci::WORKFLOW_DISPATCH_EVENT`.
             trigger_type: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             // A manual run has no previous revision of its own; a `paths:`
@@ -1352,6 +1353,7 @@ pub async fn retry_pipeline(
             // that distinction is wanted it needs a field of its own rather
             // than the event name (card_e87a1b6f9633).
             trigger_type: &pipeline.trigger_type,
+            event_action: None,
             // The rest of the run's provenance, read back off the same row for
             // the same reason (card_74d58ec3ac1e). Both used to be `None` here,
             // which is not "this run had none" but "ask the repository as it

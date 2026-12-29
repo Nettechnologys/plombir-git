@@ -51,6 +51,11 @@ async fn create_assigned_job(
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner_id)
         .await
         .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(db, job.id, None)
+            .await
+            .unwrap()
+    );
     (pipeline.id, job.id)
 }
 

@@ -836,6 +836,16 @@ impl AppState {
             .spawn_pull_request_ci(&self.db, pr, actor_id);
     }
 
+    pub fn spawn_pull_request_ci_for_action(
+        &self,
+        pr: rg_db::entities::pull_request::Model,
+        action: Option<&'static str>,
+        actor_id: Option<i64>,
+    ) {
+        self.post_push_context()
+            .spawn_pull_request_ci_for_action(&self.db, pr, action, actor_id);
+    }
+
     /// This process's CI wiring, in the borrowed form a pipeline-triggering
     /// path takes (the merge queue, the pull-request trigger).
     /// What an assignment to a bot needs to start an agent run
@@ -862,6 +872,31 @@ impl AppState {
             notifier: Some(self.notifier()),
             storage_limits: self.storage_limits,
         }
+    }
+
+    /// Trigger `on: release` CI for a newly published release, tracked on
+    /// `delivery_tracker` so graceful shutdown drains it.
+    pub fn spawn_release_ci(
+        &self,
+        repo_id: i64,
+        actor_id: i64,
+        tag_name: String,
+        event_action: &'static str,
+    ) {
+        let state = self.clone();
+        self.delivery_tracker.spawn(async move {
+            let ci = state.pipeline_ci();
+            rg_core::release::ci::trigger_release_ci_best_effort(
+                &state.db,
+                &state.repo_root,
+                repo_id,
+                actor_id,
+                &tag_name,
+                event_action,
+                &ci,
+            )
+            .await;
+        });
     }
 }
 
@@ -1853,7 +1888,7 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         };
         match reset {
             Ok(handed_back) => {
-                crate::api::runners::after_hand_back(state, handed_back).await;
+                crate::api::runners::after_hand_back(state, job_id, handed_back).await;
             }
             Err(e) => {
                 tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
