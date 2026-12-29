@@ -10121,9 +10121,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     // 2b. Renamed default branch (`main` -> `trunk`) switches fallback scope immediately.
     let preferred = post_restore(pr_job, "other", vec!["Linux-ключ-1", "Linux-ключ-9"]).await;
     assert_eq!(preferred.bytes().await.unwrap().as_ref(), b"main-bytes");
+    let other_mg = make_ref_job("refs/merge-queue/9", "other-mg").await;
     let (one, two) = tokio::join!(
         put_versioned(mg_job, "race", b"one".to_vec()),
-        put_versioned(mg_job, "race", b"two".to_vec())
+        put_versioned(other_mg, "race", b"two".to_vec())
     );
     assert_eq!(one.status(), StatusCode::NO_CONTENT);
     assert_eq!(two.status(), StatusCode::NO_CONTENT);
@@ -10891,6 +10892,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo lock > Cargo.lock
+      - id: checked
+        uses: actions/checkout@v4
+        if: hashFiles('Cargo.lock') != ''
+      - run: test '${{ steps.checked.outcome }}' = success
       - uses: actions/cache@v4
         if: hashFiles('Cargo.lock') != '' && runner.os != ''
         with: {path: out, key: test}
@@ -11029,4 +11034,62 @@ jobs:
             }
         }
     }
+}
+
+#[tokio::test]
+async fn cache_old_wire_format_maps_only_actions_to_versioned_keys() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "legacy-wire").await;
+    let id = job(&db, seeded.stage_id, "legacy", &["echo hi"]).await;
+    change(&db, id, |row| {
+        row.steps = Set(Some(r#"[{"run":"echo hi"}]"#.into()));
+        row.cache_key = Set(Some("ключ".into()));
+        row.cache_paths = Set(Some(r#"["out"]"#.into()));
+    })
+    .await;
+    let old = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+    change(&db, id, |row| row.cache_key = Set(Some("plain".into()))).await;
+    let claimed = poll(&base, &seeded, Some("11")).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    let client = reqwest::Client::new();
+    let token = &seeded.runner_token;
+    let url = format!("{base}/api/v1/runners/{}/jobs/{id}", seeded.runner_id);
+    let put = || {
+        client
+            .put(format!("{url}/cache"))
+            .bearer_auth(token)
+            .header("x-cache-key", "plain")
+            .body("tar")
+    };
+    assert_eq!(put().send().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        client
+            .post(format!("{url}/start"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(put().send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    let version = rg_core::ci::cache_paths_version(&["out".into()]);
+    let read=client.post(format!("{url}/cache/restore")).bearer_auth(token)
+        .json(&serde_json::json!({"key":"plain","version":version,"lookup_only":false,"restore_keys":[]})).send().await.unwrap();
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(read.bytes().await.unwrap().as_ref(), b"tar");
+    let get = || {
+        client
+            .get(format!("{url}/cache"))
+            .bearer_auth(token)
+            .header("x-cache-key", "plain")
+    };
+    assert_eq!(
+        get().send().await.unwrap().bytes().await.unwrap().as_ref(),
+        b"tar"
+    );
+    change(&db, id, |row| row.steps = Set(None)).await;
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
 }
