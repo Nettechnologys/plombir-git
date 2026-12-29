@@ -543,14 +543,8 @@ where
             (Some(planned), Some(bot_id)) => {
                 let trigger_key =
                     crate::agent::run::assignment_trigger_key(issue.id, bot_id, assigned_at);
-                match crate::agent::run::reserve_for_new_issue(
-                    db,
-                    &txn,
-                    planned,
-                    &issue,
-                    &trigger_key,
-                )
-                .await
+                match crate::agent::run::reserve_for_new_issue(&txn, planned, &issue, &trigger_key)
+                    .await
                 {
                     Ok(reservation) => Some(reservation),
                     Err(error) => {

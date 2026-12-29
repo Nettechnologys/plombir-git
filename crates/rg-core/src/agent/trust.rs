@@ -1093,11 +1093,7 @@ pub fn task_branch(bot: &str, number: i64, title: &str) -> String {
 /// instruction, then the issue's title and body, then its comments by people
 /// with write access, all sanitised and at most [`MAX_TASK_CHARS`] long.
 pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Result<String> {
-    let comments = if source.issue.id == 0 {
-        Vec::new()
-    } else {
-        rg_db::ops::issue_comment_ops::list_by_issue(db, source.issue.id).await?
-    };
+    let comments = rg_db::ops::issue_comment_ops::list_by_issue(db, source.issue.id).await?;
     let trusted = trusted_authors(
         db,
         source.repository,
@@ -1119,6 +1115,21 @@ pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Resu
         .collect();
     let left_out = comments.len() - shown.len();
 
+    Ok(format_issue_task(source, &shown, &names, left_out))
+}
+
+/// Write the task file of a brand-new issue that has no comments yet, without
+/// touching the database.
+pub(super) fn write_task_without_comments(source: TaskSource<'_>) -> String {
+    format_issue_task(source, &[], &HashMap::new(), 0)
+}
+
+fn format_issue_task(
+    source: TaskSource<'_>,
+    shown: &[&rg_db::entities::issue_comment::Model],
+    names: &HashMap<i64, String>,
+    left_out: usize,
+) -> String {
     let TaskSource {
         repository,
         owner,
@@ -1155,7 +1166,7 @@ pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Resu
     );
     if !shown.is_empty() {
         task.push_str("\n## Comments by people with write access\n");
-        for comment in &shown {
+        for comment in shown {
             task.push_str(&format!(
                 "\n### @{} on {}\n\n{}\n",
                 names[&comment.author_id],
@@ -1170,7 +1181,7 @@ pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Resu
              bots, or imported from another platform are left out of this task.\n"
         ));
     }
-    Ok(bounded(task, MAX_TASK_CHARS))
+    bounded(task, MAX_TASK_CHARS)
 }
 
 /// What the task file of an iteration on a pull request is written from

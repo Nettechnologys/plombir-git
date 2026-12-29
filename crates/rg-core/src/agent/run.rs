@@ -633,30 +633,21 @@ async fn try_plan_new_issue_assignment(
 /// Format the task for a newly inserted `issue` (which has its allocated number
 /// and zero comments) and write the run in the creation transaction `txn`.
 pub async fn reserve_for_new_issue(
-    db: &DatabaseConnection,
     txn: &sea_orm::DatabaseTransaction,
     planned: &PlannedNewIssue,
     issue: &issue::Model,
     trigger_key: &str,
 ) -> Result<Reservation> {
     let mut run = planned.planned.clone();
-    // Brand-new issue: `id = 0` tells `write_task` there are no comments to
-    // read, so no query goes out over `db` while `txn` is open.
-    let mut unpersisted = issue.clone();
-    unpersisted.id = 0;
-    run.task = super::trust::write_task(
-        db,
-        super::trust::TaskSource {
-            repository: &planned.repository,
-            owner: &run.speaker.owner,
-            name: &run.speaker.name,
-            issue: &unpersisted,
-            bot: &run.speaker.bot,
-            assigner: &planned.assigner,
-            commit_sha: &run.commit_sha,
-        },
-    )
-    .await?;
+    run.task = super::trust::write_task_without_comments(super::trust::TaskSource {
+        repository: &planned.repository,
+        owner: &run.speaker.owner,
+        name: &run.speaker.name,
+        issue,
+        bot: &run.speaker.bot,
+        assigner: &planned.assigner,
+        commit_sha: &run.commit_sha,
+    });
     reserve(txn, &run, issue.id, trigger_key).await
 }
 

@@ -104,10 +104,12 @@ fn git(args: &[&str], cwd: Option<&Path>) {
 
 struct Fixture {
     base: String,
+    state: rg_http::AppState,
     db: rg_db::DatabaseConnection,
     ci: Arc<RecordingCiEngine>,
     owner: String,
     owner_id: i64,
+    private_repo_id: i64,
     /// Collaborator with read-only access to the private repo, and a reader of
     /// the public repo.
     reader: String,
@@ -236,10 +238,12 @@ impl Fixture {
 
         Self {
             base,
+            state,
             db,
             ci,
             owner,
             owner_id,
+            private_repo_id: private_repo.id,
             reader,
             reader_id,
             stranger_id,
@@ -290,6 +294,20 @@ impl Fixture {
             .unwrap()
             .into_iter()
             .map(|c| c.body)
+            .collect()
+    }
+
+    async fn audited(&self, action: &str) -> Vec<Value> {
+        use sea_orm::QueryOrder as _;
+        rg_db::entities::audit_log::Entity::find()
+            .filter(rg_db::entities::audit_log::Column::Action.eq(action))
+            .order_by_asc(rg_db::entities::audit_log::Column::Id)
+            .all(&self.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.details)
+            .map(|details| serde_json::from_str::<Value>(&details).unwrap())
             .collect()
     }
 }
@@ -543,4 +561,112 @@ async fn assigning_a_bot_on_create_launches_its_run_and_mcp_forwards_it() {
     assert_eq!(created_via_mcp["assignee"], BOT);
     assert_eq!(f.runs().await.len(), 2, "MCP create_issue launched the bot");
     assert_eq!(f.ci.take().len(), 1);
+}
+
+/// Neither a bot account nor an agent run's token can trigger a bot run by
+/// assigning a bot on issue creation: the issue is still created with the
+/// assignee saved, but the run is refused as `not_a_person` so bots cannot
+/// chain runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
+    let f = Fixture::create().await;
+
+    // 1. A second bot with write access creates an issue assigned to `BOT`.
+    let helper_bot = "helper-creator-bot";
+    let resp = f
+        .http
+        .post(format!("{}/api/v1/users/bots", f.base))
+        .bearer_auth(&f.owner)
+        .json(&json!({ "username": helper_bot, "display_name": "Helper bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+
+    let resp = f
+        .http
+        .post(format!(
+            "{}/api/v1/repos/alice/secret/collaborators",
+            f.base
+        ))
+        .bearer_auth(&f.owner)
+        .json(&json!({ "username": helper_bot, "permission": "write" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+
+    let resp = f
+        .http
+        .post(format!("{}/api/v1/users/bots/{helper_bot}/tokens", f.base))
+        .bearer_auth(&f.owner)
+        .json(&json!({ "name": "helper-token" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let helper_token = resp.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .expect("bot token")
+        .to_string();
+
+    let (status, created_by_bot) = f
+        .post_issue(
+            "secret",
+            &helper_token,
+            json!({ "title": "From bot", "assignee": BOT }),
+        )
+        .await;
+    assert_eq!(status, 201, "{created_by_bot}");
+    assert_eq!(created_by_bot["assignee_id"], f.bot.id);
+    assert_eq!(created_by_bot["assignee"], BOT);
+    assert!(
+        f.runs().await.is_empty(),
+        "bot assignment must start no run"
+    );
+    assert!(
+        f.ci.take().is_empty(),
+        "bot assignment must queue no pipeline"
+    );
+    let refused = f.audited("agent.run_refused").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["reason"], "not_a_person", "{refused:?}");
+
+    // 2. An agent run token — even carrying a human's `user_id` — starts no
+    //    run when creating an issue assigned to a bot.
+    let run_context = rg_core::auth::credential_context::CredentialContext {
+        user_id: f.owner_id,
+        deny_protected_writes: true,
+        write_ref_prefix: Some(format!("agent/{BOT}/")),
+        agent_run_attempt_id: Some(1),
+        ..Default::default()
+    };
+    let created_by_run = rg_core::auth::credential_context::scope(
+        run_context,
+        rg_core::issue::service::create_issue(
+            &f.state.db_pools(),
+            f.private_repo_id,
+            f.owner_id,
+            "From agent run token".to_string(),
+            None,
+            None,
+            None,
+            Some(f.bot.id),
+            Some(&f.state.agent_run_launcher()),
+        ),
+    )
+    .await
+    .expect("core create_issue succeeds while refusing bot run");
+    assert_eq!(created_by_run.assignee_id, Some(f.bot.id));
+    assert!(
+        f.runs().await.is_empty(),
+        "run-token assignment must start no run"
+    );
+    assert!(
+        f.ci.take().is_empty(),
+        "run-token assignment must queue no pipeline"
+    );
+    let refused = f.audited("agent.run_refused").await;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused[1]["reason"], "not_a_person", "{refused:?}");
 }
