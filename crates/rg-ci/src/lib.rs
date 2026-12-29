@@ -25609,10 +25609,7 @@ runs:
         let (status, log) = run_log(&ok_fix, pid).await;
         assert_eq!(status, "success", "{log}");
         assert!(log.contains("outcome=success conclusion=success"), "{log}");
-        let ok_jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&ok_fix.db, pid)
-            .await
-            .unwrap();
-        let ok_artifacts = rg_db::ops::artifact_ops::list_by_job(&ok_fix.db, ok_jobs[0].id)
+        let ok_artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&ok_fix.db, pid)
             .await
             .unwrap();
         assert_eq!(
@@ -25634,10 +25631,7 @@ runs:
         let (status, log) = run_log(&fail_fix, pid).await;
         assert_eq!(status, "success", "{log}");
         assert!(log.contains("outcome=failure conclusion=success"), "{log}");
-        let fail_jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&fail_fix.db, pid)
-            .await
-            .unwrap();
-        let fail_artifacts = rg_db::ops::artifact_ops::list_by_job(&fail_fix.db, fail_jobs[0].id)
+        let fail_artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fail_fix.db, pid)
             .await
             .unwrap();
         assert!(
@@ -25679,30 +25673,31 @@ jobs:
         ])
         .await;
         let pid = trigger(&mat_fix, policy.clone()).await.unwrap();
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_for_pipeline(&mat_fix.db, pid)
+        let mut runner = runner::PipelineRunner::new_local_only(
+            mat_fix.db.clone(),
+            mat_fix.temp.path(),
+            &mat_fix.repo_path,
+            pid,
+        );
+        runner.set_repo_id(mat_fix.repo_id);
+        runner.set_allow_host_runner(true);
+        runner.run().await.unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&mat_fix.db, pid)
             .await
             .unwrap();
         assert_eq!(jobs.len(), 2);
         let mut saw_a = false;
         let mut saw_b = false;
         for job in jobs {
-            let log = {
-                let runner = PipelineRunner::new(mat_fix.db.clone(), mat_fix.repo_root.clone());
-                let _ = runner.run_pending_jobs().await;
-                rg_db::ops::pipeline_ops::get_job_by_id(&mat_fix.db, job.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            };
-            let text = log.log.unwrap_or_default();
-            if log.name.contains("a") {
+            let text = job.log.unwrap_or_default();
+            if job.name.contains("a") {
                 saw_a = true;
-                assert_eq!(log.status, "failed", "{text}");
+                assert_eq!(job.status, "failed", "{text}");
                 assert!(text.contains("recovery-ran-a"), "{text}");
                 assert!(!text.contains("inner-failure-should-not-run"), "{text}");
             } else {
                 saw_b = true;
-                assert_eq!(log.status, "success", "{text}");
+                assert_eq!(job.status, "success", "{text}");
                 assert!(text.contains("ok-b"), "{text}");
                 assert!(!text.contains("recovery-ran-b"), "{text}");
             }
