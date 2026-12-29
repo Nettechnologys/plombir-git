@@ -107,6 +107,8 @@ impl Wanted {
                 self.path
             ));
         }
+        #[cfg(windows)]
+        check_windows_download_path(Path::new(&self.path))?;
         Ok(())
     }
 
@@ -168,6 +170,20 @@ impl Wanted {
         }
         Ok(selected)
     }
+}
+
+/// Validate every normal component of a download `path:` against Windows
+/// reserved device names and trailing dots/spaces so failures produce a clear
+/// message instead of a raw OS error.
+pub fn check_windows_download_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            if let Some(name) = part.to_str() {
+                crate::kept_files::check_windows_component_name("download path component", name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `path` without its `.` and trailing `/`.
@@ -662,5 +678,381 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("visible.txt")).unwrap(), b"ok");
         assert!(!dst.join(".env").exists());
         assert!(!dst.join(".secret").exists());
+    }
+
+    #[test]
+    fn windows_download_path_rejects_reserved_names_with_clear_error() {
+        for bad in [
+            "CON",
+            "out/NUL",
+            "a/COM1.txt",
+            "sub/trailing.",
+            "out/space ",
+        ] {
+            let err = check_windows_download_path(Path::new(bad)).unwrap_err();
+            assert!(
+                err.contains("download path component") && err.contains("Windows"),
+                "{bad}: {err}"
+            );
+        }
+        for ok in [".", "out", "dist/linux-x64", "SARIF file/sub"] {
+            assert_eq!(check_windows_download_path(Path::new(ok)), Ok(()), "{ok}");
+        }
+    }
+
+    /// Round 2 #1: non-Unix portable unpacker preserves hard links without
+    /// expanding them into full copies, enforces `UnpackBudget` and `Stop`,
+    /// and cleans `<workspace>.unpacked` on exit.
+    #[cfg(unix)]
+    #[test]
+    fn portable_unpack_preserves_hard_links_enforces_budget_and_stop_and_cleans_unpacked_dir() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(src.join("dist")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // 1 file of 256 KiB + 64 hard links = 16 MiB if expanded, 256 KiB if preserved.
+        let payload = vec![b'X'; 256 * 1024];
+        std::fs::write(src.join("dist/blob.bin"), &payload).unwrap();
+        for i in 0..64 {
+            std::fs::hard_link(
+                src.join("dist/blob.bin"),
+                src.join(format!("dist/link-{i:02}.bin")),
+            )
+            .unwrap();
+        }
+
+        let archive_path = temp.path().join("hardlinks.tar");
+        let paths = vec!["dist".to_owned()];
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut ar = WorkspaceArchive::new(&src, file)
+                .unwrap()
+                .of_an_artifact(&paths)
+                .unwrap();
+            ar.append_declared(&paths).unwrap();
+            ar.finish().unwrap();
+        }
+
+        // Budget is 1 MiB — far smaller than 65 * 256 KiB = 16.25 MiB if hard links were expanded.
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        let open = || std::fs::File::open(&archive_path).map(io::BufReader::new);
+        let root = read_root(open().unwrap()).unwrap();
+        crate::workspace_archive::unpack_artifact_part_portable(
+            open().unwrap(),
+            &root,
+            &dst,
+            Path::new("out"),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+
+        let base_meta = std::fs::metadata(dst.join("out/blob.bin")).unwrap();
+        assert_eq!(base_meta.len(), payload.len() as u64);
+        for i in 0..64 {
+            let link_meta = std::fs::metadata(dst.join(format!("out/link-{i:02}.bin"))).unwrap();
+            assert_eq!(
+                (link_meta.dev(), link_meta.ino()),
+                (base_meta.dev(), base_meta.ino()),
+                "hard link {i} was expanded into a separate file"
+            );
+        }
+        // Only the single 256 KiB file was charged against the 1 MiB budget.
+        assert_eq!(budget.bytes_left, 1024 * 1024 - payload.len() as u64);
+        // Temporary staging directory uses `.unpacked` (BESIDE_A_WORKSPACE) and is removed.
+        assert!(!crate::job_directory::unpacked_beside(&dst).exists());
+
+        // Budget smaller than the single file fails cleanly.
+        let mut too_small = UnpackBudget::for_step(Some(64 * 1024));
+        let err = crate::workspace_archive::unpack_artifact_part_portable(
+            open().unwrap(),
+            &root,
+            &dst,
+            Path::new("over"),
+            &mut too_small,
+            &Stop::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte"), "{err}");
+        assert!(!crate::job_directory::unpacked_beside(&dst).exists());
+
+        // Triggered Stop aborts unpacking immediately.
+        let guard = crate::packing::StopOnDrop::default();
+        let stop = guard.stop();
+        drop(guard);
+        let mut budget = UnpackBudget::for_step(Some(2 * 1024 * 1024));
+        let err = crate::workspace_archive::unpack_artifact_part_portable(
+            open().unwrap(),
+            &root,
+            &dst,
+            Path::new("stopped"),
+            &mut budget,
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        assert!(!crate::job_directory::unpacked_beside(&dst).exists());
+    }
+
+    /// Round 2 #2: artifacts containing read-only (`0o555`) or closed
+    /// (`0o444`/`0o111`/`0o000`) directories unpack into both non-empty and
+    /// empty `into` paths and preserve their original permissions.
+    #[cfg(unix)]
+    #[test]
+    fn lay_within_unpacks_read_only_and_closed_directories_and_restores_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let archive_path = temp.path().join("readonly.tar");
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            write_root(&mut builder, &["dist".to_owned()], |_| false).unwrap();
+
+            let mut dir_hdr = |path: &str, mode: u32| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_mode(mode);
+                h.set_cksum();
+                builder.append_data(&mut h, path, io::empty()).unwrap();
+            };
+            let mut file_hdr = |path: &str, body: &[u8]| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(body.len() as u64);
+                h.set_mode(0o444);
+                h.set_cksum();
+                builder.append_data(&mut h, path, body).unwrap();
+            };
+
+            dir_hdr("dist", 0o555);
+            file_hdr("dist/file.txt", b"readonly-ok");
+            dir_hdr("dist/sub444", 0o444);
+            dir_hdr("dist/sub111", 0o111);
+            dir_hdr("dist/sub000", 0o000);
+            builder.finish().unwrap();
+        }
+
+        // Unpack into non-empty `into` (`out`).
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        lay_within(
+            &archive_path,
+            &dst,
+            Path::new("out"),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dst.join("out/file.txt")).unwrap(),
+            b"readonly-ok"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("out"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("out/sub444"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("out/sub111"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o111
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst.join("out/sub000"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000
+        );
+
+        // Also unpack into empty `into` (`.`) on a fresh workspace.
+        let dst2 = temp.path().join("dst2");
+        std::fs::create_dir_all(&dst2).unwrap();
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        lay_within(
+            &archive_path,
+            &dst2,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dst2.join("file.txt")).unwrap(),
+            b"readonly-ok"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(dst2.join("sub000"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000
+        );
+
+        // Clean up read-only/0o000 directories cleanly via `job_directory::remove`.
+        crate::job_directory::remove(&dst).unwrap();
+        crate::job_directory::remove(&dst2).unwrap();
+    }
+
+    /// Round 2 #3: two-artifact symlink chain (`pivot` + `escape`), sequential
+    /// downloads, and pre-existing workspace symlinks cannot escape `workspace`,
+    /// while legitimate dangling sibling links without `..` after missing segments
+    /// remain permitted.
+    #[cfg(unix)]
+    #[test]
+    fn lay_within_blocks_cross_artifact_and_preexisting_workspace_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let make_link_tar = |path: &Path, entries: &[(&str, &str)]| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            for (link_path, target) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_mode(0o777);
+                builder.append_link(&mut h, link_path, target).unwrap();
+            }
+            builder.finish().unwrap();
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let art1 = temp.path().join("art1.tar");
+        make_link_tar(&art1, &[("a/b/c/pivot", "../../..")]);
+        let art2 = temp.path().join("art2.tar");
+        make_link_tar(&art2, &[("a/b/c/escape", "pivot/../../../..")]);
+
+        // Unpack art1 (valid inside workspace).
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        lay_within(&art1, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap();
+
+        // Unpack art2 into the same workspace (merge-multiple or second step):
+        // must fail BEFORE laying `escape` into `ws`.
+        let err =
+            lay_within(&art2, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            !ws.join("a/b/c/escape").exists()
+                && std::fs::symlink_metadata(ws.join("a/b/c/escape")).is_err(),
+            "escaping symlink must not be laid into workspace"
+        );
+
+        // Even with NO `..` in the artifact, a pre-existing workspace symlink
+        // pointing outside `ws` must be caught before laying the new symlink.
+        std::fs::create_dir_all(ws.join("pre")).unwrap();
+        symlink("/etc", ws.join("pre/out")).unwrap();
+        let art3 = temp.path().join("art3.tar");
+        make_link_tar(&art3, &[("pre/grab", "out/passwd")]);
+        let err =
+            lay_within(&art3, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(std::fs::symlink_metadata(ws.join("pre/grab")).is_err());
+
+        // Legitimate dangling relative link (`..` only over existing dirs, none
+        // after missing segment) stays permitted.
+        let art4 = temp.path().join("art4.tar");
+        make_link_tar(&art4, &[("node_modules/.bin/cli", "../pkg/cli.js")]);
+        lay_within(&art4, &ws, Path::new("."), &mut budget, &Stop::default()).unwrap();
+        assert_eq!(
+            std::fs::read_link(ws.join("node_modules/.bin/cli")).unwrap(),
+            PathBuf::from("../pkg/cli.js")
+        );
+    }
+
+    /// Round 2 6e: FIFO special files and GNU sparse bombs exceeding
+    /// `UnpackBudget` are rejected before writing bytes past the limit.
+    #[cfg(unix)]
+    #[test]
+    fn lay_within_rejects_fifo_and_gnu_sparse_bomb() {
+        let temp = tempfile::tempdir().unwrap();
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+
+        // 1. FIFO entry is refused.
+        let fifo_tar = temp.path().join("fifo.tar");
+        {
+            let file = std::fs::File::create(&fifo_tar).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Fifo);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder.append_data(&mut h, "pipe", io::empty()).unwrap();
+            builder.finish().unwrap();
+        }
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        let err = lay_within(
+            &fifo_tar,
+            &dst,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("unsupported file type"), "{err}");
+
+        // 2. GNU sparse bomb: small tar on disk declaring a 1 GiB real size.
+        let sparse_tar = temp.path().join("sparse.tar");
+        {
+            let mut raw = vec![0u8; 512 * 3]; // 1 header block + 2 zero EOF blocks
+            let hdr = &mut raw[..512];
+            hdr[..10].copy_from_slice(b"bomb.bin\0\0");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(b"00000000000\0"); // 0 data bytes in tar
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[156] = b'S'; // GNU sparse entry type
+            hdr[257..263].copy_from_slice(b"ustar ");
+            hdr[263..265].copy_from_slice(b" \0");
+            // GNU sparse `realsize` at offset 483..495: 1 GiB = 010000000000 octal
+            hdr[483..495].copy_from_slice(b"10000000000\0");
+            // Compute tar header checksum with spaces in [148..156].
+            hdr[148..156].fill(b' ');
+            let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let chk = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(chk.as_bytes());
+            std::fs::write(&sparse_tar, &raw).unwrap();
+        }
+        let mut budget = UnpackBudget::for_step(Some(1024 * 1024));
+        let err = lay_within(
+            &sparse_tar,
+            &dst,
+            Path::new("."),
+            &mut budget,
+            &Stop::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte"), "{err}");
+        assert!(!dst.join("bomb.bin").exists());
     }
 }

@@ -83,10 +83,16 @@ pub fn check_actions_artifact(name: &str, paths: &[String]) -> Result<(), String
 /// dot or space, or a DOS device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
 /// `LPT1`–`LPT9`, with or without an extension).
 pub fn check_windows_artifact_dir_name(name: &str) -> Result<(), String> {
+    check_windows_component_name("artifact name", name)
+}
+
+/// Same Windows path-component check with a caller-supplied label (e.g.
+/// `"download path component"` for `actions/download-artifact` `path:`).
+pub fn check_windows_component_name(what: &str, name: &str) -> Result<(), String> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(format!(
-            "artifact name '{name}' cannot be used as a directory name on Windows (ends with '.' \
-             or space)"
+            "{what} '{name}' cannot be used as a directory name on Windows (ends with '.' or \
+             space)"
         ));
     }
     let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -118,7 +124,7 @@ pub fn check_windows_artifact_dir_name(name: &str) -> Result<(), String> {
     );
     if reserved {
         return Err(format!(
-            "artifact name '{name}' is a reserved device name on Windows"
+            "{what} '{name}' is a reserved device name on Windows"
         ));
     }
     Ok(())
