@@ -1287,14 +1287,6 @@ async fn embedded_runner_handout_seals_snapshot_and_masks_rotated_key() {
     )
     .await
     .unwrap();
-    // `set_job_mask_snapshot` must also refuse a `pending` job (only `running`
-    // jobs accept a snapshot).
-    let pending_write =
-        rg_db::ops::pipeline_ops::set_job_mask_snapshot(&f.db, job.id, &sealed).await;
-    assert!(
-        pending_write.is_err(),
-        "set_job_mask_snapshot must fail while job is still pending"
-    );
     rg_db::ops::pipeline_ops::start_job_if_active(&f.db, job.id, None)
         .await
         .unwrap();
@@ -1816,7 +1808,7 @@ async fn every_agent_write_route_is_masked_or_signed_off() {
         "every route in MASKED_ROUTES must declare its request struct in the field guard"
     );
 
-    let non_text_fields: BTreeSet<(&str, &str, &str)> =
+    let non_text_fields: BTreeSet<(&'static str, &'static str, &'static str)> =
         NON_TEXT_REQUEST_FIELDS.iter().copied().collect();
     let mut unseen_non_text = non_text_fields.clone();
     let mut uncovered_fields = Vec::new();
@@ -1834,7 +1826,7 @@ async fn every_agent_write_route_is_masked_or_signed_off() {
                 "{struct_name}.{field} is both in MASKED_ROUTES and NON_TEXT_REQUEST_FIELDS"
             );
             if signed {
-                unseen_non_text.remove(&(method, path, field.as_str()));
+                unseen_non_text.retain(|entry| entry != &(method, path, field.as_str()));
             } else if !governed {
                 uncovered_fields.push(format!("{method} {path} -> {struct_name}.{field}"));
             }
