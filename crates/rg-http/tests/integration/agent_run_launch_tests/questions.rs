@@ -1253,6 +1253,13 @@ mod server_dialect_tests {
         fixture_over(db, tempfile::tempdir().unwrap(), &suffix).await
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+    async fn a_case_only_edit_hides_the_question_before_paging() {
+        let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+        check_question_page(server_fixture().await).await;
+    }
+
     /// What takes the issue from the bot is under way when the answer comes: the answer
     /// waits for it, and starts nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1507,6 +1514,33 @@ async fn a_mention_cannot_answer_a_question_that_opens_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_answer_cannot_retry_a_continuation_cancelled_while_it_waits() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    let first = f.asked(QUESTION).await;
+    f.answer_with("first").await;
+    let run = f.last_run().await;
+    assert_eq!(f.cancel_through_route(&f.alice, run.id).await.status(), 200);
+    // Make the other answer and its cancellation visible together just as
+    // this request takes the repository. The question ID does not change.
+    f.db.execute_unprepared(&format!(
+        "UPDATE agent_runs SET issue_id=NULL WHERE id={};
+         CREATE TRIGGER meanwhile AFTER UPDATE ON repositories BEGIN
+         UPDATE agent_runs SET issue_id={} WHERE id={}; END;",
+        run.id,
+        first.issue_id.unwrap(),
+        run.id
+    ))
+    .await
+    .unwrap();
+    f.answer_with("second").await;
+    assert_eq!(f.runs_here().await.len(), 2);
+    assert_eq!(f.shown(first.id).await["waiting"], true);
+    f.answer_with("new reply").await;
+    assert_eq!(f.runs_here().await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revocation_before_reserving_an_answer_or_round_stops_it() {
     use sea_orm::ConnectionTrait as _;
     for review in [false, true] {
@@ -1557,7 +1591,12 @@ async fn the_queue_gets_the_current_time_limit_for_answers_and_rounds() {
             None
         };
         f.ci.take();
-        f.db.execute_unprepared("CREATE TRIGGER meanwhile AFTER UPDATE ON repositories BEGIN UPDATE agent_profiles SET timeout_secs=300; END;").await.unwrap();
+        f.db.execute_unprepared(
+            "CREATE TRIGGER meanwhile AFTER UPDATE ON repositories
+             BEGIN UPDATE agent_profiles SET timeout_secs=300; END;",
+        )
+        .await
+        .unwrap();
         if let Some(number) = pr {
             f.line_comment(&f.alice, number, "@alice-agent again").await;
         } else {
@@ -1570,7 +1609,7 @@ async fn the_queue_gets_the_current_time_limit_for_answers_and_rounds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_cannot_take_a_repository_off_the_allow_list_back() {
+async fn a_job_gets_no_credentials_after_the_repository_leaves_the_allow_list() {
     let f = fixture().await;
     f.asked(QUESTION).await;
     f.answer_with("yes").await;
@@ -1683,8 +1722,11 @@ async fn another_bot_does_not_reset_the_answers_on_an_issue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_page_checks_the_question_as_it_reads_it() {
+    check_question_page(fixture().await).await;
+}
+
+async fn check_question_page(f: Fixture) {
     use rg_db::ops::issue_comment_ops::{self, Shown};
-    let f = fixture().await;
     let run = f.asked(QUESTION).await;
     let comment = f.question_of(run.id).await.comment_id.unwrap();
     let shown = Shown {
@@ -1699,9 +1741,12 @@ async fn the_page_checks_the_question_as_it_reads_it() {
             Some((0, 1)),
         )
     };
-    assert_eq!(page().await.unwrap()[0].id, comment);
+    let first = page().await.unwrap().pop().unwrap();
+    assert_eq!(first.id, comment);
+    let changed = first.body.to_ascii_lowercase();
+    assert_ne!(changed, first.body);
     f.comment_as(f.alice_id, "next", false).await;
-    issue_comment_ops::update_body(&f.db, comment, "changed")
+    issue_comment_ops::update_body(&f.db, comment, &changed)
         .await
         .unwrap();
     assert_eq!(page().await.unwrap()[0].body, "next");

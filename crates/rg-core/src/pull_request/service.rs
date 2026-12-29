@@ -588,13 +588,15 @@ async fn finish_link(
         Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
             // A broken connection says nothing about the link. Wait for the
             // writer before deciding whether it is safe to remove this PR.
-            match rg_db::read_decided::<rg_db::entities::agent_run::Entity>(db,run_id).await {
+            match rg_db::read_decided::<rg_db::entities::agent_run::Entity>(db, run_id).await {
                 Ok(Some(run)) if run.result_pull_request_id == Some(pr.id) => return Ok(()),
                 Ok(_) => error.context("the agent run did not record its pull request"),
-                Err(check) => return Err(UnlinkedPullRequest {
-                    error: check.context("could not decide the agent run link; keeping the pull request and its head"),
-                    row_is_gone:false,
-                }),
+                Err(check) => {
+                    return Err(UnlinkedPullRequest {
+                        error: check.context("could not decide the agent run link"),
+                        row_is_gone: false,
+                    })
+                }
             }
         }
         Err(error) => error.context("record the pull request an agent run opened"),

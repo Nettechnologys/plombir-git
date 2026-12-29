@@ -1045,7 +1045,7 @@ async fn write_comment(
 
     let issue = get_issue(db, repo_id, issue_number).await?;
 
-    let (comment, before) = if may_answer && body.contains('@') && issue.assignee_id.is_some() {
+    let (comment, before) = if may_answer && body.contains('@') {
         let write = pools.write();
         rg_db::contention::retry_transaction("write a possible answer to an agent", || {
             let body = &body;
