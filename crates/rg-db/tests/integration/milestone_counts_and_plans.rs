@@ -45,7 +45,7 @@ async fn explain_lines(db: &DatabaseConnection, stmt: Statement) -> Vec<String> 
         explain_sql,
         stmt.values.map(|v| v.0).unwrap_or_default(),
     );
-    let rows = db.query_all(explain).await.expect("run EXPLAIN");
+    let rows = db.query_all_raw(explain).await.expect("run EXPLAIN");
     rows.iter()
         .map(|row| match backend {
             DatabaseBackend::Sqlite => row.try_get::<String>("", "detail").expect("sqlite detail"),

@@ -84,7 +84,7 @@ pub async fn counts_by_milestone_ids(
     let mut counts: HashMap<i64, MilestoneCounts> = HashMap::new();
     for chunk in ids.chunks(COUNTS_CHUNK_SIZE) {
         let rows = db
-            .query_all(counts_statement(backend, repo_id, chunk))
+            .query_all_raw(counts_statement(backend, repo_id, chunk))
             .await
             .context("db: count open and closed items per milestone")?;
         for row in rows {
