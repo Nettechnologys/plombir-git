@@ -10171,7 +10171,7 @@
           "label": "i18n:milestones.clear_filter",
           "line": 348,
           "via": null,
-          "href": "pageHref(1, filterState, undefined)",
+          "href": "pageHref(1, filterState, null)",
           "handler": null,
           "calls": [],
           "unresolved": false
@@ -15633,7 +15633,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.open",
-          "line": 425,
+          "line": 491,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('open')",
@@ -15643,7 +15643,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.closed",
-          "line": 432,
+          "line": 498,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('closed')",
@@ -15653,7 +15653,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.merged",
-          "line": 439,
+          "line": 505,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('merged')",
@@ -15661,9 +15661,19 @@
           "unresolved": true
         },
         {
+          "tag": "select",
+          "label": "i18n:pulls.all_labels",
+          "line": 515,
+          "via": null,
+          "href": null,
+          "handler": "(event) => selectLabelFilter(event.currentTarget.value)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "button",
           "label": "i18n:pulls.new",
-          "line": 447,
+          "line": 530,
           "via": null,
           "href": null,
           "handler": "openCreate",
@@ -15692,7 +15702,7 @@
         {
           "tag": "a",
           "label": "i18n:milestones.view_issues",
-          "line": 456,
+          "line": 540,
           "via": null,
           "href": "`/${owner}/${repo}/issues?milestone_id=${filterMilestoneId}`",
           "handler": null,
@@ -15702,9 +15712,19 @@
         {
           "tag": "a",
           "label": "i18n:milestones.clear_filter",
-          "line": 457,
+          "line": 541,
           "via": null,
-          "href": "pageHref(1, filterState, undefined)",
+          "href": "pageHref(1, filterState, null, filterLabel ?? null)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:milestones.clear_filter",
+          "line": 552,
+          "via": null,
+          "href": "pageHref(1, filterState, filterMilestoneId ?? null, null)",
           "handler": null,
           "calls": [],
           "unresolved": false
@@ -15712,7 +15732,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 468,
+          "line": 563,
           "via": null,
           "href": null,
           "handler": "() => loadBranches(owner, repo, routeGeneration)",
@@ -15737,7 +15757,7 @@
         {
           "tag": "form",
           "label": "selectHeadRepo(event.currentTarget.value)} disabled= > / / `",
-          "line": 478,
+          "line": 573,
           "via": null,
           "href": null,
           "handler": "handleCreate",
@@ -15784,7 +15804,7 @@
         {
           "tag": "select",
           "label": "/ / ` : ''}",
-          "line": 482,
+          "line": 577,
           "via": null,
           "href": null,
           "handler": "(event) => selectHeadRepo(event.currentTarget.value)",
@@ -15809,7 +15829,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 503,
+          "line": 598,
           "via": null,
           "href": null,
           "handler": "() => loadHeadBranches(headRepoOwner, owner, repo, routeGeneration)",
@@ -15834,7 +15854,7 @@
         {
           "tag": "select",
           "label": "i18n:pulls.create_form.select_branch",
-          "line": 516,
+          "line": 611,
           "via": null,
           "href": null,
           "handler": null,
@@ -15844,7 +15864,7 @@
         {
           "tag": "select",
           "label": "i18n:repo.browser.default_branch",
-          "line": 530,
+          "line": 625,
           "via": null,
           "href": null,
           "handler": null,
@@ -15854,7 +15874,7 @@
         {
           "tag": "a",
           "label": "i18n:pulls.create_form.compare",
-          "line": 538,
+          "line": 633,
           "via": null,
           "href": "compareLink",
           "handler": null,
@@ -15864,7 +15884,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 546,
+          "line": 641,
           "via": null,
           "href": null,
           "handler": null,
@@ -15874,7 +15894,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 549,
+          "line": 644,
           "via": null,
           "href": null,
           "handler": null,
@@ -15882,9 +15902,19 @@
           "unresolved": false
         },
         {
+          "tag": "input",
+          "label": "",
+          "line": 653,
+          "via": null,
+          "href": null,
+          "handler": "(event) => toggleNewLabel(label.name, event.currentTarget.checked)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "button",
           "label": "i18n:pulls.create_form.submit",
-          "line": 553,
+          "line": 670,
           "via": null,
           "href": null,
           "handler": null,
@@ -15894,7 +15924,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.create_form.cancel",
-          "line": 558,
+          "line": 675,
           "via": null,
           "href": null,
           "handler": "() => showCreate = false",
@@ -15904,7 +15934,7 @@
         {
           "tag": "a",
           "label": ")} ))} →",
-          "line": 575,
+          "line": 692,
           "via": null,
           "href": "`/${owner}/${repo}/pulls/${pr.number}`",
           "handler": null,
@@ -16178,6 +16208,20 @@
           ]
         },
         {
+          "symbol": "labels.list",
+          "method": "GET",
+          "url": "/api/v1/repos/{owner}/{repo}/labels",
+          "opaque": false,
+          "routeUrl": "/api/v1/repos/{owner}/{name}/labels",
+          "access": "RepoRead",
+          "handler": "api::labels::list_labels",
+          "matched": true,
+          "testedIn": [
+            "rust",
+            "web"
+          ]
+        },
+        {
           "symbol": "repos.get",
           "method": "GET",
           "url": "/api/v1/repos/{owner}/{name}",
@@ -16202,7 +16246,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.head_moved_reload",
-          "line": 901,
+          "line": 914,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -16311,7 +16355,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 903,
+          "line": 916,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -16420,7 +16464,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 919,
+          "line": 932,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -16529,7 +16573,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.mark_ready",
-          "line": 940,
+          "line": 953,
           "via": null,
           "href": null,
           "handler": "() => setDraft(!pr.is_draft)",
@@ -16656,7 +16700,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.conversation",
-          "line": 960,
+          "line": 973,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'conversation'",
@@ -16666,7 +16710,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.changes",
-          "line": 963,
+          "line": 976,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'diff'",
@@ -16676,7 +16720,7 @@
         {
           "tag": "button",
           "label": "( )",
-          "line": 966,
+          "line": 979,
           "via": null,
           "href": null,
           "handler": "() => activeTab = 'review'",
@@ -16686,7 +16730,7 @@
         {
           "tag": "button",
           "label": "×",
-          "line": 994,
+          "line": 1016,
           "via": null,
           "href": null,
           "handler": "() => removeReviewer(reviewer.username)",
@@ -16812,7 +16856,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.reviewers.request",
-          "line": 1010,
+          "line": 1032,
           "via": null,
           "href": null,
           "handler": "requestReviewer",
@@ -16939,7 +16983,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 1029,
+          "line": 1051,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -17062,7 +17106,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.fork_ci.approving",
-          "line": 1037,
+          "line": 1059,
           "via": null,
           "href": null,
           "handler": "approveForkCi",
@@ -17185,7 +17229,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.unfinished.close",
-          "line": 1065,
+          "line": 1087,
           "via": null,
           "href": null,
           "handler": "() => settleMerge('closed')",
@@ -17308,7 +17352,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.unfinished.reopen",
-          "line": 1068,
+          "line": 1090,
           "via": null,
           "href": null,
           "handler": "() => settleMerge('open')",
@@ -17431,7 +17475,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.leave_queue",
-          "line": 1087,
+          "line": 1109,
           "via": null,
           "href": null,
           "handler": "cancelQueuedMerge",
@@ -17556,7 +17600,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.disable_auto",
-          "line": 1100,
+          "line": 1122,
           "via": null,
           "href": null,
           "handler": "disableAutoMerge",
@@ -17681,7 +17725,7 @@
         {
           "tag": "select",
           "label": "i18n:pulls.merge.strategy.merge",
-          "line": 1107,
+          "line": 1129,
           "via": null,
           "href": null,
           "handler": null,
@@ -17691,7 +17735,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.merging",
-          "line": 1112,
+          "line": 1134,
           "via": null,
           "href": null,
           "handler": "handleMerge",
@@ -17814,7 +17858,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.enabling_auto",
-          "line": 1115,
+          "line": 1137,
           "via": null,
           "href": null,
           "handler": "enableAutoMerge",
@@ -17941,7 +17985,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.merge.joining_queue",
-          "line": 1118,
+          "line": 1140,
           "via": null,
           "href": null,
           "handler": "enqueueMerge",
@@ -18068,7 +18112,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1123,
+          "line": 1145,
           "via": null,
           "href": null,
           "handler": null,
@@ -18078,7 +18122,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismissing",
-          "line": 1170,
+          "line": 1192,
           "via": null,
           "href": null,
           "handler": "() => dismissReview(verdict.id)",
@@ -18201,7 +18245,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss_cancel",
-          "line": 1177,
+          "line": 1199,
           "via": null,
           "href": null,
           "handler": "cancelDismissal",
@@ -18211,7 +18255,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.dismiss",
-          "line": 1180,
+          "line": 1202,
           "via": null,
           "href": null,
           "handler": "() => startDismissal(verdict.id)",
@@ -18221,7 +18265,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.applying_selected",
-          "line": 1194,
+          "line": 1216,
           "via": null,
           "href": null,
           "handler": "applySelectedSuggestions",
@@ -18344,7 +18388,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1219,
+          "line": 1241,
           "via": null,
           "href": null,
           "handler": "() => toggleSuggestionSelection(comment.id)",
@@ -18354,7 +18398,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 1238,
+          "line": 1260,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -18477,7 +18521,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 1250,
+          "line": 1272,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -18599,7 +18643,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 1294,
+          "line": 1316,
           "via": null,
           "href": null,
           "handler": "() => startInlineComment(target, line.content)",
@@ -18609,7 +18653,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.suggestion.apply",
-          "line": 1318,
+          "line": 1340,
           "via": null,
           "href": null,
           "handler": "() => applySuggestion(comment)",
@@ -18732,7 +18776,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.threads.reopen",
-          "line": 1328,
+          "line": 1350,
           "via": null,
           "href": null,
           "handler": "() => setThreadResolved(comment, !comment.resolved_at)",
@@ -18858,7 +18902,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1336,
+          "line": 1358,
           "via": null,
           "href": null,
           "handler": null,
@@ -18868,7 +18912,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1338,
+          "line": 1360,
           "via": null,
           "href": null,
           "handler": null,
@@ -18878,7 +18922,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1344,
+          "line": 1366,
           "via": null,
           "href": null,
           "handler": null,
@@ -18888,7 +18932,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.diff.submit_comment",
-          "line": 1348,
+          "line": 1370,
           "via": null,
           "href": null,
           "handler": "submitInlineComment",
@@ -19015,7 +19059,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1349,
+          "line": 1371,
           "via": null,
           "href": null,
           "handler": "() => commentTarget = null",
@@ -19025,7 +19069,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 1360,
+          "line": 1382,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -19134,7 +19178,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1374,
+          "line": 1396,
           "via": null,
           "href": null,
           "handler": null,
@@ -19144,7 +19188,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1378,
+          "line": 1400,
           "via": null,
           "href": null,
           "handler": null,
@@ -19154,7 +19198,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 1382,
+          "line": 1404,
           "via": null,
           "href": null,
           "handler": null,
@@ -19164,7 +19208,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1389,
+          "line": 1411,
           "via": null,
           "href": null,
           "handler": null,
@@ -19174,7 +19218,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.review.submit",
-          "line": 1390,
+          "line": 1412,
           "via": null,
           "href": null,
           "handler": "handleSubmitReview",
@@ -19329,7 +19373,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.delete.button",
-          "line": 1400,
+          "line": 1422,
           "via": null,
           "href": null,
           "handler": "() => { prDeleteOpen = true; prDeleteError = ''; }",
@@ -19339,7 +19383,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.changes_load",
-          "line": 1420,
+          "line": 1442,
           "via": null,
           "href": null,
           "handler": "reloadPR",
@@ -19448,7 +19492,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 1427,
+          "line": 1449,
           "via": null,
           "href": null,
           "handler": null,
@@ -19458,7 +19502,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 1432,
+          "line": 1454,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -19584,7 +19628,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1435,
+          "line": 1457,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -19594,7 +19638,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 1445,
+          "line": 1467,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -19604,7 +19648,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 1446,
+          "line": 1468,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -19614,7 +19658,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1466,
+          "line": 1488,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -19740,7 +19784,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1469,
+          "line": 1491,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -19750,7 +19794,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 1482,
+          "line": 1504,
           "via": null,
           "href": null,
           "handler": "confirmDeletePr",
@@ -19779,7 +19823,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 1485,
+          "line": 1507,
           "via": null,
           "href": null,
           "handler": "closeDeletePr",
@@ -20167,6 +20211,46 @@
           "unresolved": true
         },
         {
+          "tag": "button",
+          "label": "i18n:pulls.labels.edit",
+          "line": 111,
+          "via": "PullRequestLabels",
+          "href": null,
+          "handler": "startEdit",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "input",
+          "label": "",
+          "line": 142,
+          "via": "PullRequestLabels",
+          "href": null,
+          "handler": "(e) => toggle(label.name, e.currentTarget.checked)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "i18n:common.saving",
+          "line": 158,
+          "via": "PullRequestLabels",
+          "href": null,
+          "handler": "apply",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "i18n:common.cancel",
+          "line": 166,
+          "via": "PullRequestLabels",
+          "href": null,
+          "handler": "cancelEdit",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "a",
           "label": "i18n:commit.details",
           "line": 76,
@@ -20535,6 +20619,20 @@
           "routeUrl": "/api/v1/repos/{owner}/{name}/milestones",
           "access": "RepoRead",
           "handler": "api::issues::list_milestones",
+          "matched": true,
+          "testedIn": [
+            "rust",
+            "web"
+          ]
+        },
+        {
+          "symbol": "labels.list",
+          "method": "GET",
+          "url": "/api/v1/repos/{owner}/{repo}/labels",
+          "opaque": false,
+          "routeUrl": "/api/v1/repos/{owner}/{name}/labels",
+          "access": "RepoRead",
+          "handler": "api::labels::list_labels",
           "matched": true,
           "testedIn": [
             "rust",
@@ -25049,7 +25147,7 @@
         {
           "tag": "form",
           "label": "application/json application/x-www-form-urlencoded toggleEve",
-          "line": 402,
+          "line": 403,
           "via": null,
           "href": null,
           "handler": "createWebhook",
@@ -25096,7 +25194,7 @@
         {
           "tag": "select",
           "label": "application/json application/x-www-form-urlencoded",
-          "line": 411,
+          "line": 412,
           "via": null,
           "href": null,
           "handler": null,
@@ -25106,7 +25204,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 430,
+          "line": 431,
           "via": null,
           "href": null,
           "handler": "(e) => toggleEvent(event, e.currentTarget.checked)",
@@ -25116,7 +25214,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 442,
+          "line": 443,
           "via": null,
           "href": null,
           "handler": null,
@@ -25126,7 +25224,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 447,
+          "line": 448,
           "via": null,
           "href": null,
           "handler": null,
@@ -25136,7 +25234,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 473,
+          "line": 474,
           "via": null,
           "href": null,
           "handler": "(e) => setActive(hook, e.currentTarget.checked)",
@@ -25179,7 +25277,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.webhooks.hide_deliveries",
-          "line": 482,
+          "line": 483,
           "via": null,
           "href": null,
           "handler": "() => selectedHook?.id === hook.id ? closeDeliveries() : openDeliveries(hook)",
@@ -25226,7 +25324,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 493,
+          "line": 494,
           "via": null,
           "href": null,
           "handler": "() => removeWebhook(hook)",
@@ -25269,7 +25367,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 511,
+          "line": 512,
           "via": null,
           "href": null,
           "handler": "refreshDeliveries",
@@ -25294,7 +25392,7 @@
         {
           "tag": "button",
           "label": "i18n:common.close",
-          "line": 519,
+          "line": 520,
           "via": null,
           "href": null,
           "handler": "closeDeliveries",
@@ -25304,7 +25402,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.webhooks.redelivering",
-          "line": 546,
+          "line": 547,
           "via": null,
           "href": null,
           "handler": "() => redeliverDelivery(delivery)",
@@ -34620,7 +34718,7 @@
       "outsider"
     ],
     "scenarios": 55,
-    "inventoryEntries": 1050,
+    "inventoryEntries": 1052,
     "coveredEntries": 207,
     "coveredRoutes": 197,
     "maxUiRoutesWithoutFrontendTest": 9

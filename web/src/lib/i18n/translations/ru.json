@@ -1013,6 +1013,17 @@
     "mark_ready": "Отметить как готовый к проверке",
     "branch_of_a_fork": "{branch} (из форка)",
     "milestones_unavailable": "Не удалось загрузить этапы.",
+    "filter_label": "Фильтр пул-реквестов по метке",
+    "all_labels": "Все метки",
+    "filtered_by_label": "Метка: {label}",
+    "labels": {
+      "title": "Метки",
+      "edit": "Изменить",
+      "empty": "Нет меток.",
+      "none_in_repo": "В репозитории нет меток.",
+      "choose": "Выберите метки",
+      "unavailable": "Не удалось загрузить метки."
+    },
     "convert_draft": "Преобразовать в черновик",
     "state": {
       "open": "⑂ Открыт",

@@ -13,7 +13,7 @@
     'release.created', 'release.deleted', 'issue.opened', 'issue.closed',
     'issue.comment', 'issue.edited', 'issue.labeled', 'issue.assigned',
     'milestone.closed', 'pull_request.opened', 'pull_request.closed',
-    'pull_request.merged', 'pull_request.synchronize',
+    'pull_request.merged', 'pull_request.labeled', 'pull_request.synchronize',
     'pull_request.review_submitted', 'pull_request.review_requested',
     'ci.status', 'wiki.created', 'wiki.updated', 'wiki.deleted',
   ];

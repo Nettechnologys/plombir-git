@@ -137,6 +137,7 @@ async fn open(
         false,
         None,
         None,
+        None,
     )
     .await
 }
@@ -207,6 +208,7 @@ async fn a_pull_request_sees_the_deletion_that_is_under_way() {
             None,
             None,
             Some("open".to_string()),
+            None,
             None,
             None,
             owner,

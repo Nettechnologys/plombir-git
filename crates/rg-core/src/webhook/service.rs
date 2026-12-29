@@ -273,7 +273,7 @@ pub async fn strip_legacy_url_credentials(db: &DatabaseConnection) -> Result<usi
 /// `every_event_this_server_raises_is_in_the_canon`, which reads the source
 /// rather than trusting this comment, and with the checkbox list in
 /// `web/src/routes/[owner]/[repo]/settings/webhooks/+page.svelte`.
-pub const WEBHOOK_EVENTS: [&str; 24] = [
+pub const WEBHOOK_EVENTS: [&str; 25] = [
     "push",
     "branch.created",
     "branch.deleted",
@@ -292,6 +292,7 @@ pub const WEBHOOK_EVENTS: [&str; 24] = [
     "pull_request.opened",
     "pull_request.closed",
     "pull_request.merged",
+    "pull_request.labeled",
     "pull_request.synchronize",
     "pull_request.review_submitted",
     "pull_request.review_requested",

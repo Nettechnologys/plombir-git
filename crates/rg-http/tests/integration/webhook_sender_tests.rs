@@ -213,6 +213,7 @@ async fn every_event_names_who_did_it() {
         json!({ "username": "owner" }),
     )
     .await;
+    act(Method::PATCH, &pull, json!({ "labels": ["bug"] })).await;
     act(Method::PATCH, &pull, json!({ "state": "closed" })).await;
     act(Method::PATCH, &pull, json!({ "state": "open" })).await;
     // The owner's approval sets the server going; the merge is the maintainer's,

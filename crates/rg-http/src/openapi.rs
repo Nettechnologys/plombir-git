@@ -845,6 +845,7 @@ pub(crate) fn stamp_security(
             crate::api::artifacts::RunnerArtifactResponse,
             crate::api::artifacts::UploadArtifactResponse,
             crate::api::artifacts::UploadArtifactRequest,
+            crate::api::pulls::PullRequestApiResponse,
             crate::api::ai::RepoSummary,
             crate::api::ai::IssueSummary,
             crate::api::ai::PrSummary,

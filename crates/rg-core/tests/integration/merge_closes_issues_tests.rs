@@ -242,6 +242,7 @@ async fn a_pull_request_closed_by_hand_forgets_its_issues() {
         state,
         None,
         None,
+        None,
         f.owner.id,
         None,
     )

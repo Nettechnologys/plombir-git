@@ -935,6 +935,34 @@ pub(crate) async fn can_write_repo_uncached(
     Ok(result)
 }
 
+/// Check whether `actor_id` can write to `repo` directly against `db` (a
+/// connection or an active transaction), bypassing the process-local
+/// permission cache.
+///
+/// Used inside write transactions after locking the repository (and its
+/// organization, when any) so a concurrent revocation cannot race past an
+/// earlier HTTP permission check.
+pub async fn can_write_repo_in<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    repo: &rg_db::entities::repository::Model,
+    actor_id: i64,
+) -> Result<bool> {
+    if owns_personally(repo, actor_id) {
+        return Ok(true);
+    }
+    let perm = rg_db::ops::repo_collaborator_ops::get_permission(db, repo.id, actor_id).await?;
+    if matches!(perm.as_deref(), Some("write" | "admin")) {
+        return Ok(true);
+    }
+    if let Some(org_id) = repo.org_id {
+        let level =
+            rg_db::ops::org_ops::level_through_org(db, org_id, actor_id, Default::default())
+                .await?;
+        return Ok(matches!(level, Some("write" | "admin")));
+    }
+    Ok(false)
+}
+
 /// Check whether an actor may administer repository-scoped credentials and settings.
 pub async fn can_admin_repo(
     db: &DatabaseConnection,

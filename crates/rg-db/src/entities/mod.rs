@@ -77,6 +77,7 @@ pub mod pipeline_job_step;
 pub mod pipeline_job_turn;
 pub mod pipeline_stage;
 pub mod pr_event;
+pub mod pr_label;
 pub mod pr_review;
 pub mod pr_reviewer_request;
 pub mod protected_branch;
