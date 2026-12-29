@@ -6991,8 +6991,22 @@ jobs:
         continue-on-error: true
       - name: Check
         run: echo \"out=${{ steps.comp.outcome }}/${{ steps.comp.conclusion }}\"
+  builtin-coe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/upload
+        continue-on-error: true
+";
+    let upload = "runs:
+  using: composite
+  steps:
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pkg
+        path: out.txt
 ";
     for (path, content) in [
+        (".github/actions/upload/action.yml", upload),
         (".github/actions/js/action.yml", js_action),
         (".github/actions/js/pre.js", "console.log('pre');\n"),
         (".github/actions/js/main.js", "console.log('main');\n"),
@@ -7062,10 +7076,14 @@ jobs:
         .find(|j| j.name.ends_with("comp-coe"))
         .expect("expanded comp-coe job");
 
-    // Put `comp-coe` aside briefly so `js-coe` is first in queue for protocol 7/8 check.
+    let builtin = jobs
+        .iter()
+        .find(|j| j.name.ends_with("builtin-coe"))
+        .unwrap();
+    // Poll each job separately to check its minimum protocol.
     db.execute_unprepared(&format!(
-        "UPDATE pipeline_jobs SET status = 'manual' WHERE id = {}",
-        comp_job.id
+        "UPDATE pipeline_jobs SET status = 'manual' WHERE id IN ({}, {})",
+        comp_job.id, builtin.id
     ))
     .await
     .unwrap();
@@ -7091,6 +7109,28 @@ jobs:
     assert_eq!(claimed_p9.status(), StatusCode::OK);
     let body_p9 = claimed_p9.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body_p9["job_id"].as_i64(), Some(comp_job.id));
+
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+        builtin.id
+    ))
+    .await
+    .unwrap();
+    for protocol in ["9", "10", "11", "12"] {
+        let response = poll_proto(protocol).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UPGRADE_REQUIRED,
+            "{protocol}"
+        );
+        assert!(response.text().await.unwrap().contains("13"));
+    }
+    let response = poll_proto("13").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"], builtin.id);
+    assert_eq!(body["actions"][0]["continue_on_error"], true);
+    serde_json::from_value::<rg_runner::api::PollJobResponse>(body).unwrap();
 
     // Re-queue the real expanded `comp-coe` job under a process-unique id and
     // run it end-to-end through the real external runner (`rg-runner`).

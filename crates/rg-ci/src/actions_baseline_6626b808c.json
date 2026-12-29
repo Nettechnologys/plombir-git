@@ -1,192 +1,5 @@
 {
   "composite_15_steps": {
-    "ci": {
-      "build": {
-        "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
-        "steps": [
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/s15@v1",
-            "run": "echo 'Action acme/s15@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S1",
-            "run": "echo 1",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S2",
-            "run": "echo 2",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S3",
-            "run": "echo 3",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S4",
-            "run": "echo 4",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S5",
-            "run": "echo 5",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S6",
-            "run": "echo 6",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S7",
-            "run": "echo 7",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S8",
-            "run": "echo 8",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S9",
-            "run": "echo 9",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S10",
-            "run": "echo 10",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S11",
-            "run": "echo 11",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S12",
-            "run": "echo 12",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S13",
-            "run": "echo 13",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S14",
-            "run": "echo 14",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s15@v1 / S15",
-            "run": "echo 15",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          }
-        ],
-        "variant_actions": []
-      }
-    },
     "expanded": {
       "build": [
         {
@@ -382,23 +195,54 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_16_steps": {
-    "ci": {
+    },
+    "rows": {
       "build": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/s15@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 1\n)\n(\necho 2\n)\n(\necho 4\n)\n(\necho 5\n)\n(\necho 7\n)\n(\necho 8\n)\n(\necho 10\n)\n(\necho 11\n)\n(\necho 13\n)\n(\necho 14\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/s16@v1",
-            "run": "echo 'Action acme/s16@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/s15@v1",
+            "run": "echo 'Action acme/s15@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -408,7 +252,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S1",
+            "name": "acme/s15@v1 / S1",
             "run": "echo 1",
             "shell": "sh",
             "timeout_minutes": null,
@@ -419,18 +263,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S2",
+            "name": "acme/s15@v1 / S2",
             "run": "echo 2",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S3",
+            "name": "acme/s15@v1 / S3",
             "run": "echo 3",
             "shell": "sh",
             "timeout_minutes": null,
@@ -441,7 +285,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S4",
+            "name": "acme/s15@v1 / S4",
             "run": "echo 4",
             "shell": "sh",
             "timeout_minutes": null,
@@ -452,18 +296,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S5",
+            "name": "acme/s15@v1 / S5",
             "run": "echo 5",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S6",
+            "name": "acme/s15@v1 / S6",
             "run": "echo 6",
             "shell": "sh",
             "timeout_minutes": null,
@@ -474,7 +318,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S7",
+            "name": "acme/s15@v1 / S7",
             "run": "echo 7",
             "shell": "sh",
             "timeout_minutes": null,
@@ -485,18 +329,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S8",
+            "name": "acme/s15@v1 / S8",
             "run": "echo 8",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S9",
+            "name": "acme/s15@v1 / S9",
             "run": "echo 9",
             "shell": "sh",
             "timeout_minutes": null,
@@ -507,7 +351,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S10",
+            "name": "acme/s15@v1 / S10",
             "run": "echo 10",
             "shell": "sh",
             "timeout_minutes": null,
@@ -518,18 +362,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S11",
+            "name": "acme/s15@v1 / S11",
             "run": "echo 11",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S12",
+            "name": "acme/s15@v1 / S12",
             "run": "echo 12",
             "shell": "sh",
             "timeout_minutes": null,
@@ -540,7 +384,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S13",
+            "name": "acme/s15@v1 / S13",
             "run": "echo 13",
             "shell": "sh",
             "timeout_minutes": null,
@@ -551,19 +395,8 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S14",
+            "name": "acme/s15@v1 / S14",
             "run": "echo 14",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s16@v1 / S15",
-            "run": "echo 15",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -573,16 +406,21 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s16@v1 / S16",
-            "run": "echo 16",
+            "name": "acme/s15@v1 / S15",
+            "run": "echo 15",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_16_steps": {
     "expanded": {
       "build": [
         {
@@ -790,187 +628,218 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_17_steps": {
-    "ci": {
+    },
+    "rows": {
       "build": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/s16@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 1\n)\n(\necho 2\n)\n(\necho 3\n)\n(\necho 4\n)\n(\necho 5\n)\n(\necho 6\n)\n(\necho 7\n)\n(\necho 8\n)\n(\necho 9\n)\n(\necho 10\n)\n(\necho 11\n)\n(\necho 12\n)\n(\necho 13\n)\n(\necho 14\n)\n(\necho 15\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/s17@v1",
-            "run": "echo 'Action acme/s17@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/s16@v1",
+            "run": "echo 'Action acme/s16@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S1",
+            "name": "acme/s16@v1 / S1",
             "run": "echo 1",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S2",
+            "name": "acme/s16@v1 / S2",
             "run": "echo 2",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S3",
+            "name": "acme/s16@v1 / S3",
             "run": "echo 3",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S4",
+            "name": "acme/s16@v1 / S4",
             "run": "echo 4",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S5",
+            "name": "acme/s16@v1 / S5",
             "run": "echo 5",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S6",
+            "name": "acme/s16@v1 / S6",
             "run": "echo 6",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S7",
+            "name": "acme/s16@v1 / S7",
             "run": "echo 7",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S8",
+            "name": "acme/s16@v1 / S8",
             "run": "echo 8",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S9",
+            "name": "acme/s16@v1 / S9",
             "run": "echo 9",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S10",
+            "name": "acme/s16@v1 / S10",
             "run": "echo 10",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S11",
+            "name": "acme/s16@v1 / S11",
             "run": "echo 11",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S12",
+            "name": "acme/s16@v1 / S12",
             "run": "echo 12",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S13",
+            "name": "acme/s16@v1 / S13",
             "run": "echo 13",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S14",
+            "name": "acme/s16@v1 / S14",
             "run": "echo 14",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": "env.FLAG == '1'",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S15",
+            "name": "acme/s16@v1 / S15",
             "run": "echo 15",
             "shell": "sh",
             "timeout_minutes": null,
@@ -981,27 +850,21 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s17@v1 / S16",
+            "name": "acme/s16@v1 / S16",
             "run": "echo 16",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s17@v1 / S17",
-            "run": "echo 17",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_17_steps": {
     "expanded": {
       "build": [
         {
@@ -1221,23 +1084,54 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_32_steps": {
-    "ci": {
+    },
+    "rows": {
       "build": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/s17@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/s32@v1",
-            "run": "echo 'Action acme/s32@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/s17@v1",
+            "run": "echo 'Action acme/s17@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -1247,7 +1141,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S1",
+            "name": "acme/s17@v1 / S1",
             "run": "echo 1",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1258,7 +1152,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S2",
+            "name": "acme/s17@v1 / S2",
             "run": "echo 2",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1269,7 +1163,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S3",
+            "name": "acme/s17@v1 / S3",
             "run": "echo 3",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1280,7 +1174,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S4",
+            "name": "acme/s17@v1 / S4",
             "run": "echo 4",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1291,7 +1185,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S5",
+            "name": "acme/s17@v1 / S5",
             "run": "echo 5",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1302,7 +1196,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S6",
+            "name": "acme/s17@v1 / S6",
             "run": "echo 6",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1313,7 +1207,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S7",
+            "name": "acme/s17@v1 / S7",
             "run": "echo 7",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1324,7 +1218,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S8",
+            "name": "acme/s17@v1 / S8",
             "run": "echo 8",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1335,7 +1229,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S9",
+            "name": "acme/s17@v1 / S9",
             "run": "echo 9",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1346,7 +1240,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S10",
+            "name": "acme/s17@v1 / S10",
             "run": "echo 10",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1357,7 +1251,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S11",
+            "name": "acme/s17@v1 / S11",
             "run": "echo 11",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1368,7 +1262,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S12",
+            "name": "acme/s17@v1 / S12",
             "run": "echo 12",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1379,7 +1273,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S13",
+            "name": "acme/s17@v1 / S13",
             "run": "echo 13",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1390,7 +1284,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S14",
+            "name": "acme/s17@v1 / S14",
             "run": "echo 14",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1401,7 +1295,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S15",
+            "name": "acme/s17@v1 / S15",
             "run": "echo 15",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1412,7 +1306,7 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S16",
+            "name": "acme/s17@v1 / S16",
             "run": "echo 16",
             "shell": "sh",
             "timeout_minutes": null,
@@ -1423,181 +1317,21 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s32@v1 / S17",
+            "name": "acme/s17@v1 / S17",
             "run": "echo 17",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S18",
-            "run": "echo 18",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S19",
-            "run": "echo 19",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S20",
-            "run": "echo 20",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S21",
-            "run": "echo 21",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S22",
-            "run": "echo 22",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S23",
-            "run": "echo 23",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S24",
-            "run": "echo 24",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S25",
-            "run": "echo 25",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S26",
-            "run": "echo 26",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S27",
-            "run": "echo 27",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S28",
-            "run": "echo 28",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S29",
-            "run": "echo 29",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S30",
-            "run": "echo 30",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S31",
-            "run": "echo 31",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s32@v1 / S32",
-            "run": "echo 32",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_32_steps": {
     "expanded": {
       "build": [
         {
@@ -1997,33 +1731,64 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_40_steps": {
-    "ci": {
+    },
+    "rows": {
       "build": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/s32@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/s40@v1",
-            "run": "echo 'Action acme/s40@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/s32@v1",
+            "run": "echo 'Action acme/s32@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S1",
+            "name": "acme/s32@v1 / S1",
             "run": "echo 1",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2034,18 +1799,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S2",
+            "name": "acme/s32@v1 / S2",
             "run": "echo 2",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S3",
+            "name": "acme/s32@v1 / S3",
             "run": "echo 3",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2056,18 +1821,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S4",
+            "name": "acme/s32@v1 / S4",
             "run": "echo 4",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S5",
+            "name": "acme/s32@v1 / S5",
             "run": "echo 5",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2078,18 +1843,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S6",
+            "name": "acme/s32@v1 / S6",
             "run": "echo 6",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S7",
+            "name": "acme/s32@v1 / S7",
             "run": "echo 7",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2100,18 +1865,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S8",
+            "name": "acme/s32@v1 / S8",
             "run": "echo 8",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S9",
+            "name": "acme/s32@v1 / S9",
             "run": "echo 9",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2122,18 +1887,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S10",
+            "name": "acme/s32@v1 / S10",
             "run": "echo 10",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S11",
+            "name": "acme/s32@v1 / S11",
             "run": "echo 11",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2144,18 +1909,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S12",
+            "name": "acme/s32@v1 / S12",
             "run": "echo 12",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S13",
+            "name": "acme/s32@v1 / S13",
             "run": "echo 13",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2166,18 +1931,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S14",
+            "name": "acme/s32@v1 / S14",
             "run": "echo 14",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S15",
+            "name": "acme/s32@v1 / S15",
             "run": "echo 15",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2188,18 +1953,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S16",
+            "name": "acme/s32@v1 / S16",
             "run": "echo 16",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S17",
+            "name": "acme/s32@v1 / S17",
             "run": "echo 17",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2210,18 +1975,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S18",
+            "name": "acme/s32@v1 / S18",
             "run": "echo 18",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S19",
+            "name": "acme/s32@v1 / S19",
             "run": "echo 19",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2232,18 +1997,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S20",
+            "name": "acme/s32@v1 / S20",
             "run": "echo 20",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S21",
+            "name": "acme/s32@v1 / S21",
             "run": "echo 21",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2254,18 +2019,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S22",
+            "name": "acme/s32@v1 / S22",
             "run": "echo 22",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S23",
+            "name": "acme/s32@v1 / S23",
             "run": "echo 23",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2276,18 +2041,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S24",
+            "name": "acme/s32@v1 / S24",
             "run": "echo 24",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S25",
+            "name": "acme/s32@v1 / S25",
             "run": "echo 25",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2298,18 +2063,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S26",
+            "name": "acme/s32@v1 / S26",
             "run": "echo 26",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S27",
+            "name": "acme/s32@v1 / S27",
             "run": "echo 27",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2320,18 +2085,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S28",
+            "name": "acme/s32@v1 / S28",
             "run": "echo 28",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S29",
+            "name": "acme/s32@v1 / S29",
             "run": "echo 29",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2342,18 +2107,18 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S30",
+            "name": "acme/s32@v1 / S30",
             "run": "echo 30",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "condition": null,
+            "condition": "env.FLAG == '1'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S31",
+            "name": "acme/s32@v1 / S31",
             "run": "echo 31",
             "shell": "sh",
             "timeout_minutes": null,
@@ -2364,104 +2129,21 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/s40@v1 / S32",
+            "name": "acme/s32@v1 / S32",
             "run": "echo 32",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S33",
-            "run": "echo 33",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S34",
-            "run": "echo 34",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S35",
-            "run": "echo 35",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S36",
-            "run": "echo 36",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S37",
-            "run": "echo 37",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S38",
-            "run": "echo 38",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S39",
-            "run": "echo 39",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "env.FLAG == '1'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/s40@v1 / S40",
-            "run": "echo 40",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_40_steps": {
     "expanded": {
       "build": [
         {
@@ -2957,139 +2639,507 @@
           "with": {}
         }
       ]
+    },
+    "rows": {
+      "build": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/s40@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 1\n)\n(\necho 3\n)\n(\necho 5\n)\n(\necho 7\n)\n(\necho 9\n)\n(\necho 11\n)\n(\necho 13\n)\n(\necho 15\n)\n(\necho 17\n)\n(\necho 19\n)\n(\necho 21\n)\n(\necho 23\n)\n(\necho 25\n)\n(\necho 27\n)\n(\necho 29\n)\n(\necho 31\n)\n(\necho 33\n)\n(\necho 35\n)\n(\necho 37\n)\n(\necho 39\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/s40@v1",
+            "run": "echo 'Action acme/s40@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S1",
+            "run": "echo 1",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S2",
+            "run": "echo 2",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S3",
+            "run": "echo 3",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S4",
+            "run": "echo 4",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S5",
+            "run": "echo 5",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S6",
+            "run": "echo 6",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S7",
+            "run": "echo 7",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S8",
+            "run": "echo 8",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S9",
+            "run": "echo 9",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S10",
+            "run": "echo 10",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S11",
+            "run": "echo 11",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S12",
+            "run": "echo 12",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S13",
+            "run": "echo 13",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S14",
+            "run": "echo 14",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S15",
+            "run": "echo 15",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S16",
+            "run": "echo 16",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S17",
+            "run": "echo 17",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S18",
+            "run": "echo 18",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S19",
+            "run": "echo 19",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S20",
+            "run": "echo 20",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S21",
+            "run": "echo 21",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S22",
+            "run": "echo 22",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S23",
+            "run": "echo 23",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S24",
+            "run": "echo 24",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S25",
+            "run": "echo 25",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S26",
+            "run": "echo 26",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S27",
+            "run": "echo 27",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S28",
+            "run": "echo 28",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S29",
+            "run": "echo 29",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S30",
+            "run": "echo 30",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S31",
+            "run": "echo 31",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S32",
+            "run": "echo 32",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S33",
+            "run": "echo 33",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S34",
+            "run": "echo 34",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S35",
+            "run": "echo 35",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S36",
+            "run": "echo 36",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S37",
+            "run": "echo 37",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S38",
+            "run": "echo 38",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S39",
+            "run": "echo 39",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "env.FLAG == '1'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/s40@v1 / S40",
+            "run": "echo 40",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      }
     }
   },
   "composite_nested": {
-    "ci": {
-      "guarded": {
-        "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
-        "steps": [
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/outer@v1",
-            "run": "echo 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/outer@v1 / acme/plain@v1",
-            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / acme/plain@v1 / Run echo one",
-            "run": "echo one",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / acme/plain@v1 / Run echo two",
-            "run": "echo two",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / Run echo outer-after",
-            "run": "echo outer-after",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          }
-        ],
-        "variant_actions": []
-      },
-      "plain": {
-        "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
-        "steps": [
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/outer@v1",
-            "run": "echo 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/outer@v1 / acme/plain@v1",
-            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / acme/plain@v1 / Run echo one",
-            "run": "echo one",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / acme/plain@v1 / Run echo two",
-            "run": "echo two",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/outer@v1 / Run echo outer-after",
-            "run": "echo outer-after",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          }
-        ],
-        "variant_actions": []
-      }
-    },
     "expanded": {
       "guarded": [
         {
@@ -3215,69 +3265,154 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_outputs_failure_always_matrix": {
-    "ci": {
-      "build": {
+    },
+    "rows": {
+      "guarded": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 8,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "guarded",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho one\n)\n(\necho two\n)\n(\necho outer-after\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/outer@v1",
+            "run": "echo 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/outer@v1 / acme/plain@v1",
+            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/outer@v1 / acme/plain@v1 / Run echo one",
+            "run": "echo one",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/outer@v1 / acme/plain@v1 / Run echo two",
+            "run": "echo two",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/outer@v1 / Run echo outer-after",
+            "run": "echo outer-after",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      },
+      "plain": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "plain",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho one\n)\n(\necho two\n)\n(\necho outer-after\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/out@v1",
-            "run": "echo 'Action acme/out@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": "out__a",
-            "name": "acme/out@v1 / Run echo v=1 >> \"$GITHUB_OUTPUT\"",
-            "run": "echo v=1 >> \"$GITHUB_OUTPUT\"",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "failure()",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/out@v1 / Run echo on-fail",
-            "run": "echo on-fail",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "always()",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/out@v1 / Run echo on-always",
-            "run": "echo on-always",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": null,
-            "continue_on_error": false,
-            "env": {
-              "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.out__a.outputs.v }}"
-            },
-            "id": "out",
-            "name": "Outputs of acme/out@v1",
-            "run": "d=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\n[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\"\nprintf '%s<<%s\\n%s\\n%s\\n' 'res' \"$d\" \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" \"$d\" >> \"$GITHUB_OUTPUT\"",
+            "name": "Set up acme/outer@v1",
+            "run": "echo 'Action acme/outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -3287,31 +3422,20 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/js@v1",
-            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/outer@v1 / acme/plain@v1",
+            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "action": {
-              "entry": "dist/index.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "__action1",
-              "using": "node20"
-            },
             "condition": null,
             "continue_on_error": false,
             "env": {},
-            "id": "__action1",
-            "name": "acme/js@v1",
-            "run": "",
-            "shell": null,
+            "id": null,
+            "name": "acme/outer@v1 / acme/plain@v1 / Run echo one",
+            "run": "echo one",
+            "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
@@ -3320,57 +3444,32 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Run echo ${{ steps.out.outputs.res }} ${{ matrix.os }}",
-            "reads_env": {
-              "run": [
-                {
-                  "text": "echo "
-                },
-                {
-                  "runtime": "steps.out.outputs.res"
-                },
-                {
-                  "text": " "
-                },
-                {
-                  "variable": {
-                    "expression": "matrix.os",
-                    "name": "MATRIX_OS"
-                  }
-                }
-              ]
-            },
-            "run": "echo ${{ steps.out.outputs.res }} ${MATRIX_OS}",
-            "shell": null,
+            "name": "acme/outer@v1 / acme/plain@v1 / Run echo two",
+            "run": "echo two",
+            "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           },
           {
-            "action": {
-              "entry": "dist/post.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "__action1",
-              "using": "node20"
-            },
-            "condition": "(steps.__action1.outcome != 'skipped') && (always())",
+            "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Post acme/js@v1",
-            "run": "",
-            "shell": null,
+            "name": "acme/outer@v1 / Run echo outer-after",
+            "run": "echo outer-after",
+            "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_outputs_failure_always_matrix": {
     "expanded": {
       "build": [
         {
@@ -3504,23 +3603,100 @@
           "with": {}
         }
       ]
-    }
-  },
-  "composite_plain": {
-    "ci": {
-      "build": {
+    },
+    "rows": {
+      "build [os=a]": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": true,
+        "matrix_group": "build",
+        "matrix_max_parallel": null,
+        "name": "build [os=a]",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/out@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho v=1 >> \"$GITHUB_OUTPUT\"\n)\n(\necho on-always\n)\n(\nexport PLOMBIR_GIT_ACTION_OUTPUT_0=\"\\${{ steps.out__a.outputs.v }}\"\nd=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\n[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\"\nprintf '%s<<%s\\n%s\\n%s\\n' 'res' \"$d\" \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" \"$d\" >> \"$GITHUB_OUTPUT\"\n)\n(\necho 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\necho \"Step 'acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78\n(\necho ${{ steps.out.outputs.res }} ${MATRIX_OS}\n)\necho \"Step 'Post acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/plain@v1",
-            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/out@v1",
+            "run": "echo 'Action acme/out@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": "out__a",
+            "name": "acme/out@v1 / Run echo v=1 >> \"$GITHUB_OUTPUT\"",
+            "run": "echo v=1 >> \"$GITHUB_OUTPUT\"",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "failure()",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/out@v1 / Run echo on-fail",
+            "run": "echo on-fail",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "always()",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/out@v1 / Run echo on-always",
+            "run": "echo on-always",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {
+              "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.out__a.outputs.v }}"
+            },
+            "id": "out",
+            "name": "Outputs of acme/out@v1",
+            "run": "d=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\n[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\"\nprintf '%s<<%s\\n%s\\n%s\\n' 'res' \"$d\" \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" \"$d\" >> \"$GITHUB_OUTPUT\"",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -3530,9 +3706,31 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/plain@v1 / Run echo one",
-            "run": "echo one",
+            "name": "Set up acme/js@v1",
+            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/index.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": "__action1",
+            "name": "acme/js@v1",
+            "run": "",
+            "shell": null,
             "timeout_minutes": null,
             "working_directory": null
           },
@@ -3541,16 +3739,257 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/plain@v1 / Run echo two",
-            "run": "echo two",
-            "shell": "sh",
+            "name": "Run echo ${{ steps.out.outputs.res }} a",
+            "reads_env": {
+              "run": [
+                {
+                  "text": "echo "
+                },
+                {
+                  "runtime": "steps.out.outputs.res"
+                },
+                {
+                  "text": " "
+                },
+                {
+                  "variable": {
+                    "expression": "matrix.os",
+                    "name": "MATRIX_OS",
+                    "value": "a"
+                  }
+                }
+              ]
+            },
+            "run": "echo ${{ steps.out.outputs.res }} ${MATRIX_OS}",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/post.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": "(steps.__action1.outcome != 'skipped') && (always())",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Post acme/js@v1",
+            "run": "",
+            "shell": null,
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": {
+          "MATRIX_OS": "a",
+          "os": "a"
+        },
+        "when_condition": "on_success"
+      },
+      "build [os=b]": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": true,
+        "matrix_group": "build",
+        "matrix_max_parallel": null,
+        "name": "build [os=b]",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/out@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho v=1 >> \"$GITHUB_OUTPUT\"\n)\n(\necho on-always\n)\n(\nexport PLOMBIR_GIT_ACTION_OUTPUT_0=\"\\${{ steps.out__a.outputs.v }}\"\nd=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\n[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\"\nprintf '%s<<%s\\n%s\\n%s\\n' 'res' \"$d\" \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" \"$d\" >> \"$GITHUB_OUTPUT\"\n)\n(\necho 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\necho \"Step 'acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78\n(\necho ${{ steps.out.outputs.res }} ${MATRIX_OS}\n)\necho \"Step 'Post acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/out@v1",
+            "run": "echo 'Action acme/out@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": "out__a",
+            "name": "acme/out@v1 / Run echo v=1 >> \"$GITHUB_OUTPUT\"",
+            "run": "echo v=1 >> \"$GITHUB_OUTPUT\"",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "failure()",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/out@v1 / Run echo on-fail",
+            "run": "echo on-fail",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "always()",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/out@v1 / Run echo on-always",
+            "run": "echo on-always",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {
+              "PLOMBIR_GIT_ACTION_OUTPUT_0": "${{ steps.out__a.outputs.v }}"
+            },
+            "id": "out",
+            "name": "Outputs of acme/out@v1",
+            "run": "d=\"plombir-git-output-$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')\"\n[ \"$d\" = plombir-git-output- ] && d=\"plombir-git-output-$$-$(date +%s)\"\nprintf '%s<<%s\\n%s\\n%s\\n' 'res' \"$d\" \"$PLOMBIR_GIT_ACTION_OUTPUT_0\" \"$d\" >> \"$GITHUB_OUTPUT\"",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/js@v1",
+            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/index.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": "__action1",
+            "name": "acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Run echo ${{ steps.out.outputs.res }} b",
+            "reads_env": {
+              "run": [
+                {
+                  "text": "echo "
+                },
+                {
+                  "runtime": "steps.out.outputs.res"
+                },
+                {
+                  "text": " "
+                },
+                {
+                  "variable": {
+                    "expression": "matrix.os",
+                    "name": "MATRIX_OS",
+                    "value": "b"
+                  }
+                }
+              ]
+            },
+            "run": "echo ${{ steps.out.outputs.res }} ${MATRIX_OS}",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/post.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": "(steps.__action1.outcome != 'skipped') && (always())",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Post acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": {
+          "MATRIX_OS": "b",
+          "os": "b"
+        },
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_plain": {
     "expanded": {
       "build": [
         {
@@ -3590,104 +4029,89 @@
           "with": {}
         }
       ]
+    },
+    "rows": {
+      "build": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho one\n)\n(\necho two\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/plain@v1",
+            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/plain@v1 / Run echo one",
+            "run": "echo one",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/plain@v1 / Run echo two",
+            "run": "echo two",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      }
     }
   },
   "composite_with_builtins": {
-    "ci": {
-      "direct": {
-        "artifacts": {
-          "name": "pkg",
-          "paths": [
-            "out.txt"
-          ]
-        },
-        "cache": {
-          "key": "k-1",
-          "paths": [
-            "target"
-          ]
-        },
-        "decided_actions": [],
-        "min_protocol": 2,
-        "steps": [
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/builtin-inner@v1",
-            "run": "echo 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/builtin-inner@v1 / Run echo build > out.txt",
-            "run": "echo build > out.txt",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          }
-        ],
-        "variant_actions": []
-      },
-      "nested": {
-        "artifacts": {
-          "name": "pkg",
-          "paths": [
-            "out.txt"
-          ]
-        },
-        "cache": {
-          "key": "k-1",
-          "paths": [
-            "target"
-          ]
-        },
-        "decided_actions": [],
-        "min_protocol": 2,
-        "steps": [
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/builtin-outer@v1",
-            "run": "echo 'Action acme/builtin-outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/builtin-outer@v1 / acme/builtin-inner@v1",
-            "run": "echo 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/builtin-outer@v1 / acme/builtin-inner@v1 / Run echo build > out.txt",
-            "run": "echo build > out.txt",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          }
-        ],
-        "variant_actions": []
-      }
-    },
     "expanded": {
       "direct": [
         {
@@ -3837,23 +4261,61 @@
           }
         }
       ]
-    }
-  },
-  "composite_with_if": {
-    "ci": {
-      "build": {
-        "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 2,
+    },
+    "rows": {
+      "direct": {
+        "allow_failure": false,
+        "artifacts": {
+          "name": "pkg",
+          "paths": [
+            "out.txt"
+          ]
+        },
+        "attempt": 0,
+        "cache_key": "k-1",
+        "cache_paths": [
+          "target"
+        ],
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "direct",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n(\necho 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho build > out.txt\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": "github.ref == 'refs/heads/main'",
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "Set up acme/plain@v1",
-            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "name": "Set up acme/builtin-inner@v1",
+            "run": "echo 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
@@ -3863,27 +4325,106 @@
             "continue_on_error": false,
             "env": {},
             "id": null,
-            "name": "acme/plain@v1 / Run echo one",
-            "run": "echo one",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "acme/plain@v1 / Run echo two",
-            "run": "echo two",
+            "name": "acme/builtin-inner@v1 / Run echo build > out.txt",
+            "run": "echo build > out.txt",
             "shell": "sh",
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      },
+      "nested": {
+        "allow_failure": false,
+        "artifacts": {
+          "name": "pkg",
+          "paths": [
+            "out.txt"
+          ]
+        },
+        "attempt": 0,
+        "cache_key": "k-1",
+        "cache_paths": [
+          "target"
+        ],
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "nested",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n(\necho 'Action acme/builtin-outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho build > out.txt\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/builtin-outer@v1",
+            "run": "echo 'Action acme/builtin-outer@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/builtin-outer@v1 / acme/builtin-inner@v1",
+            "run": "echo 'Action acme/builtin-inner@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/builtin-outer@v1 / acme/builtin-inner@v1 / Run echo build > out.txt",
+            "run": "echo build > out.txt",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "composite_with_if": {
     "expanded": {
       "build": [
         {
@@ -3923,130 +4464,327 @@
           "with": {}
         }
       ]
+    },
+    "rows": {
+      "build": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\n(\necho one\n)\n(\necho two\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/plain@v1",
+            "run": "echo 'Action acme/plain@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/plain@v1 / Run echo one",
+            "run": "echo one",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "acme/plain@v1 / Run echo two",
+            "run": "echo two",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      }
     }
   },
-  "js_main_post": {
-    "ci": {
+  "deferred_matrix": {
+    "expanded": {
+      "build": [
+        {
+          "action": null,
+          "condition": "matrix.os == 'linux'",
+          "continue_on_error": null,
+          "env": {},
+          "id": null,
+          "name": null,
+          "run": null,
+          "shell": null,
+          "uses": "actions/cache@v4",
+          "with": {
+            "key": "test",
+            "path": "target"
+          }
+        },
+        {
+          "action": null,
+          "condition": null,
+          "continue_on_error": null,
+          "env": {},
+          "id": null,
+          "name": null,
+          "run": "echo done",
+          "shell": null,
+          "uses": null,
+          "with": {}
+        }
+      ],
+      "setup": [
+        {
+          "action": null,
+          "condition": null,
+          "continue_on_error": null,
+          "env": {},
+          "id": "__build",
+          "name": null,
+          "run": "echo ready",
+          "shell": null,
+          "uses": null,
+          "with": {}
+        }
+      ]
+    },
+    "rows": {
       "build": {
+        "allow_failure": false,
         "artifacts": null,
-        "cache": null,
-        "decided_actions": [],
-        "min_protocol": 5,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": {
+          "action_templates": {
+            "allow_failure": null,
+            "artifact_name": null,
+            "artifact_paths": null,
+            "cache_paths": null,
+            "decided_actions": [],
+            "deployment": null,
+            "display_name": null,
+            "empty_vars": {},
+            "environment": null,
+            "image": null,
+            "tags": null,
+            "variant_actions": [
+              {
+                "artifact_name": null,
+                "artifact_paths": null,
+                "artifacts": null,
+                "at_run_time": null,
+                "cache": {
+                  "key": "test",
+                  "paths": [
+                    "target"
+                  ]
+                },
+                "cache_paths": null,
+                "condition": "matrix.os == 'linux'",
+                "env": {},
+                "place": {
+                  "after": 0,
+                  "id": null,
+                  "uses": "actions/cache@v4"
+                }
+              }
+            ]
+          },
+          "after_other_workflows": false,
+          "calls": [],
+          "config": {
+            "allow_failure": false,
+            "artifacts": null,
+            "cache": null,
+            "environment": null,
+            "if": null,
+            "image": null,
+            "matrix": null,
+            "only": null,
+            "script": [
+              "# [Plombir Git] Repository is already checked out at /workspace",
+              "set -e",
+              "(\necho done\n)"
+            ],
+            "stage": "stage-1",
+            "tags": null,
+            "timeout_seconds": null,
+            "variables": null,
+            "when": null
+          },
+          "input_variables": [],
+          "job_context": {
+            "needs": {
+              "setup": "setup"
+            },
+            "outputs": {},
+            "secrets": [],
+            "token_scopes": "repo:read packages:read"
+          },
+          "matrix": {
+            "whole": {
+              "job": "setup",
+              "output": "m"
+            }
+          },
+          "needs_of_caller": false,
+          "steps": [
+            {
+              "condition": null,
+              "continue_on_error": false,
+              "env": {},
+              "id": null,
+              "name": "Run echo done",
+              "run": "echo done",
+              "shell": null,
+              "timeout_minutes": null,
+              "working_directory": null
+            }
+          ],
+          "strategy": {
+            "fail_fast": true,
+            "max_parallel": null
+          },
+          "typed": true
+        },
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": null,
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho done\n)",
+        "started_at": null,
+        "status": "pending",
+        "steps": null,
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "always"
+      },
+      "setup": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {
+            "m": "${{ steps.__build.outputs.m }}"
+          },
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "setup",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho ready\n)",
+        "started_at": null,
+        "status": "pending",
         "steps": [
           {
             "condition": null,
             "continue_on_error": false,
             "env": {},
-            "id": null,
-            "name": "Set up acme/js@v1",
-            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "action": {
-              "entry": "dist/index.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "__action1",
-              "using": "node20"
-            },
-            "condition": null,
-            "continue_on_error": false,
-            "env": {},
-            "id": "__action1",
-            "name": "acme/js@v1",
-            "run": "",
-            "shell": null,
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Set up acme/js@v1",
-            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
-            "shell": "sh",
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "action": {
-              "entry": "dist/index.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "g",
-              "using": "node20"
-            },
-            "condition": "github.ref == 'refs/heads/main'",
-            "continue_on_error": false,
-            "env": {},
-            "id": "g",
-            "name": "acme/js@v1",
-            "run": "",
-            "shell": null,
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "action": {
-              "entry": "dist/post.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "g",
-              "using": "node20"
-            },
-            "condition": "(steps.g.outcome != 'skipped') && (always())",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Post acme/js@v1",
-            "run": "",
-            "shell": null,
-            "timeout_minutes": null,
-            "working_directory": null
-          },
-          {
-            "action": {
-              "entry": "dist/post.js",
-              "files": {
-                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
-                "kind": "archive"
-              },
-              "git_ref": "v1",
-              "repository": "acme/js",
-              "state": "__action1",
-              "using": "node20"
-            },
-            "condition": "(steps.__action1.outcome != 'skipped') && (always())",
-            "continue_on_error": false,
-            "env": {},
-            "id": null,
-            "name": "Post acme/js@v1",
-            "run": "",
+            "id": "__build",
+            "name": "Run echo ready",
+            "run": "echo ready",
             "shell": null,
             "timeout_minutes": null,
             "working_directory": null
           }
         ],
-        "variant_actions": []
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
       }
-    },
+    }
+  },
+  "js_main_post": {
     "expanded": {
       "build": [
         {
@@ -4162,6 +4900,163 @@
           "with": {}
         }
       ]
+    },
+    "rows": {
+      "build": {
+        "allow_failure": false,
+        "artifacts": null,
+        "attempt": 0,
+        "cache_key": null,
+        "cache_paths": null,
+        "deferred_condition": null,
+        "deferred_matrix": null,
+        "display_name": null,
+        "environment_id": null,
+        "environment_name": null,
+        "environment_url": null,
+        "exit_code": null,
+        "finished_at": null,
+        "if_condition": null,
+        "image": null,
+        "in_place_of": null,
+        "job_context": {
+          "needs": {},
+          "outputs": {},
+          "secrets": [],
+          "token_scopes": "repo:read packages:read"
+        },
+        "live_log_next": 0,
+        "log": null,
+        "log_kept": 0,
+        "log_kept_bytes": 0,
+        "log_length": 0,
+        "log_removed_at": null,
+        "matrix_fail_fast": null,
+        "matrix_group": null,
+        "matrix_max_parallel": null,
+        "name": "build",
+        "outputs": null,
+        "runner_id": null,
+        "script": "set -e\n# [Plombir Git] Repository is already checked out at /workspace\nset -e\n(\necho 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\necho \"Step 'acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78\n(\necho 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'\n)\necho \"Step 'acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78\necho \"Step 'Post acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78\necho \"Step 'Post acme/js@v1' runs a JavaScript action, which only a runner that runs steps one by one can run\" >&2; exit 78",
+        "started_at": null,
+        "status": "pending",
+        "steps": [
+          {
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/js@v1",
+            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/index.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": null,
+            "continue_on_error": false,
+            "env": {},
+            "id": "__action1",
+            "name": "acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Set up acme/js@v1",
+            "run": "echo 'Action acme/js@v1 is commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa from test'",
+            "shell": "sh",
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/index.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "g",
+              "using": "node20"
+            },
+            "condition": "github.ref == 'refs/heads/main'",
+            "continue_on_error": false,
+            "env": {},
+            "id": "g",
+            "name": "acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/post.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "g",
+              "using": "node20"
+            },
+            "condition": "(steps.g.outcome != 'skipped') && (always())",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Post acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          },
+          {
+            "action": {
+              "entry": "dist/post.js",
+              "files": {
+                "key": "b821c094caaf6996bd0e3b717fbc7da6abff3609c98895662d49426aa8bb8861",
+                "kind": "archive"
+              },
+              "git_ref": "v1",
+              "repository": "acme/js",
+              "state": "__action1",
+              "using": "node20"
+            },
+            "condition": "(steps.__action1.outcome != 'skipped') && (always())",
+            "continue_on_error": false,
+            "env": {},
+            "id": null,
+            "name": "Post acme/js@v1",
+            "run": "",
+            "shell": null,
+            "timeout_minutes": null,
+            "working_directory": null
+          }
+        ],
+        "tags": null,
+        "timeout_seconds": null,
+        "variables": null,
+        "when_condition": "on_success"
+      }
     }
   }
 }

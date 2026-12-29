@@ -25542,6 +25542,125 @@ jobs:
         assert!(run.log.contains("after outcome=skipped"), "{}", run.log);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_parent_reads_undeclared_outputs_of_nested_js_with_pre() {
+        let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - run: |
+          mkdir bin
+          printf '#!/bin/sh\nexec sh "$1"\n' > bin/node
+          chmod +x bin/node
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - id: wrap
+        uses: ./.github/actions/wrapper
+      - run: echo "outside=<${{ steps.wrap.outputs.result }}>"
+"#;
+        let wrapper = r#"outputs:
+  result:
+    value: ${{ steps.sub.outputs.nested_out }}
+runs:
+  using: composite
+  steps:
+    - id: sub
+      uses: ./.github/actions/js
+      continue-on-error: true
+    - shell: sh
+      run: echo "inside=<${{ steps.sub.outputs.step_out }}>"
+"#;
+        let fixture = fixture_with(&[
+            (".gitea/workflows/build.yml", workflow),
+            (".github/actions/wrapper/action.yml", wrapper),
+            (".github/actions/js/action.yml", "runs:\n  using: node20\n  pre: pre.js\n  main: main.js\n"),
+            (".github/actions/js/pre.js", "echo started\n"),
+            (".github/actions/js/main.js", "echo nested_out=42 >> \"$GITHUB_OUTPUT\"\necho step_out=17 >> \"$GITHUB_OUTPUT\"\necho wrote-values\n"),
+        ]).await;
+        let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("wrote-values"), "{log}");
+        assert!(log.contains("inside=<17>"), "{log}");
+        assert!(log.contains("outside=<42>"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn malformed_dynamic_pre_if_is_absorbed_by_the_action() {
+        let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - id: prepare
+        run: echo flag=oops >> "$GITHUB_OUTPUT"
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo "after=${{ steps.js.outcome }}/${{ steps.js.conclusion }}"
+"#;
+        let fixture = fixture_with(&[
+            (".gitea/workflows/build.yml", workflow),
+            (".github/actions/js/action.yml", "runs:\n  using: node20\n  pre: pre.js\n  pre-if: fromJSON(steps.prepare.outputs.flag)\n  main: main.js\n"),
+            (".github/actions/js/pre.js", "console.log('unexpected-pre');\n"),
+            (".github/actions/js/main.js", "console.log('unexpected-main');\n"),
+        ]).await;
+        let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("after=failure/success"), "{log}");
+        assert!(!log.contains("unexpected-"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn failed_composite_summary_depends_on_continue_on_error() {
+        let action = r#"outputs:
+  result:
+    value: ${{ steps.write.outputs.x }}
+runs:
+  using: composite
+  steps:
+    - id: write
+      shell: sh
+      run: |
+        echo x=42 >> "$GITHUB_OUTPUT"
+        exit 1
+"#;
+        for (flag, expected_status, expected_summary) in [
+            ("", "failed", "seen=skipped/skipped/<>"),
+            (
+                "continue-on-error: true",
+                "success",
+                "seen=failure/success/<42>",
+            ),
+        ] {
+            let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - id: build
+        uses: ./.github/actions/build
+        FLAG
+      - if: always()
+        run: echo "seen=${{ steps.build.outcome }}/${{ steps.build.conclusion }}/<${{ steps.build.outputs.result }}>"
+"#.replace("FLAG", flag);
+            let fixture = fixture_with(&[
+                (".gitea/workflows/build.yml", &workflow),
+                (".github/actions/build/action.yml", action),
+            ])
+            .await;
+            let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            let (status, log) = run_log(&fixture, pipeline).await;
+            assert_eq!(status, expected_status, "{log}");
+            assert!(log.contains(expected_summary), "{log}");
+        }
+    }
+
     /// Regression (#2): a composite action calling built-in actions
     /// (`actions/checkout`, `actions/cache`, `actions/upload-artifact`) under a
     /// normal caller `if:` (or inner `if: success()`) without `continue-on-error`

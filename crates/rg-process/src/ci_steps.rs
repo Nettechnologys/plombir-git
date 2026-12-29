@@ -6031,6 +6031,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn wildcard_keeps_user_double_underscore_ids_alongside_generated_ids() {
+        let mut hidden = with_id(step("Set up", "exit 1"), "__action2");
+        hidden.continue_on_error = true;
+        let user = with_id(step("Build", "echo ok"), "__build");
+        let mut check = step("Check", "echo found");
+        check.condition = Some(
+            "contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure')".into(),
+        );
+        let (res, _) = run_with(
+            &[hidden, user, check],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+    }
+
     /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,
     /// internal composite steps) are hidden from `steps.*` wildcard filters while
     /// remaining directly addressable via `steps.__step1.outcome`.
