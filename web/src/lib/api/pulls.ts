@@ -152,16 +152,17 @@ export const pulls = {
       page,
       per_page: perPage,
       milestone_id: milestoneId,
-      labels: typeof labels === 'string' ? labels : undefined,
+      labels: Array.isArray(labels) ? undefined : labels,
     });
-    const repeated = labelFilterQuery(labels);
-    const query = [scalar ? scalar.slice(1) : '', ...repeated].filter(Boolean).join('&');
-    return request<PaginatedResponse<any>>(
-      `${repoPath(owner, repo)}/pulls${query ? `?${query}` : ''}`,
-    ).then((response) => ({
-      ...response,
-      data: Array.isArray(response?.data) ? response.data.map(normalizePull) : [],
-    }));
+    const structural = labelFilterQuery(labels);
+    const query = structural.length > 0
+      ? `${scalar === '' ? '?' : `${scalar}&`}${structural.join('&')}`
+      : scalar;
+    return request<PaginatedResponse<any>>(`${repoPath(owner, repo)}/pulls${query}`)
+      .then((response) => ({
+        ...response,
+        data: Array.isArray(response?.data) ? response.data.map(normalizePull) : [],
+      }));
   },
   get: (owner: string, repo: string, number: number) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}`).then(normalizePull),
