@@ -7747,7 +7747,7 @@ mod cache_protocol_12_tests {
             ("CI_EVENT_ACTION".to_string(), "opened".to_string()),
             ("CI_EVENT_PR_DRAFT".to_string(), "true".to_string()),
         ];
-        let mut spoofed_event_cond = step("guarded-event", "echo SHOULD_NOT_RUN");
+        let mut spoofed_event_cond = run_step("guarded-event", "echo SHOULD_NOT_RUN", None);
         spoofed_event_cond.condition = Some("github.event.pull_request.draft == false".to_string());
         spoofed_event_cond
             .env
@@ -7756,7 +7756,8 @@ mod cache_protocol_12_tests {
             .env
             .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
 
-        let mut spoofed_legacy_cond = step("guarded-legacy", "echo SHOULD_NOT_RUN_LEGACY");
+        let mut spoofed_legacy_cond =
+            run_step("guarded-legacy", "echo SHOULD_NOT_RUN_LEGACY", None);
         spoofed_legacy_cond.condition = Some(
             "github.ref == 'refs/heads/main' || github.sha == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || github.repository == 'evil/repo' || github.head_ref == 'main' || github.base_ref == 'release' || github.event.schedule == '0 0 * * *' || runner.os == 'FakeOS'"
                 .to_string(),
@@ -7790,9 +7791,10 @@ mod cache_protocol_12_tests {
             .env
             .insert("RUNNER_OS".to_string(), "FakeOS".to_string());
 
-        let mut check_env = step(
+        let mut check_env = run_step(
             "check-env",
             "printf 'draft=%s action=%s ref=%s ghref=%s repo=%s\\n' \"$CI_EVENT_PR_DRAFT\" \"$CI_EVENT_ACTION\" \"$CI_REF\" \"$GITHUB_REF\" \"$GITHUB_REPOSITORY\"",
+            None,
         );
         check_env
             .env
@@ -7858,7 +7860,7 @@ mod cache_protocol_12_tests {
         std::fs::write(temp.join(EVENT_FILE), b"preexisting").unwrap();
 
         let mask = LogMask::new(&[]);
-        let steps = vec![step("never-runs", "echo SHOULD_NOT_EXECUTE")];
+        let steps = vec![run_step("never-runs", "echo SHOULD_NOT_EXECUTE", None)];
         let run = StepRun {
             steps: &steps,
             job_env: &[],
