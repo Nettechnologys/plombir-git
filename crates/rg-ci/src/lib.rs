@@ -1333,27 +1333,29 @@ async fn trigger_pipeline_sent_by_with_engine(
                 // turn comes. Keeping the entire graph under this transaction makes it
                 // visible all at once; for grouped workflows the same commit also
                 // publishes the concurrency decision that admitted it.
-                let pipeline_id = PipelineGraph {
-                    repo_id,
-                    repository: RepositoryName {
-                        owner: repo_owner,
-                        name: repo_name,
-                    },
-                    commit_sha,
-                    ref_name,
-                    trigger_type,
-                    triggered_by,
-                    sender_id,
-                    concurrency_group: concurrency_group.as_deref(),
-                    dispatch_inputs,
-                    base_branch: persisted_replay_value(base_branch),
-                    head_branch: persisted_replay_value(head_branch),
-                    previous_sha: persisted_replay_value(previous_sha),
-                    schedule,
-                    event_payload: Some(event_payload),
-                    config: config_of_run,
-                }
-                .create(&tx)
+                let pipeline_id = Box::pin(
+                    PipelineGraph {
+                        repo_id,
+                        repository: RepositoryName {
+                            owner: repo_owner,
+                            name: repo_name,
+                        },
+                        commit_sha,
+                        ref_name,
+                        trigger_type,
+                        triggered_by,
+                        sender_id,
+                        concurrency_group: concurrency_group.as_deref(),
+                        dispatch_inputs,
+                        base_branch: persisted_replay_value(base_branch),
+                        head_branch: persisted_replay_value(head_branch),
+                        previous_sha: persisted_replay_value(previous_sha),
+                        schedule,
+                        event_payload: Some(event_payload),
+                        config: config_of_run,
+                    }
+                    .create(&tx),
+                )
                 .await?;
                 if withheld_push {
                     rg_db::ops::withheld_push_ops::record_pipeline(
@@ -1850,7 +1852,7 @@ impl PipelineGraph<'_> {
             // A matrix that reads a needed job's outputs has no variants yet:
             // the job is one placeholder until its stage is reached.
             if let Some(spec) = waiting_matrix(job_config) {
-                create_deferred_matrix_job(
+                Box::pin(create_deferred_matrix_job(
                     tx,
                     stage_id,
                     job_name,
@@ -1858,7 +1860,7 @@ impl PipelineGraph<'_> {
                     spec,
                     event_payload,
                     &budget,
-                )
+                ))
                 .await
                 .map_err(|error| in_workflow_of(job_config, error))?;
                 continue;
@@ -1877,14 +1879,14 @@ impl PipelineGraph<'_> {
                 event_payload,
                 in_place_of: None,
             };
-            create_variant_jobs(
+            Box::pin(create_variant_jobs(
                 tx,
                 &rows,
                 stage_id,
                 job_name,
                 job_config,
                 variants.remove(job_name).unwrap_or_default(),
-            )
+            ))
             .await
             .map_err(|error| in_workflow_of(job_config, error))?;
         }
@@ -25049,30 +25051,31 @@ jobs:
     #[tokio::test]
     async fn deferred_matrix_variants_receive_event_payload() {
         let (db, pipeline_id, repo_id, _temp) = publish_pipeline(
-            "on: push\n\
-jobs:\n\
-  setup:\n\
-    outputs:\n\
-      os: ${{ steps.list.outputs.os }}\n\
-    steps:\n\
-      - id: list\n\
-        run: echo 'os=[\"linux\",\"mac\"]' >> \"$GITHUB_OUTPUT\"\n\
-  matched:\n\
-    needs: setup\n\
-    if: github.event.head_commit.message == 'workflow'\n\
-    strategy:\n\
-      matrix:\n\
-        os: ${{ fromJSON(needs.setup.outputs.os) }}\n\
-    steps:\n\
-      - run: echo \"msg=${{ github.event.head_commit.message }} os=${{ matrix.os }}\"\n\
-  mismatched:\n\
-    needs: setup\n\
-    if: github.event.head_commit.message == 'other'\n\
-    strategy:\n\
-      matrix:\n\
-        os: ${{ fromJSON(needs.setup.outputs.os) }}\n\
-    steps:\n\
-      - run: echo never\n",
+            r#"on: push
+jobs:
+  setup:
+    outputs:
+      os: ${{ steps.list.outputs.os }}
+    steps:
+      - id: list
+        run: echo 'os=["linux","mac"]' >> "$GITHUB_OUTPUT"
+  matched:
+    needs: setup
+    if: github.event.head_commit.message == 'workflow'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.setup.outputs.os) }}
+    steps:
+      - run: echo "msg=${{ github.event.head_commit.message }} os=${{ matrix.os }}"
+  mismatched:
+    needs: setup
+    if: github.event.head_commit.message == 'other'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.setup.outputs.os) }}
+    steps:
+      - run: echo never
+"#,
         )
         .await;
         let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)

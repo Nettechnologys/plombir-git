@@ -3281,7 +3281,6 @@ fn step_environment(
             .iter()
             .filter(|(name, _)| {
                 !crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name.as_str())
-                    && !is_a_mark(name)
             })
             .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible, &room))),
     );
@@ -4198,7 +4197,7 @@ pub async fn run_job_steps(
         if let Some(live) = support.live {
             live.before_the_steps(&mask.mask(&services_log));
         }
-        let result = run_steps(
+        let result = Box::pin(run_steps(
             &StepRun {
                 steps,
                 job_env,
@@ -4215,7 +4214,7 @@ pub async fn run_job_steps(
                 support,
             },
             reporter,
-        )
+        ))
         .await;
         if let Some(services) = services {
             services.stop().await;
@@ -4277,7 +4276,7 @@ pub async fn run_job_steps(
     if let Some(live) = support.live {
         live.before_the_steps(&log);
     }
-    let result = run_steps(
+    let result = Box::pin(run_steps(
         &StepRun {
             steps,
             job_env,
@@ -4299,7 +4298,7 @@ pub async fn run_job_steps(
             support,
         },
         reporter,
-    )
+    ))
     .await;
     remove_container(image.program, image.name).await;
     if let Some(services) = services {

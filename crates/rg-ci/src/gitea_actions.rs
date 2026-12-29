@@ -10684,36 +10684,63 @@ jobs:
         }
     }
 
-    /// The recursive backtracker [`glob_segments`] used to be, kept verbatim so
-    /// the replacement can be held to every answer it gave. Exponential in the
-    /// number of stars — only ever fed the short inputs below.
+    /// The recursive backtracker [`glob_segments`] is checked against,
+    /// including segment-bounded `**/` (zero or more whole directory segments).
+    /// Exponential in the number of stars — only ever fed the short inputs below.
     fn backtracking_glob_segments(path: &[u8], pattern: &[u8]) -> bool {
+        backtracking_glob_segments_inner(path, pattern, true)
+    }
+
+    fn backtracking_glob_segments_inner(path: &[u8], pattern: &[u8], starts_segment: bool) -> bool {
         match pattern.first() {
             None => path.is_empty(),
             Some(b'*') => {
                 if pattern.get(1) == Some(&b'*') {
-                    let rest = &pattern[2..];
-                    let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                    (0..=path.len()).any(|skip| backtracking_glob_segments(&path[skip..], rest))
-                        || backtracking_glob_segments(path, rest)
+                    let mut end = 2;
+                    while pattern.get(end) == Some(&b'*') {
+                        end += 1;
+                    }
+                    if starts_segment && pattern.get(end) == Some(&b'/') {
+                        let rest = &pattern[end + 1..];
+                        backtracking_glob_segments_inner(path, rest, true)
+                            || (1..=path.len())
+                                .filter(|&skip| path[skip - 1] == b'/')
+                                .any(|skip| {
+                                    backtracking_glob_segments_inner(&path[skip..], rest, true)
+                                })
+                    } else {
+                        let rest = &pattern[end..];
+                        (0..=path.len()).any(|skip| {
+                            backtracking_glob_segments_inner(&path[skip..], rest, false)
+                        })
+                    }
                 } else {
                     let rest = &pattern[1..];
                     let bound = path.iter().position(|b| *b == b'/').unwrap_or(path.len());
-                    (0..=bound).any(|skip| backtracking_glob_segments(&path[skip..], rest))
+                    (0..=bound)
+                        .any(|skip| backtracking_glob_segments_inner(&path[skip..], rest, false))
                 }
             }
             Some(b'\\') => match pattern.get(1) {
                 Some(literal) => {
                     !path.is_empty()
                         && path[0] == *literal
-                        && backtracking_glob_segments(&path[1..], &pattern[2..])
+                        && backtracking_glob_segments_inner(
+                            &path[1..],
+                            &pattern[2..],
+                            *literal == b'/',
+                        )
                 }
                 None => false,
             },
             Some(expected) => {
                 !path.is_empty()
                     && path[0] == *expected
-                    && backtracking_glob_segments(&path[1..], &pattern[1..])
+                    && backtracking_glob_segments_inner(
+                        &path[1..],
+                        &pattern[1..],
+                        *expected == b'/',
+                    )
             }
         }
     }
