@@ -417,6 +417,20 @@ pub async fn get_release(db: &DatabaseConnection, id: i64) -> Result<Release> {
         .ok_or_else(|| crate::error::not_found("release"))
 }
 
+/// Outcome of [`update_release_guarded`].
+#[derive(Debug)]
+pub enum ReleaseUpdate {
+    /// The release was updated; the boolean is `true` iff this call atomically
+    /// transitioned a draft release to published (`is_draft: true -> false`).
+    Updated(Release, bool),
+    /// The caller passed `allow_publish = false` (its pre-read snapshot saw an
+    /// already-published release and skipped tag checks), but the row in the
+    /// database is currently a draft and `is_draft == Some(false)` was
+    /// requested. The write was aborted; the caller must re-read and run tag
+    /// checks before retrying.
+    NeedsPublishCheck,
+}
+
 /// Update a release, and announce it if this makes a draft public.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_release(
@@ -445,23 +459,48 @@ pub async fn update_release_with_published(
     is_prerelease: Option<bool>,
     actor_id: i64,
 ) -> Result<(Release, bool)> {
+    match update_release_guarded(db, id, title, body, is_draft, is_prerelease, actor_id, true)
+        .await?
+    {
+        ReleaseUpdate::Updated(release, published) => Ok((release, published)),
+        ReleaseUpdate::NeedsPublishCheck => {
+            unreachable!("update_release_guarded with allow_publish=true cannot need publish check")
+        }
+    }
+}
+
+/// [`update_release_with_published`], refusing to publish a draft unless
+/// `allow_publish` is `true` (meaning tag permission and creation have already
+/// been checked in this operation).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_release_guarded(
+    db: &impl crate::db::DbPools,
+    id: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    actor_id: i64,
+    allow_publish: bool,
+) -> Result<ReleaseUpdate> {
     crate::text_limits::check_optional("title", title, crate::text_limits::MAX_LINE_CHARS)?;
     crate::text_limits::check_optional("body", body, crate::text_limits::MAX_BODY_CHARS)?;
     let pools = db.owned();
-    let (release, published) = update_release_after_read(
+    let outcome = update_release_after_read(
         pools.read(),
         id,
         title,
         body,
         is_draft,
         is_prerelease,
+        allow_publish,
         || std::future::ready(Ok(())),
     )
     .await?;
-    if published {
-        announce_created(&pools, &release, Some(actor_id)).await;
+    if let ReleaseUpdate::Updated(release, true) = &outcome {
+        announce_created(&pools, release, Some(actor_id)).await;
     }
-    Ok((release, published))
+    Ok(outcome)
 }
 
 /// Testable boundary between the identity read and the conditional write.
@@ -473,8 +512,9 @@ async fn update_release_after_read<F, Fut>(
     body: Option<&str>,
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
+    allow_publish: bool,
     after_read: F,
-) -> Result<(Release, bool)>
+) -> Result<ReleaseUpdate>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
@@ -484,7 +524,7 @@ where
         .ok_or_else(|| crate::error::not_found("release"))?;
     after_read().await?;
 
-    let updated = rg_db::ops::release_ops::update(
+    let updated = rg_db::ops::release_ops::update_guarded(
         db,
         existing.id,
         title.map(str::to_string),
@@ -492,6 +532,7 @@ where
         is_draft,
         is_prerelease,
         Utc::now(),
+        allow_publish,
     )
     .await;
     match updated {
@@ -499,18 +540,29 @@ where
         // can be the work of another request that publishes it at the same
         // moment, and then both announce it. Which of the two it was the row does
         // not say, and hearing of a release twice is better than not at all. One
-        // that was not asked to publish has nothing to announce.
+        // that was not asked to publish (or was not authorized to publish) has
+        // nothing to announce.
         Err(error)
-            if existing.is_draft
+            if allow_publish
+                && existing.is_draft
                 && is_draft == Some(false)
                 && error.is::<rg_db::CommitOutcomeUnknown>() =>
         {
             match rg_db::read_decided::<release::Entity>(db, existing.id).await {
-                Ok(Some(row)) if !row.is_draft => Ok((row, true)),
+                Ok(Some(row)) if !row.is_draft => Ok(ReleaseUpdate::Updated(row, true)),
                 _ => Err(error),
             }
         }
-        answer => answer?.ok_or_else(|| crate::error::not_found("release")),
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(row, published)) => {
+            Ok(ReleaseUpdate::Updated(row, published))
+        }
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::NeedsPublishCheck) => {
+            Ok(ReleaseUpdate::NeedsPublishCheck)
+        }
+        Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::NotFound) => {
+            Err(crate::error::not_found("release"))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1712,6 +1764,7 @@ mod update_delete_tests {
             Some("gone"),
             Some(true),
             Some(true),
+            true,
             || async {
                 assert!(rg_db::ops::release_ops::delete_by_id(&db, release_id)
                     .await
@@ -1754,8 +1807,15 @@ mod update_delete_tests {
             };
             write(true).await;
             let (title, body) = (Some("Two"), None);
-            let answer =
-                update_release_after_read(&db, release_id, title, body, is_draft, None, || async {
+            let answer = update_release_after_read(
+                &db,
+                release_id,
+                title,
+                body,
+                is_draft,
+                None,
+                true,
+                || async {
                     let (_, published) = write(false).await;
                     assert!(published, "somebody else has published it");
                     // From here on no change of a release can be committed.
@@ -1768,12 +1828,16 @@ mod update_delete_tests {
                     )
                     .await?;
                     Ok(())
-                })
-                .await;
+                },
+            )
+            .await;
             match answer {
-                Ok((release, published)) => {
+                Ok(ReleaseUpdate::Updated(release, published)) => {
                     assert!(announces && published, "{is_draft:?} was announced again");
                     assert!(!release.is_draft);
+                }
+                Ok(ReleaseUpdate::NeedsPublishCheck) => {
+                    panic!("allow_publish=true must not return NeedsPublishCheck");
                 }
                 Err(error) => {
                     assert!(!announces, "{is_draft:?}: {error:#}");
@@ -1781,6 +1845,68 @@ mod update_delete_tests {
                 }
             }
         }
+    }
+
+    /// Controlled race test for H2: if a caller saw an already-published
+    /// release (so it skipped `ensure_release_tag` and passed
+    /// `allow_publish = false`), and a competing request unpublishes it to a
+    /// draft before the write commits, the guarded update aborts with
+    /// `NeedsPublishCheck` and leaves the row as a draft instead of silently
+    /// publishing without tag verification.
+    #[tokio::test]
+    async fn guarded_update_aborts_when_concurrent_unpublish_turns_release_into_draft() {
+        let (_dir, db, release_id) = fixture().await;
+        // Start with an already-published release (`is_draft = false`).
+        let initial = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!initial.is_draft);
+
+        let outcome = update_release_after_read(
+            &db,
+            release_id,
+            Some("Edited title"),
+            Some("Edited body"),
+            Some(false),
+            None,
+            false, // caller saw is_draft == false and did NOT run ensure_release_tag
+            || async {
+                // Competing request unpublishes the release between read and write.
+                let (unpublished, published) = rg_db::ops::release_ops::update(
+                    &db,
+                    release_id,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(unpublished.is_draft);
+                assert!(!published);
+                Ok(())
+            },
+        )
+        .await
+        .expect("guarded update returns NeedsPublishCheck rather than error");
+
+        assert!(
+            matches!(outcome, ReleaseUpdate::NeedsPublishCheck),
+            "expected NeedsPublishCheck, got {outcome:?}"
+        );
+        // The row must still be a draft with its original title untouched.
+        let after = rg_db::ops::release_ops::find_by_id(&db, release_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            after.is_draft,
+            "release must not be published without tag check"
+        );
+        assert_ne!(after.title, "Edited title");
     }
 }
 

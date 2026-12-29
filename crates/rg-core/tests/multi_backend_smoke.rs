@@ -8216,6 +8216,87 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         assert!(!release.is_draft);
         assert_eq!(published, made_public);
     }
+    // Guarded update (H2): editing an already-published release with
+    // `allow_publish = false` succeeds without flipping draft status.
+    match rg_db::ops::release_ops::update_guarded(
+        &db,
+        release.id,
+        Some("Published edit without tag check".to_string()),
+        None,
+        Some(false),
+        None,
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("guarded edit of published release")
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(row, published) => {
+            assert_eq!(row.title, "Published edit without tag check");
+            assert!(!row.is_draft);
+            assert!(!published);
+        }
+        other => panic!("expected Updated(_, false), got {other:?}"),
+    }
+    // Unpublish back to draft, then attempt `is_draft = Some(false)` with
+    // `allow_publish = false`: must abort with NeedsPublishCheck and keep the
+    // row as a draft across SQLite, PostgreSQL, MySQL, and MariaDB.
+    let (draft_again, _) = rg_db::ops::release_ops::update(
+        &db,
+        release.id,
+        None,
+        None,
+        Some(true),
+        None,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("unpublish smoke-test release")
+    .expect("smoke-test release still exists");
+    assert!(draft_again.is_draft);
+    match rg_db::ops::release_ops::update_guarded(
+        &db,
+        release.id,
+        Some("Should not commit".to_string()),
+        None,
+        Some(false),
+        None,
+        chrono::Utc::now(),
+        false,
+    )
+    .await
+    .expect("guarded publish attempt on draft")
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::NeedsPublishCheck => {}
+        other => panic!("expected NeedsPublishCheck, got {other:?}"),
+    }
+    let still_draft = rg_db::ops::release_ops::find_by_id(&db, release.id)
+        .await
+        .expect("re-read smoke-test release")
+        .expect("smoke-test release still exists");
+    assert!(still_draft.is_draft);
+    assert_eq!(still_draft.title, "Published edit without tag check");
+    // Once tag checks have passed (`allow_publish = true`), publishing succeeds.
+    match rg_db::ops::release_ops::update_guarded(
+        &db,
+        release.id,
+        Some("Republished after check".to_string()),
+        None,
+        Some(false),
+        None,
+        chrono::Utc::now(),
+        true,
+    )
+    .await
+    .expect("authorized publish after check")
+    {
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(row, published) => {
+            assert!(!row.is_draft);
+            assert!(published);
+            assert_eq!(row.title, "Republished after check");
+        }
+        other => panic!("expected Updated(_, true), got {other:?}"),
+    }
     assert!(rg_db::ops::release_ops::delete_by_id(&db, release.id)
         .await
         .expect("delete smoke-test release"));

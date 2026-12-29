@@ -557,9 +557,10 @@ pub async fn update_release(
         Err(e) => return e.into_response(),
     };
 
-    // Publishing a draft is when its tag comes to exist — before the flag
-    // flips, so a refused tag leaves the release a draft (card_4d406b01b722).
-    if release.is_draft && body.is_draft == Some(false) {
+    // Validate path segments whenever publishing may occur (including if a
+    // concurrent unpublish turns an already-published release into a draft
+    // before the guarded update commits).
+    if body.is_draft == Some(false) {
         for segment in [&owner, &name] {
             if let Err(e) = rg_core::platform::validate_repo_path(segment) {
                 return AppError::bad_request(e.to_string()).into_response();
@@ -572,36 +573,69 @@ pub async fn update_release(
     let owned_state = state.clone();
     match state
         .tracked_ref_operation(async move {
-            if release.is_draft && body.is_draft == Some(false) {
-                let repo_path = owned_state.repo_root.join(format!("{owner}/{name}.git"));
-                if let Some(tag) = rg_core::release::service::ensure_release_tag(
-                    &owned_state.db,
-                    &repo_path,
-                    repo.id,
+            const MAX_PUBLISH_RETRIES: usize = 4;
+            let db_pools =
+                rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone());
+            let mut current = release;
+            let mut tag_checked = false;
+            let mut attempts = 0usize;
+            let (updated, published) = loop {
+                let will_publish = current.is_draft && body.is_draft == Some(false);
+                if will_publish && !tag_checked {
+                    let repo_path = owned_state.repo_root.join(format!("{owner}/{name}.git"));
+                    if let Some(tag) = rg_core::release::service::ensure_release_tag(
+                        &owned_state.db,
+                        &repo_path,
+                        repo.id,
+                        actor_id,
+                        &current.tag_name,
+                        &current.target_commitish,
+                    )
+                    .await?
+                    {
+                        owned_state.spawn_post_push_hooks(
+                            repo.id,
+                            Some(actor_id),
+                            rg_core::push_hooks::PushOrigin::of_current_credential(),
+                            vec![tag],
+                        );
+                    }
+                    tag_checked = true;
+                }
+                match rg_core::release::service::update_release_guarded(
+                    &db_pools,
+                    current.id,
+                    body.title.as_deref(),
+                    body.body.as_deref(),
+                    body.is_draft,
+                    body.is_prerelease,
                     actor_id,
-                    &release.tag_name,
-                    &release.target_commitish,
+                    tag_checked,
                 )
                 .await?
                 {
-                    owned_state.spawn_post_push_hooks(
-                        repo.id,
-                        Some(actor_id),
-                        rg_core::push_hooks::PushOrigin::of_current_credential(),
-                        vec![tag],
-                    );
+                    rg_core::release::service::ReleaseUpdate::Updated(updated, published) => {
+                        break (updated, published);
+                    }
+                    rg_core::release::service::ReleaseUpdate::NeedsPublishCheck => {
+                        attempts += 1;
+                        if attempts >= MAX_PUBLISH_RETRIES {
+                            return Err(rg_core::error::conflict(
+                                "release draft state changed concurrently; retry the request",
+                            ));
+                        }
+                        // A concurrent unpublish moved the release to draft
+                        // after our initial read. Re-read and pass through
+                        // `ensure_release_tag` before allowing publication.
+                        current =
+                            rg_core::release::service::get_release(&owned_state.db, current.id)
+                                .await?;
+                        if current.repo_id != repo.id {
+                            return Err(rg_core::error::not_found("release"));
+                        }
+                    }
                 }
-            }
-            let (updated, published) = rg_core::release::service::update_release_with_published(
-                &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
-                release.id,
-                body.title.as_deref(),
-                body.body.as_deref(),
-                body.is_draft,
-                body.is_prerelease,
-                actor_id,
-            )
-            .await?;
+            };
             if published {
                 let action = if updated.is_prerelease {
                     rg_core::ci::RELEASE_ACTION_FROM_DRAFT_PRERELEASE
