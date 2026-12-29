@@ -7904,10 +7904,57 @@ jobs:
         "{body}"
     );
 
-    // Format-10 archive (no global PAX header) still unpacks cleanly with full
-    // workspace-relative paths preserved.
-    let tmp = tempfile::tempdir().unwrap();
-    let legacy_tar = tmp.path().join("legacy10.tar");
+    // Part B: real format-10 archive (no global PAX header) published for a
+    // completed job and downloaded by a real protocol-11 consumer job unpacks
+    // cleanly preserving full workspace-relative paths (`dist/dist/pkg.whl`).
+    let wf_legacy = r#"
+on: push
+jobs:
+  seed_job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  consume:
+    needs: seed_job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: legacy-dist
+          path: dist/
+      - run: echo "legacy [$(cat dist/dist/pkg.whl)]"
+"#;
+    let (base2, db2, runner_id2, runner_token2, dir2) = push_workflow_for_poll(wf_legacy).await;
+    let polled_seed = client
+        .get(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/poll?timeout=1"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(polled_seed.status(), StatusCode::OK);
+    let seed_body = polled_seed.json::<serde_json::Value>().await.unwrap();
+    let seed_job_id = seed_body["job_id"].as_i64().unwrap();
+    let seed_attempt = seed_body["attempt"].as_i64().unwrap();
+    let seed_claimed = rg_core::ci::ClaimedJob {
+        id: seed_job_id,
+        attempt: Some(seed_attempt),
+    };
+    let start_seed = client
+        .post(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/{seed_job_id}/start"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, seed_attempt.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_seed.status(), StatusCode::OK);
+
+    // Build a genuine format-10 archive with NO global PAX header.
+    let legacy_tar = dir2.path().join("legacy10.tar");
     {
         let file = std::fs::File::create(&legacy_tar).unwrap();
         let mut builder = tar::Builder::new(file);
@@ -7921,20 +7968,87 @@ jobs:
             .unwrap();
         builder.finish().unwrap();
     }
-    let ws = tmp.path().join("ws");
-    std::fs::create_dir_all(&ws).unwrap();
-    let mut budget = rg_process::artifact_files::UnpackBudget::for_step(None);
-    rg_process::artifact_files::lay_within(
+    let staged = rg_runner::api::stage_artifact(
+        &client,
+        &base2,
+        runner_id2,
+        seed_claimed,
+        &runner_token2,
         &legacy_tar,
-        &ws,
-        std::path::Path::new("out"),
-        &mut budget,
-        &Default::default(),
     )
+    .await
     .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(ws.join("out/dist/pkg.whl")).unwrap(),
-        "legacy-wheel"
+    rg_runner::api::publish_artifact(
+        &client,
+        &base2,
+        runner_id2,
+        seed_claimed,
+        &runner_token2,
+        "legacy-dist",
+        &staged,
+    )
+    .await
+    .unwrap();
+    let finish_seed = client
+        .post(format!(
+            "{base2}/api/v1/runners/{runner_id2}/jobs/{seed_job_id}/finish"
+        ))
+        .bearer_auth(&runner_token2)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, seed_attempt.to_string())
+        .json(&serde_json::json!({ "status": "success", "exit_code": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finish_seed.status(), StatusCode::OK);
+
+    // Now run the real protocol-11 external runner to execute `consume`.
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let agent = tokio::spawn(rg_runner::run_jobs_until_shutdown_checking_every(
+        reqwest::Client::new(),
+        base2.clone(),
+        runner_id2,
+        runner_token2,
+        rg_runner::JobLimits::default(),
+        async {
+            drop(stopped.await);
+        },
+        std::time::Duration::from_millis(200),
+    ));
+    let seed_job_row = rg_db::ops::pipeline_ops::get_job(&db2, seed_job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stage_row = rg_db::ops::pipeline_ops::get_stage_by_id(&db2, seed_job_row.stage_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let consume_job = loop {
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db2, stage_row.pipeline_id)
+            .await
+            .unwrap();
+        let consume = jobs
+            .into_iter()
+            .find(|j| j.name.ends_with("consume"))
+            .expect("consume job");
+        if !rg_db::ops::pipeline_ops::is_active_pipeline_work(&consume.status) {
+            break consume;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for consume job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    drop(stop.send(()));
+    drop(agent.await);
+    assert_eq!(consume_job.status, "success", "{:?}", consume_job.log);
+    assert!(
+        consume_job
+            .log
+            .unwrap_or_default()
+            .contains("legacy [legacy-wheel]"),
+        "format-10 archive must unpack cleanly preserving full relative path"
     );
 }
 
