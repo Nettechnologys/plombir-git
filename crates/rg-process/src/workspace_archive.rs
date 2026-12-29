@@ -800,19 +800,19 @@ fn lay_over_portable(
                     match std::fs::rename(&src, &dst) {
                         Ok(()) => {
                             if let Some(perms) = saved {
-                                let _ = std::fs::set_permissions(&dst, perms);
+                                std::fs::set_permissions(&dst, perms)?;
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                             std::fs::create_dir(&dst)?;
                             lay_over_portable(&src, &dst, workspace, budget, stop, level + 1)?;
                             if let Some(perms) = saved {
-                                let _ = std::fs::set_permissions(&dst, perms);
+                                std::fs::set_permissions(&dst, perms)?;
                             }
                         }
                         Err(error) => {
                             if let Some(perms) = saved {
-                                let _ = std::fs::set_permissions(&src, perms);
+                                std::fs::set_permissions(&src, perms).ok();
                             }
                             return Err(error);
                         }
@@ -864,7 +864,7 @@ fn lay_over_portable(
                     if !dst_meta.file_type().is_symlink() && dst_meta.permissions().readonly() {
                         let mut perms = dst_meta.permissions();
                         perms.set_readonly(false);
-                        let _ = std::fs::set_permissions(&dst, perms);
+                        std::fs::set_permissions(&dst, perms).ok();
                     }
                     #[cfg(unix)]
                     let _ = dst_meta;

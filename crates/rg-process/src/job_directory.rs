@@ -245,7 +245,10 @@ pub(crate) mod unix {
             };
             let moved = std::fs::rename(from, to);
             if let Some(mode) = restore {
-                let _ = rustix::fs::fchmod(&directory.0, mode);
+                let restored = rustix::fs::fchmod(&directory.0, mode);
+                if moved.is_ok() {
+                    restored?;
+                }
             }
             moved
         }

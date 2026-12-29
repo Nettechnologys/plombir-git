@@ -5414,8 +5414,17 @@ mod tests {
             }
         }
 
+        type RecordedEnd = (i32, BTreeMap<String, String>);
+        type TailCase<'a> = (
+            BuiltIn,
+            Result<Uploaded, String>,
+            Result<Vec<String>, String>,
+            i32,
+            Option<&'a str>,
+        );
+
         #[derive(Clone, Default)]
-        struct SharedEnds(Arc<Mutex<Vec<(i32, BTreeMap<String, String>)>>>);
+        struct SharedEnds(Arc<Mutex<Vec<RecordedEnd>>>);
 
         impl StepReporter for SharedEnds {
             async fn started(&mut self, _number: usize) {}
@@ -5428,13 +5437,7 @@ mod tests {
         // Case 1: tail upload succeeds and exports `artifact-id` into job outputs.
         // Case 2: tail upload fails with `if-no-files-found: error` -> never reported exit 0.
         // Case 3: tail download fails -> never reported exit 0.
-        let cases: Vec<(
-            BuiltIn,
-            Result<Uploaded, String>,
-            Result<Vec<String>, String>,
-            i32,
-            Option<&str>,
-        )> = vec![
+        let cases: Vec<TailCase<'_>> = vec![
             (
                 BuiltIn::Upload {
                     name: "dist".into(),
