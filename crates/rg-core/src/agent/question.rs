@@ -31,7 +31,9 @@ use anyhow::{Context, Result};
 use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
 use rg_db::entities::{agent_run, agent_run_question, issue, issue_comment};
-use rg_db::ops::{administration_ops, agent_run_ops, agent_run_question_ops, issue_ops};
+use rg_db::ops::{
+    administration_ops, agent_profile_ops, agent_run_ops, agent_run_question_ops, issue_ops,
+};
 
 use super::iteration::{mentions, said_out_loud};
 use super::profile;
@@ -688,7 +690,7 @@ async fn try_after_issue_comment(
                 .context("db: begin recording an answered agent run")?;
             // Whoever closes the issue or takes it from the bot holds the same two, in
             // this order. So does another answer.
-            rg_db::ops::agent_profile_ops::hold_for_launch(&txn, planned.speaker.bot.id).await?;
+            agent_profile_ops::hold_for_launch(&txn, planned.speaker.bot.id).await?;
             administration_ops::lock_repository(&txn, issue.repo_id).await?;
             let Some(issue) = issue_ops::lock_issue(&txn, issue.id)
                 .await?
