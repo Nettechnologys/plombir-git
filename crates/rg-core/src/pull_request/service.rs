@@ -16,7 +16,9 @@ use crate::error::NotFound;
 use crate::issue::service::hold_milestone;
 use crate::lfs::service::LfsRepository;
 use crate::operation_lock::{self, OperationLock, Subject};
-use crate::repo::service::{keep_storage_in_place, StorageInPlace};
+use crate::repo::service::{
+    keep_storage_in_place, lock_repo_and_require_write, RepoOrgChanged, StorageInPlace,
+};
 use rg_git::attribute_files::AttributeFiles;
 use rg_git::protocol::receive_pack::RefUpdate;
 use rg_git::tree_walk::{changed_entries, for_each_changed_file, is_submodule_change};
@@ -572,61 +574,6 @@ where
     }
 }
 
-/// Sentinel returned when `repo.org_id` changed between pre-reading it outside
-/// the transaction and locking the repository row inside the transaction.
-#[derive(Debug)]
-struct RepoOrgChanged;
-
-impl std::fmt::Display for RepoOrgChanged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("repository organization changed while acquiring lock")
-    }
-}
-
-impl std::error::Error for RepoOrgChanged {}
-
-/// Lock the repository (and its organization, when any) and re-check write
-/// access directly inside `txn`, bypassing the process-local permission cache.
-///
-/// Lock order: `organization → repository → grant`. Calling this before
-/// `hold_milestone`, PR row lock, and label row locks keeps the order strictly
-/// aligned with `left_access::lower_permission` / `remove_collaborator` /
-/// org membership revocations and `label::service::delete_label`.
-async fn lock_repo_and_require_write(
-    txn: &DatabaseTransaction,
-    repo_id: i64,
-    locked_org_id: Option<i64>,
-    actor_id: i64,
-    reason: &'static str,
-) -> Result<()> {
-    use sea_orm::{ColumnTrait as _, QueryFilter as _, QuerySelect as _};
-
-    if let Some(org_id) = locked_org_id {
-        rg_db::ops::org_ops::lock_org(txn, org_id).await?;
-    }
-    rg_db::ops::administration_ops::lock_repository(txn, repo_id).await?;
-    rg_db::ops::administration_ops::lock_grant(txn, repo_id, actor_id).await?;
-
-    let repo = repo_entity::Entity::find_by_id(repo_id)
-        .filter(repo_entity::Column::DeletedAt.is_null())
-        .lock_exclusive()
-        .one(txn)
-        .await
-        .context("db: read repository inside write transaction")?;
-    let Some(repo) = repo else {
-        return Err(crate::error::forbidden(reason));
-    };
-    if repo.org_id != locked_org_id {
-        return Err(RepoOrgChanged.into());
-    }
-    if !crate::repo::service::can_write_repo_in(txn, &repo, actor_id).await? {
-        return Err(crate::error::forbidden(reason));
-    }
-    #[cfg(test)]
-    pr_labels_round1_tests::run_after_write_check_hook().await;
-    Ok(())
-}
-
 /// One attempt of [`insert_with_repo_number_gated`]: read the next number, and
 /// write the row under it.
 async fn insert_with_next_number<Fut>(
@@ -1125,6 +1072,7 @@ pub struct PullRequestUpdate {
 
 struct UpdateTxResult {
     written: bool,
+    snapshot: PullRequest,
     reopened: bool,
     closed: bool,
     draft_changed: Option<bool>,
@@ -1317,12 +1265,14 @@ where
                                 return Err(NotFound::new("pull request").into());
                             };
                             if judged_by.is_some_and(|expected| current.state != expected) {
+                                let before_state = current.state.clone();
                                 return Ok(UpdateTxResult {
                                     written: false,
+                                    snapshot: current,
                                     reopened: false,
                                     closed: false,
                                     draft_changed: None,
-                                    before_state: current.state,
+                                    before_state,
                                     added_label_ids: Vec::new(),
                                 });
                             }
@@ -1330,13 +1280,14 @@ where
                             if state_ref == Some("closed") && current.closed_at.is_none() {
                                 changes.closed_at = Set(Some(Utc::now()));
                             }
-                            let before_state = current.state;
+                            let before_state = current.state.clone();
                             let before_is_draft = current.is_draft;
                             let changed =
                                 pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
                             if !changed {
                                 return Ok(UpdateTxResult {
                                     written: false,
+                                    snapshot: current,
                                     reopened: false,
                                     closed: false,
                                     draft_changed: None,
@@ -1368,8 +1319,17 @@ where
                                     .collect();
                                 pr_label_ops::set_labels(&txn, pr.id, next_ids).await?;
                             }
+                            // Capture the exact committed PR row inside `txn`
+                            // so post-commit webhooks, timeline events, and
+                            // notifications never depend on a post-COMMIT read.
+                            let snapshot = pull_request::Entity::find_by_id(pr.id)
+                                .one(&txn)
+                                .await
+                                .context("db: read updated PR snapshot")?
+                                .ok_or_else(|| NotFound::new("pull request"))?;
                             Ok(UpdateTxResult {
                                 written: true,
+                                snapshot,
                                 reopened,
                                 closed,
                                 draft_changed,
@@ -1395,9 +1355,9 @@ where
         }
     };
     drop(base);
-    let mut updated = pull_request_ops::find_by_id(db, pr.id)
-        .await?
-        .ok_or_else(|| NotFound::new("pull request"))?;
+    #[cfg(test)]
+    pr_labels_round1_tests::run_after_update_commit_hook().await;
+    let mut updated = tx_outcome.snapshot;
     if !tx_outcome.written {
         return Err(crate::error::conflict(format!(
             "the pull request became `{}` while it was being changed; look at it and try again",
@@ -1405,16 +1365,15 @@ where
         )));
     }
     if tx_outcome.reopened {
-        match super::held_commits::follow_opened(db, repo_root, pr.id).await {
-            // At its tip already, but not always by this call: a push finds it as soon as it
-            // is open.
-            Ok(None) => {
-                updated = pull_request_ops::find_by_id(db, pr.id)
-                    .await?
-                    .ok_or_else(|| NotFound::new("pull request"))?;
-            }
+        match super::held_commits::follow_opened(db, repo_root, updated.id).await {
+            // At its tip already, or removed/moved by another caller: keep the
+            // snapshot committed by this request instead of re-reading.
+            Ok(None) => {}
             Ok(Some(moved)) => {
-                updated = moved;
+                // Adopt only the head movement performed by `follow_opened`,
+                // keeping this request's committed title/body/metadata intact.
+                updated.head_sha = moved.head_sha;
+                updated.updated_at = moved.updated_at;
                 if let Some(head) = updated.head_sha.as_deref() {
                     if let Err(error) = crate::webhook::service::trigger_pr_synchronize(
                         &pools,
@@ -12051,16 +12010,12 @@ mod pr_labels_round1_tests {
         }
     }
 
-    type AfterWriteCheckHook = Arc<
-        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
-    >;
-
     tokio::task_local! {
-        static AFTER_WRITE_CHECK_HOOK: AfterWriteCheckHook;
+        static AFTER_UPDATE_COMMIT_HOOK: crate::repo::service::AfterWriteCheckHook;
     }
 
-    pub(super) async fn run_after_write_check_hook() {
-        let hook = AFTER_WRITE_CHECK_HOOK.try_with(Arc::clone).ok();
+    pub(super) async fn run_after_update_commit_hook() {
+        let hook = AFTER_UPDATE_COMMIT_HOOK.try_with(Arc::clone).ok();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -12071,14 +12026,14 @@ mod pr_labels_round1_tests {
     /// finished and opened InnoDB's REPEATABLE READ snapshot) and before the
     /// competitor transaction commits. Zero `sleep`.
     fn write_check_barrier() -> (
-        AfterWriteCheckHook,
+        crate::repo::service::AfterWriteCheckHook,
         Arc<tokio::sync::Notify>,
         Arc<tokio::sync::Notify>,
     ) {
         let write_check_done = Arc::new(tokio::sync::Notify::new());
         let allow_proceed = Arc::new(tokio::sync::Notify::new());
         let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hook: AfterWriteCheckHook = Arc::new({
+        let hook: crate::repo::service::AfterWriteCheckHook = Arc::new({
             let done = Arc::clone(&write_check_done);
             let proceed = Arc::clone(&allow_proceed);
             let once = Arc::clone(&once);
@@ -12140,24 +12095,27 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let opening = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
-            create_pr(
-                &db,
-                &root,
-                repo_id,
-                writer_id,
-                "Planned open".to_string(),
-                None,
-                "feature2".to_string(),
-                "main".to_string(),
-                None,
-                false,
-                Some(gone_open),
-                None,
-                None,
-            )
-            .await
-        }));
+        let opening = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                create_pr(
+                    &db,
+                    &root,
+                    repo_id,
+                    writer_id,
+                    "Planned open".to_string(),
+                    None,
+                    "feature2".to_string(),
+                    "main".to_string(),
+                    None,
+                    false,
+                    Some(gone_open),
+                    None,
+                    None,
+                )
+                .await
+            },
+        ));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12197,23 +12155,26 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let putting = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
-            update_pr(
-                &db,
-                &root,
-                repo_id,
-                pr.number,
-                None,
-                None,
-                None,
-                None,
-                Some(Some(gone_put)),
-                None,
-                writer_id,
-                None,
-            )
-            .await
-        }));
+        let putting = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_pr(
+                    &db,
+                    &root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(gone_put)),
+                    None,
+                    writer_id,
+                    None,
+                )
+                .await
+            },
+        ));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12288,23 +12249,26 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let task_b = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
-            update_pr(
-                &db,
-                &root,
-                repo_id,
-                pr.number,
-                None,
-                None,
-                None,
-                None,
-                Some(Some(ms_a)),
-                Some(vec!["bug".to_string()]),
-                writer_id,
-                None,
-            )
-            .await
-        }));
+        let task_b = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_pr(
+                    &db,
+                    &root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(ms_a)),
+                    Some(vec!["bug".to_string()]),
+                    writer_id,
+                    None,
+                )
+                .await
+            },
+        ));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12343,23 +12307,26 @@ mod pr_labels_round1_tests {
         let (hook, write_check_done, allow_proceed) = write_check_barrier();
         let (db, root, repo_id, writer_id) =
             (f.db.clone(), f.repo_root.clone(), f.repo.id, f.writer.id);
-        let task_b2 = tokio::spawn(AFTER_WRITE_CHECK_HOOK.scope(hook, async move {
-            update_pr(
-                &db,
-                &root,
-                repo_id,
-                pr.number,
-                None,
-                None,
-                None,
-                None,
-                Some(Some(ms_b)),
-                Some(vec!["bug".to_string()]),
-                writer_id,
-                None,
-            )
-            .await
-        }));
+        let task_b2 = tokio::spawn(crate::repo::service::with_after_write_check_hook(
+            hook,
+            async move {
+                update_pr(
+                    &db,
+                    &root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(ms_b)),
+                    Some(vec!["bug".to_string()]),
+                    writer_id,
+                    None,
+                )
+                .await
+            },
+        ));
 
         tokio::time::timeout(BARRIER_TIMEOUT, write_check_done.notified())
             .await
@@ -12375,6 +12342,333 @@ mod pr_labels_round1_tests {
             outcome_b2.added_label_ids,
             vec![f.bug_id],
             "interleaving (b): collaborator must see bug removed by tx_a2 and report bug as newly added"
+        );
+    }
+
+    /// card_348681d33a7d: post-commit webhooks, timeline events, and watcher
+    /// notifications of `update_pr` must use the snapshot captured inside the
+    /// write transaction rather than re-reading after `COMMIT`. Neither a
+    /// concurrent title overwrite nor deleting the PR between `COMMIT` and
+    /// event dispatch may replace or drop them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn update_pr_events_use_committed_snapshot_despite_concurrent_delete_or_edit() {
+        use rg_db::entities::{notification, watch, webhook};
+        use sea_orm::ActiveModelTrait;
+
+        let f = PrFixture::create().await;
+        let now = Utc::now();
+        let hook = webhook::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: Set(f.repo.id),
+            scope_kind: Set("repo".to_string()),
+            scope_id: Set(f.repo.id),
+            url: Set("https://hooks.example.invalid/pr-snapshot".to_string()),
+            content_type: Set("json".to_string()),
+            secret_encrypted: Set(None),
+            active: Set(true),
+            events: Set("pull_request.closed,pull_request.labeled".to_string()),
+            created_by_id: Set(Some(f.owner.id)),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("insert webhook");
+
+        // Writer watches the repo so owner's PR transitions create notifications.
+        watch::ActiveModel {
+            id: sea_orm::NotSet,
+            user_id: Set(f.writer.id),
+            repo_id: Set(f.repo.id),
+            created_at: Set(now),
+        }
+        .insert(&f.db)
+        .await
+        .expect("watch repo");
+
+        let wait_deliveries = |expected: usize| {
+            let db = f.db.clone();
+            let hook_id = hook.id;
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let rows = crate::webhook::service::list_deliveries(&db, hook_id)
+                        .await
+                        .expect("list deliveries");
+                    if rows.len() >= expected {
+                        return rows;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "expected {expected} webhook deliveries, got {}",
+                        rows.len()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        };
+
+        // 1) Concurrent title overwrite immediately after COMMIT must not leak
+        // into `pull_request.closed`, `pull_request.labeled`, watcher
+        // notifications, or the returned `PullRequestUpdate`.
+        let pr1 = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Initial PR 1".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR 1");
+
+        let tracker = crate::task_tracker::TaskTracker::new();
+        let db_hook = f.db.clone();
+        let pr1_id = pr1.id;
+        let overwrite_hook: crate::repo::service::AfterWriteCheckHook = Arc::new(move || {
+            let db = db_hook.clone();
+            Box::pin(async move {
+                db.execute_unprepared(&format!(
+                    "UPDATE pull_requests SET title = 'Foreign Overwrite' WHERE id = {pr1_id}"
+                ))
+                .await
+                .expect("concurrent title overwrite after COMMIT");
+            })
+        });
+
+        let updated1 = AFTER_UPDATE_COMMIT_HOOK
+            .scope(
+                overwrite_hook,
+                update_pr(
+                    &f.db,
+                    &f.repo_root,
+                    f.repo.id,
+                    pr1.number,
+                    Some("Committed Close Title".to_string()),
+                    None,
+                    Some("closed".to_string()),
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    f.owner.id,
+                    Some(&tracker),
+                ),
+            )
+            .await
+            .expect("update_pr succeeds despite concurrent title overwrite");
+        tracker.drain().await;
+
+        assert_eq!(updated1.pull_request.title, "Committed Close Title");
+        assert!(updated1.closed);
+        assert_eq!(updated1.added_label_ids, vec![f.bug_id]);
+
+        let deliveries = wait_deliveries(2).await;
+        let closed_payload: serde_json::Value = deliveries
+            .iter()
+            .find(|d| d.event == "pull_request.closed")
+            .map(|d| serde_json::from_str(d.request_payload.as_deref().unwrap()).unwrap())
+            .expect("pull_request.closed delivery");
+        let labeled_payload: serde_json::Value = deliveries
+            .iter()
+            .find(|d| d.event == "pull_request.labeled")
+            .map(|d| serde_json::from_str(d.request_payload.as_deref().unwrap()).unwrap())
+            .expect("pull_request.labeled delivery");
+        assert_eq!(
+            closed_payload["pull_request"]["title"], "Committed Close Title",
+            "pull_request.closed must carry the committed snapshot title, not the foreign overwrite"
+        );
+        assert_eq!(
+            labeled_payload["pull_request"]["title"], "Committed Close Title",
+            "pull_request.labeled must carry the committed snapshot title, not the foreign overwrite"
+        );
+        assert_eq!(labeled_payload["label_ids"], serde_json::json!([f.bug_id]));
+
+        let watch_notifs = notification::Entity::find()
+            .filter(notification::Column::UserId.eq(f.writer.id))
+            .all(&f.db)
+            .await
+            .unwrap();
+        assert!(
+            watch_notifs.iter().any(|n| n
+                .body
+                .as_deref()
+                .unwrap_or("")
+                .contains("Committed Close Title")
+                && !n
+                    .body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Foreign Overwrite")),
+            "watcher notification must use committed snapshot title: {watch_notifs:?}"
+        );
+
+        // 2) Concurrent PR deletion immediately after COMMIT must neither turn
+        // the committed update into 404 nor drop `pull_request.closed` /
+        // `pull_request.labeled` webhooks.
+        let pr2 = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Initial PR 2".to_string(),
+            None,
+            "feature2".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR 2");
+
+        let db_hook = f.db.clone();
+        let repo_id = f.repo.id;
+        let pr2_id = pr2.id;
+        let delete_hook: crate::repo::service::AfterWriteCheckHook = Arc::new(move || {
+            let db = db_hook.clone();
+            Box::pin(async move {
+                pull_request_ops::delete_with_dependents(&db, None, repo_id, pr2_id)
+                    .await
+                    .expect("concurrent PR deletion after COMMIT");
+            })
+        });
+
+        let updated2 = AFTER_UPDATE_COMMIT_HOOK
+            .scope(
+                delete_hook,
+                update_pr(
+                    &f.db,
+                    &f.repo_root,
+                    f.repo.id,
+                    pr2.number,
+                    Some("Deleted After Commit".to_string()),
+                    None,
+                    Some("closed".to_string()),
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    f.owner.id,
+                    None,
+                ),
+            )
+            .await
+            .expect("update_pr must not return 404 when PR is deleted after COMMIT");
+        assert_eq!(updated2.pull_request.title, "Deleted After Commit");
+        assert!(updated2.closed);
+
+        let deliveries_after_delete = wait_deliveries(4).await;
+        assert!(
+            deliveries_after_delete.iter().any(|d| {
+                d.event == "pull_request.closed"
+                    && d.request_payload
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Deleted After Commit")
+            }),
+            "pull_request.closed webhook must still be emitted after post-COMMIT delete"
+        );
+        assert!(
+            deliveries_after_delete.iter().any(|d| {
+                d.event == "pull_request.labeled"
+                    && d.request_payload
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Deleted After Commit")
+            }),
+            "pull_request.labeled webhook must still be emitted after post-COMMIT delete"
+        );
+
+        // 3) Reopen + label followed by PR deletion before `follow_opened`:
+        // must not fail with 404 and must emit `pull_request.labeled` with our
+        // committed snapshot title.
+        let pr3 = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Initial PR 3".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create PR 3");
+        update_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr3.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            f.owner.id,
+            None,
+        )
+        .await
+        .expect("close PR 3");
+        let _ = wait_deliveries(5).await;
+
+        let db_hook = f.db.clone();
+        let pr3_id = pr3.id;
+        let delete_reopen_hook: crate::repo::service::AfterWriteCheckHook = Arc::new(move || {
+            let db = db_hook.clone();
+            Box::pin(async move {
+                pull_request_ops::delete_with_dependents(&db, None, repo_id, pr3_id)
+                    .await
+                    .expect("delete PR 3 after reopen COMMIT");
+            })
+        });
+
+        let updated3 = AFTER_UPDATE_COMMIT_HOOK
+            .scope(
+                delete_reopen_hook,
+                update_pr(
+                    &f.db,
+                    &f.repo_root,
+                    f.repo.id,
+                    pr3.number,
+                    Some("Reopened Before Delete".to_string()),
+                    None,
+                    Some("open".to_string()),
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    f.owner.id,
+                    None,
+                ),
+            )
+            .await
+            .expect("reopen must not fail with 404 when PR is deleted before follow_opened");
+        assert!(updated3.reopened);
+        assert_eq!(updated3.pull_request.title, "Reopened Before Delete");
+
+        let deliveries_after_reopen = wait_deliveries(6).await;
+        assert!(
+            deliveries_after_reopen.iter().any(|d| {
+                d.event == "pull_request.labeled"
+                    && d.request_payload
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Reopened Before Delete")
+            }),
+            "pull_request.labeled must be emitted after reopen even if PR is deleted before follow_opened"
         );
     }
 }
