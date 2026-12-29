@@ -139,17 +139,17 @@ async fn fixture() -> Fixture {
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
 
-    let state = build_test_app_state_with(
+    let mut state = build_test_app_state_with(
         db.clone(),
         repo_root.clone(),
         StateOverrides {
             ci_engine: Some(std::sync::Arc::new(RecordingCiEngine)),
-            docker_enabled: Some(true),
-            agents_enabled: Some(true),
             external_url: Some(EXTERNAL_URL.to_string()),
             ..Default::default()
         },
     );
+    state.agents_enabled = true;
+    state.docker_enabled = true;
     let app = rg_http::create_router_for_test(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -246,17 +246,11 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
-    let milestone = rg_core::milestone::service::create_milestone(
-        &db,
-        repo_id,
-        "v1.0".into(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let other_milestone = rg_core::milestone::service::create_milestone(
+    let milestone =
+        rg_core::issue::service::create_milestone(&db, repo_id, "v1.0".into(), None, None, None)
+            .await
+            .unwrap();
+    let other_milestone = rg_core::issue::service::create_milestone(
         &db,
         other_repo_id,
         "other-v1".into(),
