@@ -2333,7 +2333,7 @@ async fn pull_request_ready_for_review_and_retry_preserve_action_and_commit_head
     let rfr_names: Vec<&str> = rfr_jobs.iter().map(|j| j.name.as_str()).collect();
     assert_eq!(
         rfr_names,
-        vec!["rfr_job"],
+        vec!["rfr/rfr_job"],
         "bare on: pull_request must NOT fire on ready_for_review"
     );
     let rfr_ctx: serde_json::Value =
@@ -2480,7 +2480,7 @@ jobs:
             "branch_name": "main",
             "require_pr": true,
             "require_status_check": true,
-            "required_status_checks": ["check"],
+            "required_status_checks": ["ci/check"],
         }))
         .send()
         .await
@@ -2544,7 +2544,7 @@ jobs:
         .await
         .unwrap();
     assert_eq!(draft_jobs.len(), 1);
-    assert_eq!(draft_jobs[0].name, "check");
+    assert_eq!(draft_jobs[0].name, "ci/check");
     assert_eq!(draft_jobs[0].status, "skipped");
 
     // Merging while still draft is refused.
@@ -2584,7 +2584,7 @@ jobs:
         .await
         .unwrap();
     assert_eq!(rfr_jobs.len(), 1);
-    assert_eq!(rfr_jobs[0].name, "check");
+    assert_eq!(rfr_jobs[0].name, "ci/check");
     assert_eq!(rfr_jobs[0].status, "pending");
 
     // Before the check passes, merge is still blocked.
@@ -2666,7 +2666,7 @@ jobs:
                 "branch_name": "main",
                 "require_pr": true,
                 "require_status_check": true,
-                "required_status_checks": ["check"],
+                "required_status_checks": ["ci/check"],
             }))
             .send()
             .await

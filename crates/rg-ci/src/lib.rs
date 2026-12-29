@@ -26766,8 +26766,19 @@ runs:
             "expected clear refusal for combined actions/cache under continue-on-error + if: always(), got: {refused_msg}"
         );
 
+        let upload_only_comp = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo payload > out.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: build-out
+        path: out.txt
+";
         let accepted_up_fix = fixture_with(&[
-            (".github/actions/up/action.yml", upload_comp),
+            (".github/actions/up/action.yml", upload_only_comp),
             (
                 ".gitea/workflows/build.yml",
                 "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        if: always()\n        uses: ./.github/actions/up\n        continue-on-error: true\n",
