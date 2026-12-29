@@ -450,7 +450,7 @@ mod unix_walk {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 mod fallback_walk {
     use std::path::{Path, PathBuf};
 
@@ -622,7 +622,9 @@ mod fallback_walk {
                     })?
                     .is_file()
                 {
-                    state.hash_regular_file(file)?;
+                    state
+                        .hash_regular_file(file)
+                        .map_err(|why| format!("{}: {why}", relative.display()))?;
                 }
             }
         }
@@ -788,6 +790,38 @@ mod cache_walk_tests {
         symlink("cycle", root.join("cycle")).unwrap();
         assert!(hash("cycle").unwrap_err().contains("cycle"));
     }
+    #[test]
+    fn cache_hash_walk_portable_only_follows_links_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lock"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", "alias", "src"])
+            .status()
+            .unwrap()
+            .success());
+        let stop = Stop::default();
+        for follow in [false, true] {
+            let mut state = HashState {
+                outer: Sha256::new(),
+                files: 0,
+                bytes: 0,
+                visited: 0,
+                buf: vec![0; 4],
+                stop: &stop,
+            };
+            let mut selection = Selection::read(&["alias/lock".into()], |_| false).unwrap();
+            let top = selection.top();
+            fallback_walk::walk(&root, &mut selection, &top, follow, &mut state).unwrap();
+            assert_eq!(state.files, usize::from(follow));
+        }
+    }
+
     #[test]
     fn cache_hash_walk_limits() {
         let stop = Stop::default();
