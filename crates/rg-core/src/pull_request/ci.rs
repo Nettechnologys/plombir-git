@@ -48,6 +48,12 @@ pub struct PipelineCi<'a> {
 /// (the applied-suggestion path once sent `suggestion`) matches nothing and
 /// silently creates no pipeline.
 pub const PULL_REQUEST_EVENT: &str = "pull_request";
+/// `pull_request` activity type when a pull request is first created.
+pub const PR_ACTION_OPENED: &str = "opened";
+/// `pull_request` activity type when the head branch receives new commits.
+pub const PR_ACTION_SYNCHRONIZE: &str = "synchronize";
+/// `pull_request` activity type when a closed pull request is reopened.
+pub const PR_ACTION_REOPENED: &str = "reopened";
 
 /// The ref a pull-request pipeline is recorded against.
 ///
@@ -311,6 +317,21 @@ pub async fn trigger_pull_request_ci(
     pr: &pull_request::Model,
     by: impl Into<crate::ci::StartedBy>,
     ci: &PipelineCi<'_>,
+    pipelines: Option<&mut PushPipelines>,
+) -> Result<Option<i64>> {
+    trigger_pull_request_ci_for_action(db, repo_root, pr, None, by, ci, pipelines).await
+}
+
+/// [`trigger_pull_request_ci`] carrying the specific `pull_request` activity
+/// type (`opened`, `synchronize`, `reopened`) so workflows declaring a narrow
+/// `pull_request.types:` subset only fire on the actions they asked for.
+pub async fn trigger_pull_request_ci_for_action(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    pr: &pull_request::Model,
+    action: Option<&str>,
+    by: impl Into<crate::ci::StartedBy>,
+    ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
 ) -> Result<Option<i64>> {
     let by = by.into();
@@ -367,6 +388,7 @@ pub async fn trigger_pull_request_ci(
             repo_path: &repo_path,
             commit_sha: head_sha,
             event: PULL_REQUEST_EVENT,
+            event_action: action,
             ref_name: &ref_name,
             base_branch: Some(&pr.base_branch),
             // A PR trigger has no "previous revision of this ref" to hand over:
@@ -399,6 +421,7 @@ pub async fn trigger_pull_request_ci(
             commit_sha: head_sha,
             ref_name: &ref_name,
             trigger_type: PULL_REQUEST_EVENT,
+            event_action: action,
             // The `branches:` filter of `on: pull_request` applies to the branch
             // the PR targets, which nothing but this call knows.
             base_branch: Some(&pr.base_branch),
@@ -486,6 +509,7 @@ async fn fail_branch_left_out(
             repo_path,
             commit_sha: head_sha,
             event: "push",
+            event_action: None,
             ref_name: &ref_name,
             base_branch: None,
             previous_sha,
@@ -603,7 +627,20 @@ pub async fn trigger_pull_request_ci_best_effort(
     actor_id: Option<i64>,
     ci: &PipelineCi<'_>,
 ) {
-    trigger_within_best_effort(db, repo_root, pr, actor_id.into(), ci, None).await;
+    trigger_within_best_effort(db, repo_root, pr, None, actor_id.into(), ci, None).await;
+}
+
+/// [`trigger_pull_request_ci_best_effort`] for a specific `pull_request`
+/// activity type (`opened`, `synchronize`, `reopened`).
+pub async fn trigger_pull_request_ci_for_action_best_effort(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    pr: &pull_request::Model,
+    action: Option<&str>,
+    actor_id: Option<i64>,
+    ci: &PipelineCi<'_>,
+) {
+    trigger_within_best_effort(db, repo_root, pr, action, actor_id.into(), ci, None).await;
 }
 
 /// [`trigger_pull_request_ci_best_effort`] for a push that brought the head and has
@@ -612,12 +649,21 @@ pub(crate) async fn trigger_within_best_effort(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
+    action: Option<&str>,
     by: crate::ci::StartedBy,
     ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
 ) {
-    let triggered =
-        trigger_pull_request_ci(db, repo_root, pr, by, ci, pipelines.as_deref_mut()).await;
+    let triggered = trigger_pull_request_ci_for_action(
+        db,
+        repo_root,
+        pr,
+        action,
+        by,
+        ci,
+        pipelines.as_deref_mut(),
+    )
+    .await;
     if let Err(error) = triggered {
         let ref_name = pull_request_ref(pr);
         let recorded = match pr.head_sha.as_deref() {

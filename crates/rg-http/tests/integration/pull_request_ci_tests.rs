@@ -1683,3 +1683,160 @@ async fn opening_again_runs_the_pipeline_of_the_tip_of_the_branch() {
     assert_eq!(commits, [tip.as_str()], "{triggered:?}");
     fixture.server.abort();
 }
+
+/// card_6192557f2471: a workflow with a narrower `pull_request.types:` subset
+/// (`[opened, reopened]`) runs on PR open and reopen, and does NOT run when
+/// new commits are pushed to the PR branch (`synchronize`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrow_pull_request_types_skips_synchronize_and_runs_opened_and_reopened() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "prtypes", "prtypes@example.com").await;
+    let repo_id = create_repo(&base, &jwt, "pr-types-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/prtypes/pr-types-repo");
+    let client = reqwest::Client::new();
+
+    // Seed main with a workflow listening only to opened + reopened.
+    let workflow = "on:\n  pull_request:\n    types: [opened, reopened]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    let seed = client
+        .post(format!("{repo_url}/contents/.github/workflows/pr.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": workflow,
+            "message": "add pr workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(seed.status().is_success(), "{}", seed.text().await.unwrap());
+
+    // Create feature branch with a change.
+    let br = client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feature", "from": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(br.status().is_success(), "{}", br.text().await.unwrap());
+    let c1 = client
+        .post(format!("{repo_url}/contents/f1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "v1\n",
+            "message": "commit 1",
+            "branch": "feature",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c1.status().is_success(), "{}", c1.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "seed push hooks").await;
+
+    let count_pr_pipelines = || {
+        let db = db.clone();
+        async move {
+            rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+                .all(&db)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!(count_pr_pipelines().await, 0);
+
+    // 1. Open PR -> `opened` matches -> 1 pipeline.
+    let pr_resp = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Add f1",
+            "head": "feature",
+            "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_resp.status(), 201, "{}", pr_resp.text().await.unwrap());
+    let pr: serde_json::Value = pr_resp.json().await.unwrap();
+    let number = pr["number"].as_i64().unwrap();
+    drain_delivery_tracker(&tracker, "opened PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        1,
+        "opening a PR must trigger types: [opened, reopened]"
+    );
+
+    // 2. Push new commit to PR branch -> `synchronize` must NOT trigger.
+    let c2 = client
+        .post(format!("{repo_url}/contents/f2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "v2\n",
+            "message": "commit 2",
+            "branch": "feature",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c2.status().is_success(), "{}", c2.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "synchronize PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        1,
+        "pushing to an open PR (synchronize) must not trigger types: [opened, reopened]"
+    );
+
+    // 3. Close and reopen PR -> `reopened` matches -> 2nd pipeline.
+    let pull_url = format!("{repo_url}/pulls/{number}");
+    assert_eq!(
+        client
+            .patch(&pull_url)
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "state": "closed" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .patch(&pull_url)
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "state": "open" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    drain_delivery_tracker(&tracker, "reopened PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        2,
+        "reopening a PR must trigger types: [opened, reopened]"
+    );
+
+    server.abort();
+}

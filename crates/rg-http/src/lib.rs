@@ -836,6 +836,16 @@ impl AppState {
             .spawn_pull_request_ci(&self.db, pr, actor_id);
     }
 
+    pub fn spawn_pull_request_ci_for_action(
+        &self,
+        pr: rg_db::entities::pull_request::Model,
+        action: Option<&'static str>,
+        actor_id: Option<i64>,
+    ) {
+        self.post_push_context()
+            .spawn_pull_request_ci_for_action(&self.db, pr, action, actor_id);
+    }
+
     /// This process's CI wiring, in the borrowed form a pipeline-triggering
     /// path takes (the merge queue, the pull-request trigger).
     /// What an assignment to a bot needs to start an agent run

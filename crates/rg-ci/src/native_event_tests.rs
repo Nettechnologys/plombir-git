@@ -364,6 +364,7 @@ fn a_push_that_starts_nothing_takes_no_place_among_its_pipelines() {
             repo_path: repo.path(),
             commit_sha: &sha,
             event: "push",
+            event_action: None,
             ref_name: "refs/heads/main",
             base_branch: None,
             previous_sha: None,

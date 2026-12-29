@@ -66,6 +66,7 @@ impl Stand {
             commit_sha: &first.commit_sha,
             ref_name: "refs/heads/main",
             trigger_type: "push",
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,

@@ -51,6 +51,7 @@ mod refused_workflow_tests;
 pub mod runner;
 #[cfg(test)]
 mod skipped_pipeline_tests;
+mod trigger_rules;
 
 use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
@@ -801,6 +802,7 @@ mod engine_ci_config_gate_tests {
                     repo_path: repo.path(),
                     commit_sha: &sha,
                     event: "push",
+                    event_action: None,
                     ref_name: "refs/heads/main",
                     base_branch: None,
                     previous_sha: None,
@@ -1072,6 +1074,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         commit_sha,
         ref_name,
         trigger_type,
+        event_action,
         base_branch,
         head_branch,
         previous_sha,
@@ -1117,6 +1120,7 @@ async fn trigger_pipeline_sent_by_with_engine(
             ref_name.to_string(),
             trigger_type.to_string(),
         );
+        let event_action = event_action.map(str::to_string);
         let base_branch = base_branch.map(str::to_string);
         let head_branch = head_branch.map(str::to_string);
         let previous_sha = previous_sha.map(str::to_string);
@@ -1159,6 +1163,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                 &ref_name,
                 WorkflowInvocation {
                     event: &event,
+                    event_action: event_action.as_deref(),
                     base_branch: base_branch.as_deref(),
                     head_branch: head_branch.as_deref(),
                     previous_sha: previous_sha.as_deref(),
@@ -5646,6 +5651,7 @@ pub struct RepositoryName<'a> {
 #[derive(Clone, Copy)]
 struct WorkflowInvocation<'a> {
     event: &'a str,
+    event_action: Option<&'a str>,
     base_branch: Option<&'a str>,
     /// See [`rg_core::ci::TriggerPipelineParams::head_branch`].
     head_branch: Option<&'a str>,
@@ -5708,6 +5714,7 @@ fn read_ci_config(
         ref_name,
         WorkflowInvocation {
             event,
+            event_action: None,
             base_branch,
             head_branch: None,
             previous_sha,
@@ -6449,7 +6456,13 @@ fn try_read_gitea_workflows(
         // Check if this workflow should be triggered
         let triggered = match scheduled {
             Some(run) => name == run.workflow && workflow.matches_schedule(run.cron),
-            None => workflow.matches_event(invocation.event, ref_name, &match_branch, &changed),
+            None => workflow.matches_event_action(
+                invocation.event,
+                invocation.event_action,
+                ref_name,
+                &match_branch,
+                &changed,
+            ),
         };
         if !triggered {
             notes.retain(|note| note.file != name);
@@ -6936,6 +6949,7 @@ fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bo
         query.ref_name,
         WorkflowInvocation {
             event: query.event,
+            event_action: query.event_action,
             base_branch: query.base_branch,
             head_branch: None,
             previous_sha: query.previous_sha,
@@ -6989,6 +7003,7 @@ fn workflow_matches_event_at(
         repo_path,
         commit_sha,
         event,
+        event_action: None,
         ref_name,
         base_branch,
         previous_sha: None,
@@ -7000,6 +7015,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         repo_path,
         commit_sha,
         event,
+        event_action,
         ref_name,
         base_branch,
         previous_sha,
@@ -7033,7 +7049,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         workflows, refused, ..
     } = parse_gitea_workflows(&sources);
     let selects = |(_, workflow): &(String, gitea_actions::GiteaWorkflow)| {
-        workflow.matches_event(event, ref_name, &match_branch, &changed)
+        workflow.matches_event_action(event, event_action, ref_name, &match_branch, &changed)
     };
     if workflows.iter().any(selects) {
         return Ok(true);
@@ -7782,6 +7798,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -7901,6 +7918,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/dev",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8047,6 +8065,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8241,6 +8260,7 @@ mod matrix_tests {
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -9790,6 +9810,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -9933,6 +9954,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -9981,6 +10003,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/other",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -10096,6 +10119,7 @@ mod matrix_tests {
                         commit_sha: &sha,
                         ref_name,
                         trigger_type: "push",
+                        event_action: None,
                         base_branch: None,
                         head_branch: None,
                         previous_sha: None,
@@ -10432,6 +10456,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -11524,6 +11549,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11608,6 +11634,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11710,7 +11737,7 @@ mod matrix_tests {
     #[test]
     fn an_unknown_event_filter_is_reported_with_its_file_and_key() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let workflow = format!(
@@ -11770,6 +11797,7 @@ mod matrix_tests {
                     commit_sha: &sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11927,6 +11955,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -12295,6 +12324,7 @@ mod matrix_tests {
                 repo_path: repo.path(),
                 commit_sha: &sha,
                 event: "pull_request",
+                event_action: None,
                 ref_name: "refs/pull/1/head",
                 base_branch: Some("main"),
                 previous_sha: None,
@@ -13249,6 +13279,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13704,6 +13735,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13748,6 +13780,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -13848,6 +13881,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13878,6 +13912,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13951,6 +13986,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -14029,6 +14065,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -14221,6 +14258,7 @@ jobs:
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -14851,6 +14889,7 @@ mod trigger_filter_tests {
                 repo_path: temp.path(),
                 commit_sha: sha,
                 event: "push",
+                event_action: None,
                 ref_name,
                 base_branch: None,
                 previous_sha: Some(NEW),
@@ -15485,6 +15524,7 @@ mod artifact_publication_tests {
                 commit_sha: sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -16472,6 +16512,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: "schedule",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -16750,6 +16791,7 @@ mod step_model_tests {
                 commit_sha: &sha,
                 ref_name: event.ref_name,
                 trigger_type: event.event,
+                event_action: None,
                 base_branch: event.base_branch,
                 head_branch: event.head_branch,
                 previous_sha: None,
@@ -24743,6 +24785,7 @@ mod composite_action_tests {
                 commit_sha: &fixture.sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,

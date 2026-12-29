@@ -450,13 +450,26 @@ impl PostPushContext {
         pr: rg_db::entities::pull_request::Model,
         actor_id: Option<i64>,
     ) {
+        self.spawn_pull_request_ci_for_action(db, pr, None, actor_id);
+    }
+
+    /// [`Self::spawn_pull_request_ci`] carrying the specific `pull_request`
+    /// activity type (`opened`, `synchronize`, `reopened`).
+    pub fn spawn_pull_request_ci_for_action(
+        &self,
+        db: &DatabaseConnection,
+        pr: rg_db::entities::pull_request::Model,
+        action: Option<&'static str>,
+        actor_id: Option<i64>,
+    ) {
         let context = self.clone();
         let db = db.clone();
         self.delivery_tracker.spawn(async move {
-            crate::pull_request::trigger_pull_request_ci_best_effort(
+            crate::pull_request::ci::trigger_pull_request_ci_for_action_best_effort(
                 &db,
                 &context.repo_root,
                 &pr,
+                action,
                 actor_id,
                 &context.pipeline_ci(),
             )
@@ -1981,6 +1994,7 @@ async fn synchronize_pull_requests(
                             params.db,
                             params.repo_root,
                             pr,
+                            Some(crate::pull_request::ci::PR_ACTION_SYNCHRONIZE),
                             params.started_by(sender_id),
                             &params.pipeline_ci(),
                             within.as_deref_mut(),
@@ -2127,6 +2141,7 @@ async fn leave_out_of_push(
             repo_path: &target.path,
             commit_sha: &update.new_sha,
             event: "push",
+            event_action: None,
             ref_name: &update.refname,
             base_branch: None,
             previous_sha: Some(&update.old_sha),
@@ -2243,6 +2258,7 @@ async fn start_push_pipeline(
             commit_sha: &update.new_sha,
             ref_name: &update.refname,
             trigger_type: "push",
+            event_action: None,
             // A push targets no branch other than the one it moves.
             base_branch: None,
             head_branch: None,

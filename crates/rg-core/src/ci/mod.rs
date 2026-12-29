@@ -644,6 +644,10 @@ pub struct TriggerPipelineParams<'a> {
     pub commit_sha: &'a str,
     pub ref_name: &'a str,
     pub trigger_type: &'a str,
+    /// Optional activity type within `trigger_type` (e.g. `opened`,
+    /// `synchronize`, `reopened` for `pull_request`). `None` matches any
+    /// accepted activity type of the trigger.
+    pub event_action: Option<&'a str>,
     /// Branch the event targets, for the workflow formats that filter on it.
     ///
     /// A `branches:` filter under `on: pull_request` applies to the PR's **base**
@@ -764,6 +768,9 @@ pub struct WorkflowEventQuery<'a> {
     pub repo_path: &'a Path,
     pub commit_sha: &'a str,
     pub event: &'a str,
+    /// Optional activity type within `event` (e.g. `opened`, `synchronize`,
+    /// `reopened`). `None` matches any accepted `types:` declaration.
+    pub event_action: Option<&'a str>,
     pub ref_name: &'a str,
     /// See [`TriggerPipelineParams::base_branch`].
     pub base_branch: Option<&'a str>,
@@ -778,6 +785,7 @@ pub struct OwnedWorkflowEventQuery {
     pub repo_path: std::path::PathBuf,
     pub commit_sha: String,
     pub event: String,
+    pub event_action: Option<String>,
     pub ref_name: String,
     pub base_branch: Option<String>,
     pub previous_sha: Option<String>,
@@ -789,6 +797,7 @@ impl OwnedWorkflowEventQuery {
             repo_path: query.repo_path.to_path_buf(),
             commit_sha: query.commit_sha.to_string(),
             event: query.event.to_string(),
+            event_action: query.event_action.map(str::to_string),
             ref_name: query.ref_name.to_string(),
             base_branch: query.base_branch.map(str::to_string),
             previous_sha: query.previous_sha.map(str::to_string),
@@ -800,6 +809,7 @@ impl OwnedWorkflowEventQuery {
             repo_path: &self.repo_path,
             commit_sha: &self.commit_sha,
             event: &self.event,
+            event_action: self.event_action.as_deref(),
             ref_name: &self.ref_name,
             base_branch: self.base_branch.as_deref(),
             previous_sha: self.previous_sha.as_deref(),

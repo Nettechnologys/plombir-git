@@ -690,9 +690,15 @@ fn collect_trigger_input_schema_issues(
         }
         issues.extend(definition.other.keys().map(|key| format!("{prefix}.{key}")));
 
-        let Some(input_type) = &definition.input_type else {
-            issues.push(format!("{prefix}.type (required)"));
-            continue;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            // GitHub defaults `workflow_dispatch` inputs without `type:` to `string`.
+            // `workflow_call` inputs still require an explicit `type:`.
+            None if is_dispatch => &GiteaInputType::String,
+            None => {
+                issues.push(format!("{prefix}.type (required)"));
+                continue;
+            }
         };
         let allowed = match input_type {
             GiteaInputType::Boolean | GiteaInputType::Number | GiteaInputType::String => true,
@@ -776,10 +782,13 @@ fn resolve_declared_inputs(
     let mut resolved = HashMap::new();
     for name in names {
         let definition = &definitions[name];
-        let input_type = definition
-            .input_type
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("{trigger_name}.inputs.{name}.type is required"))?;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            None if trigger_name == rg_core::ci::WORKFLOW_DISPATCH_EVENT => &GiteaInputType::String,
+            None => {
+                anyhow::bail!("{trigger_name}.inputs.{name}.type is required");
+            }
+        };
         let value = if let Some(value) = provided.get(name) {
             value.clone()
         } else if let Some(default) = &definition.default {
@@ -3568,9 +3577,10 @@ impl GiteaWorkflow {
         let mut inputs = Vec::with_capacity(names.len());
         for name in names {
             let definition = &definitions[name];
-            let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-            })?;
+            let input_type = definition
+                .input_type
+                .as_ref()
+                .unwrap_or(&GiteaInputType::String);
             inputs.push(rg_core::ci::WorkflowDispatchInput {
                 name: name.clone(),
                 description: definition.description.clone(),
@@ -3611,9 +3621,10 @@ impl GiteaWorkflow {
                     );
                 }
                 let definition = &definitions[name];
-                let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-                })?;
+                let input_type = definition
+                    .input_type
+                    .as_ref()
+                    .unwrap_or(&GiteaInputType::String);
                 // A field left blank is one nobody filled in: it has the `default`
                 // of the input, as on GitHub, and is empty without one.
                 if value.is_empty() && *input_type == GiteaInputType::Number {
@@ -3832,11 +3843,28 @@ impl GiteaWorkflow {
                 filter
                     .other
                     .keys()
+                    .filter(move |key| {
+                        !(key.as_str() == "types"
+                            && crate::trigger_rules::trigger_accepts_types_key(trigger_name))
+                    })
                     .map(move |key| format!("{trigger_name}.{key}"))
             })
             .collect::<Vec<_>>();
         unsupported.sort();
         unsupported
+    }
+
+    /// Invalid `types:` declarations on triggers that accept `types:`.
+    fn invalid_event_types(&self) -> Vec<String> {
+        let mut issues = self
+            .event_filters()
+            .into_iter()
+            .filter_map(|(trigger_name, filter)| {
+                crate::trigger_rules::validate_trigger_types(trigger_name, filter).err()
+            })
+            .collect::<Vec<_>>();
+        issues.sort();
+        issues
     }
 
     /// Filter patterns whose spelling this engine cannot honour as written.
@@ -3971,6 +3999,13 @@ impl GiteaWorkflow {
                 "unsupported event filter key(s): {}. Supported event filters: {}",
                 unsupported_filters.join(", "),
                 SUPPORTED_EVENT_FILTERS.join(", ")
+            );
+        }
+        let invalid_types = self.invalid_event_types();
+        if !invalid_types.is_empty() {
+            anyhow::bail!(
+                "unsupported event filter types: {}",
+                invalid_types.join("; ")
             );
         }
         let unhonourable_patterns = self.unhonourable_filter_patterns();
@@ -4389,6 +4424,19 @@ impl GiteaWorkflow {
         base_branch: &str,
         changed: &ChangedPaths<'_>,
     ) -> bool {
+        self.matches_event_action(event, None, ref_name, base_branch, changed)
+    }
+
+    /// Check if this workflow should be triggered for the given event, activity
+    /// type (`action`, e.g. `opened` / `synchronize` / `reopened`), and ref.
+    pub fn matches_event_action(
+        &self,
+        event: &str,
+        action: Option<&str>,
+        ref_name: &str,
+        base_branch: &str,
+        changed: &ChangedPaths<'_>,
+    ) -> bool {
         // The merge queue's alias, in the two shapes that carry no filters. It
         // lived only in the mapped arm below, so a one-line `on: pull_request`
         // — or the same name inside `on: [push, pull_request]` — matched
@@ -4396,7 +4444,8 @@ impl GiteaWorkflow {
         // speculative commit at all, while the very same declaration written as
         // `on:\n  pull_request:` did run them (card_69d4f18b0b23).
         let declares = |name: &str| {
-            name == event || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
+            (name == event && crate::trigger_rules::action_matches_filter(event, None, action))
+                || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
         };
         match &self.on {
             WorkflowTriggers::Simple(name) => declares(name),
@@ -4441,7 +4490,14 @@ impl GiteaWorkflow {
                             false
                         }
                     }
-                    PULL_REQUEST_TRIGGER => base_branch_matches(pull_request.as_ref()),
+                    PULL_REQUEST_TRIGGER => {
+                        base_branch_matches(pull_request.as_ref())
+                            && crate::trigger_rules::action_matches_filter(
+                                PULL_REQUEST_TRIGGER,
+                                pull_request.as_ref(),
+                                action,
+                            )
+                    }
                     // Two spellings, one event. The queue merges the PR
                     // speculatively, so the workflows the PR declares are the
                     // ones it has to run — that alias stays. But `merge_group`
@@ -9746,7 +9802,7 @@ jobs:
     #[test]
     fn unknown_event_filter_keys_are_rejected_by_name() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let yaml = format!(

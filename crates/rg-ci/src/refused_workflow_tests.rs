@@ -107,6 +107,7 @@ impl Ran {
             commit_sha: &first.unwrap().unwrap().commit_sha,
             ref_name: "refs/heads/main",
             trigger_type: event,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
