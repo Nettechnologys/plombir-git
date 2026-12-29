@@ -18,7 +18,7 @@ use crate::api::auth::AuthUser;
 use crate::api::repo_access::{administers, NamespaceWrite, TargetNamespace, TargetOwner};
 use crate::error::AppError;
 use crate::AppState;
-use rg_core::import::service::NewTargetVisibility;
+use rg_core::import::service::{ImportTarget, NewTargetVisibility};
 
 /// Request body for starting a new import.
 #[derive(Deserialize, ToSchema)]
@@ -115,6 +115,7 @@ impl TargetNamespace for StartImportRequest {
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden (target namespace is someone else's)", body = serde_json::Value),
+        (status = 503, description = "The target repository was renamed meanwhile, try again", body = serde_json::Value),
     ),
 )]
 pub async fn start_import(
@@ -126,6 +127,7 @@ pub async fn start_import(
     // `owner/name`, or have a repository created under their account.
     NamespaceWrite {
         actor_id: user_id,
+        repository,
         body,
     }: NamespaceWrite<StartImportRequest>,
 ) -> impl IntoResponse {
@@ -168,8 +170,11 @@ pub async fn start_import(
         user_id,
         body.platform,
         body.source_url,
-        body.target_owner,
-        target_name,
+        ImportTarget {
+            owner: body.target_owner,
+            name: target_name,
+            repository,
+        },
         body.auth_token,
         if body.is_private {
             NewTargetVisibility::Private

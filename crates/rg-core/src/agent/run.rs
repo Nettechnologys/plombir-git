@@ -869,13 +869,11 @@ pub(super) async fn enqueue(
 ) -> AssignmentOutcome {
     let write = pools.write();
     let ci = &launcher.ci;
-    let repo_path = repo_path(launcher, &planned.speaker);
     let enqueued = ci
         .trigger
         .enqueue_agent_run(crate::ci::AgentRunPipelineParams {
             db: write,
             repo_root: launcher.repo_root,
-            repo_path: &repo_path,
             repo_id: planned.repository_id,
             commit_sha: &planned.commit_sha,
             ref_name: &planned.ref_name,

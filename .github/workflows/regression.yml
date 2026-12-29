@@ -306,8 +306,9 @@ jobs:
       # container user chosen from the daemon — rootful or rootless
       # (card_b6c6944d94cd), and the files the two share: those of the steps
       # and those of an action (card_3a7d43b5e90f). A JavaScript action in images
-      # whose `sh` is dash, busybox and bash (card_27c182f21f1b). And an agent
-      # run's internal network, whose bridge holds no address the host answers on.
+      # whose `sh` is dash, busybox and bash (card_27c182f21f1b). An image with an
+      # `ENTRYPOINT` of its own and one without a shell (card_600f3ff95612). And an
+      # agent run's internal network, whose bridge holds no address the host answers on.
       - name: Run step-model container test
         run: >-
           cargo nextest run -p rg-process --run-ignored only
@@ -316,6 +317,7 @@ jobs:
           | test(job_directory_tests::a_container_shares_only_the_files_of_its_steps)
           | test(node_step_tests::an_action_gets_its_inputs_and_is_stopped_whatever_shell_the_image_has)
           | test(node_step_tests::tar_unpacks_the_files_of_another_owner)
+          | test(/^image_entrypoint_tests::/)
           | test(/^ci_steps::services_docker_tests::/)
           | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)
           | test(ci_services::tests::the_internal_network_does_not_reach_the_host_on_a_real_daemon)'
@@ -326,14 +328,17 @@ jobs:
       # nothing else — not directly, not over IPv6, not the internet, not a
       # name it maps itself; a stopped or missing proxy fails the job. The
       # external runner's path first, whose test build leaves the binary the
-      # embedded runner's test builds its image from.
+      # embedded runner's test builds its image from. Beside each, what the runner
+      # says of an image with an `ENTRYPOINT` of its own and of one without a shell.
       - name: Run agent egress network test (external runner)
         run: >-
-          cargo nextest run -p rg-runner --test agent_egress_live --run-ignored only
+          cargo nextest run -p rg-runner --test agent_egress_live
+          --test image_entrypoint_live --run-ignored only
       - name: Run agent egress network test (embedded runner)
         run: >-
           cargo nextest run -p rg-ci --run-ignored only
-          -E 'test(runner::tests::the_embedded_runner_holds_an_agent_job_to_its_allowlist)'
+          -E 'test(runner::tests::the_embedded_runner_holds_an_agent_job_to_its_allowlist)
+          | test(runner::tests::the_embedded_runner_runs_the_script_and_not_the_entrypoint_of_the_image)'
 
       # The real `actions/setup-node` and `actions/setup-go`, pinned by commit,
       # fetched from github.com, packed and run with Node by the step runner

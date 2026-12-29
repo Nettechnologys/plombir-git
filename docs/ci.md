@@ -171,6 +171,12 @@ run and the pull request in the queue say which event is missing.
   write `on: pull_request`. A [`concurrency`](#concurrency) group with `${{ ref }}` in it
   and `cancel_in_progress: true` stops the run of the older commit in each of the two;
   one group for both would have them cancel each other.
+- **A [branch rule](branch-protection.md#which-status-checks-count) goes by the pipeline
+  of the pull request** when there are two. One that names no checks lets the merge
+  through when that one is green, also when the pipeline of the push has failed: name
+  the jobs, or do without `push`. A job the rule names and the pull request's pipeline
+  skipped, for its `if: github.event_name == 'push'`, is looked for in the pipeline of
+  the push.
 - **There are no filters** of branches or paths here, as an Actions workflow has under
   its `on`. A job has [`only`](#only) and [`if`](#if).
 - An unknown name, a name that is there twice, an empty list or an empty value is
@@ -317,6 +323,13 @@ The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 pipeline is created, with the job and the rule in the error, and the runners
 refuse it again before they create a container.
 
+**The image needs `sh`, and its `ENTRYPOINT` and `CMD` do not run.** The job's script,
+or its steps, are what the container runs. So an image made for one command, such as
+`hashicorp/terraform`, works as it is, and what its `ENTRYPOINT` would have prepared is
+for the script to do. The variables and the `PATH` of the image hold; the directory is
+`/workspace`, whatever its `WORKDIR` says. An image without a shell fails the job, and
+the log says so. A service is the other way round: it runs its image as it is.
+
 **Rootful and rootless Docker are both supported.** The container runs with
 `--cap-drop ALL`, so it can write to the mounted workspace only as the
 workspace's owner. On a rootful daemon that is the runner's own uid and gid
@@ -344,6 +357,9 @@ label_images = { "ubuntu-latest" = "node:22-bookworm" }
 - A job **without** an `image` (`container:` in an Actions workflow) that asks for
   the label, in `runs-on:` or in [`tags`](#tags), runs in that image. An image the
   job names itself comes first.
+- The label must also be among `ci.runner_labels`, or the server's own runner does not
+  take the job. `self-hosted`, `ubuntu-latest` and the other `ubuntu-*` are there unless
+  the setting names others.
 - Of several labels the first one in the job's own order that has an image decides.
   Upper and lower case are the same, and two entries that differ in nothing else stop
   the start, as an entry does that is no image.

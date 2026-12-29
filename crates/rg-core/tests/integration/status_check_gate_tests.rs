@@ -652,6 +652,167 @@ async fn a_required_check_only_the_branch_run_has_is_judged_there() {
     .expect("`build` passed on the branch; `test` is the pull request's own check, and it passed");
 }
 
+/// W27N-N3: one file for both events, and a job with `if: github.event_name ==
+/// 'push'`. The pull request's run has skipped it, so the branch's run at the same
+/// commit answers for it — and for nothing the pull request's run did run.
+#[tokio::test]
+async fn a_required_check_the_pull_requests_run_skipped_is_judged_in_the_branch_run() {
+    type Jobs = &'static [(&'static str, &'static str)];
+    // The jobs of the pull request's run, those of the branch's, and what is missing.
+    let cases: &[(Jobs, Option<Jobs>, Option<&str>)] = &[
+        (
+            &[("build", "skipped"), ("test", "success")],
+            Some(GREEN),
+            None,
+        ),
+        // It ran nothing at all.
+        (
+            &[("build", "skipped"), ("test", "skipped")],
+            Some(GREEN),
+            None,
+        ),
+        // What the branch's run says of `test` is not asked.
+        (
+            &[("build", "skipped"), ("test", "success")],
+            Some(&[("build", "success"), ("test", "failed")]),
+            None,
+        ),
+        // Allowed to fail, or still under way.
+        (
+            &[("build", "failed"), ("test", "success")],
+            Some(GREEN),
+            Some("build"),
+        ),
+        (
+            &[("build", "running"), ("test", "success")],
+            Some(GREEN),
+            Some("build"),
+        ),
+        // One variant has run, and it has not passed.
+        (
+            &[
+                ("build", "failed"),
+                ("build", "skipped"),
+                ("test", "success"),
+            ],
+            Some(GREEN),
+            Some("build"),
+        ),
+        (
+            &[("build", "skipped"), ("test", "success")],
+            Some(&[("build", "skipped"), ("test", "success")]),
+            Some("build"),
+        ),
+        (
+            &[("build", "skipped"), ("test", "success")],
+            Some(&[("build", "failed"), ("test", "success")]),
+            Some("build"),
+        ),
+        (
+            &[("build", "skipped"), ("test", "success")],
+            Some(&[("test", "success")]),
+            Some("build"),
+        ),
+        // The branch has not been run here.
+        (
+            &[("build", "skipped"), ("test", "success")],
+            None,
+            Some("build"),
+        ),
+    ];
+    for (of_the_pull_request, of_the_branch, missing) in cases {
+        let what = format!("{of_the_pull_request:?}, {of_the_branch:?}");
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+        if let Some(jobs) = of_the_branch {
+            finished_pipeline(&db, repo_id, BRANCH_REF, "push", "success", jobs).await;
+        }
+        finished_pipeline(
+            &db,
+            repo_id,
+            PULL_REQUEST_REF,
+            "pull_request",
+            "success",
+            of_the_pull_request,
+        )
+        .await;
+        let judged = rg_core::branch_protection::service::check_merge_allowed(
+            &db,
+            directory.path(),
+            repo_id,
+            "main",
+            pr_id,
+        )
+        .await;
+        match (judged, missing) {
+            (Ok(_), None) => {}
+            (Err(error), Some(missing)) => assert!(
+                error
+                    .to_string()
+                    .contains(&format!("[\"{missing}\"] are missing or failed")),
+                "{what}: {error:#}"
+            ),
+            (judged, _) => panic!("{what}: {:?}", judged.err()),
+        }
+    }
+}
+
+/// The head of a fork runs here for its pull request alone: neither what the fork ran
+/// by itself nor a branch of the same name here answers for a job that was skipped.
+#[tokio::test]
+async fn a_fork_has_no_branch_run_to_answer_for_a_skipped_check() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+    let repository = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut fork = repository.into_active_model();
+    fork.id = sea_orm::NotSet;
+    fork.name = Set("fork".to_string());
+    fork.fork_id = Set(Some(repo_id));
+    let fork = rg_db::ops::repo_ops::create(&db, fork).await.unwrap().id;
+    let pull_request = rg_db::ops::pull_request_ops::find_by_id(&db, pr_id).await;
+    let mut pull_request = pull_request.unwrap().unwrap().into_active_model();
+    pull_request.head_repo_id = Set(Some(fork));
+    pull_request.update(&db).await.unwrap();
+
+    finished_pipeline(&db, fork, BRANCH_REF, "push", "success", GREEN).await;
+    let other = finished_pipeline(&db, repo_id, BRANCH_REF, "push", "success", GREEN).await;
+    let moved = format!(
+        "UPDATE pipelines SET commit_sha = '{}' WHERE id = {other}",
+        "b".repeat(40)
+    );
+    db.execute_unprepared(&moved).await.unwrap();
+    finished_pipeline(
+        &db,
+        repo_id,
+        PULL_REQUEST_REF,
+        "pull_request",
+        "success",
+        &[("build", "skipped"), ("test", "success")],
+    )
+    .await;
+    let error = rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect_err("nothing has run `build` here");
+    assert!(
+        error
+            .to_string()
+            .contains("[\"build\"] are missing or failed"),
+        "{error:#}"
+    );
+}
+
 /// The checks are asked for each time a merge is considered, and every log of the run
 /// may be megabytes. One that cannot be read as text shows whether it was.
 #[tokio::test]

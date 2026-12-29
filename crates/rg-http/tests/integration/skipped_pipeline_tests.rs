@@ -586,3 +586,55 @@ async fn an_auto_merge_goes_on_when_the_pipeline_with_its_check_ends_otherwise()
         stand.is_merged(end).await;
     }
 }
+
+/// W27N-N3: a job that the pull request's pipeline leaves to the one of the branch is
+/// waited for there, by the merge queue as by an auto-merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_the_pull_request_skips_is_waited_for_in_the_pipeline_of_the_branch() {
+    let steps = "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ran\n";
+    let workflow = format!(
+        "on: [pull_request, workflow_dispatch]\njobs:\n  test:\n{steps}  deploy:\n    \
+         if: github.event_name != 'pull_request'\n{steps}"
+    );
+    for queued in [true, false] {
+        let owner = if queued { "left-queue" } else { "left-auto" };
+        let stand = stand(owner, &workflow, false).await;
+        let of_the_pull_request = stand.pipeline_of("pull_request").await;
+        stand.comes_to(of_the_pull_request, "success").await;
+        if queued {
+            let rule = json!({
+                "branch_name": "main", "require_pr": true, "require_status_check": true,
+                "required_status_checks": ["ci/test", "ci/deploy"],
+            });
+            let (status, body) = stand
+                .ask(owner, Method::POST, "/branches/protection", rule)
+                .await;
+            assert_eq!(status, 201, "{body}");
+            let path = "/pulls/1/merge-queue";
+            let url = format!("{}/api/v1/repos/{owner}/app{path}", stand.base);
+            let merge = merge_of(&url, &stand.token).await;
+            let (status, waits) = stand.ask(owner, Method::PUT, path, merge).await;
+            assert_eq!(status, 200, "{waits}");
+            let reason = waits["process"]["waiting_reason"].as_str();
+            let reason = reason.unwrap_or_else(|| panic!("it does not wait: {waits}"));
+            assert!(
+                reason.contains("[\"ci/deploy\"] are missing or failed"),
+                "{reason}"
+            );
+        } else {
+            stand.waits_for_check(owner, "ci/deploy").await;
+        }
+
+        let (status, run) = stand
+            .ask(
+                owner,
+                Method::POST,
+                "/pipelines",
+                json!({ "ref": "feature" }),
+            )
+            .await;
+        assert_eq!(status, 201, "{run}");
+        stand.comes_to(run["id"].as_i64().unwrap(), "success").await;
+        stand.is_merged(owner).await;
+    }
+}

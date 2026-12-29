@@ -1080,8 +1080,12 @@ pub(crate) async fn cmd_import(
         rg_core::import::service::Importer::for_operator(1),
         platform,
         source_url,
-        target_owner.clone(),
-        target_repo_name,
+        rg_core::import::service::ImportTarget::named(
+            db.connection(),
+            &target_owner,
+            &target_repo_name,
+        )
+        .await?,
         token,
         if public {
             rg_core::import::service::NewTargetVisibility::Public

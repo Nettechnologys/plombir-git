@@ -309,10 +309,6 @@ pub async fn delete_pull_request(
     if pr.was_merged() || (pr.state != "open" && pr.state != "closed") {
         return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE));
     }
-    let namespace =
-        crate::repo::service::repository_namespace_name(db, repository.owner_id, repository.org_id)
-            .await?;
-    let repo_path = repo_root.join(format!("{namespace}/{}.git", repository.name));
     let removal = Removal::declare(
         db,
         storage,
@@ -352,7 +348,12 @@ pub async fn delete_pull_request(
     }
     crate::pull_request::ci::cancel_pull_request_ci(db, &pr, "the pull request was deleted").await;
     no_merge
-        .scope(crate::pull_request::held_commits::forget(&repo_path, pr.id))
+        .scope(crate::pull_request::held_commits::forget(
+            db,
+            repo_root,
+            repository.id,
+            pr.id,
+        ))
         .await;
     crate::notification::thread::forget_subject(
         db,

@@ -161,6 +161,66 @@ async fn download(base: &str, repo: &str, archive: &str) -> Vec<u8> {
     response.bytes().await.unwrap().to_vec()
 }
 
+/// An object is stored under the name of its repository, and moves with it. An archive
+/// that has begun finds the rest of them where they are by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_finds_its_lfs_objects_when_the_repository_is_renamed() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, OWNER, &format!("{OWNER}@example.com")).await;
+    create_repo(&base, &token, "assets").await;
+    let model = noise(300_000, 7);
+    upload_object(&base, &token, "assets", &model).await;
+    // More than fits on the way to a client that does not read.
+    let mut files: Vec<(String, Vec<u8>)> = (0..60)
+        .map(|i| (format!("file-{i:02}"), noise(1 << 20, i + 100)))
+        .collect();
+    files.push(("model.bin".to_string(), pointer(&model).into_bytes()));
+    files.push((".gitattributes".to_string(), b"*.bin filter=lfs\n".to_vec()));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.clone()))
+        .collect();
+    commit_files(&repo_root.join(format!("{OWNER}/assets.git")), &files);
+
+    let url = format!("{base}/api/v1/repos/{OWNER}/assets/archive/main.tar.gz");
+    let mut answer = reqwest::get(url).await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let mut got = answer.chunk().await.unwrap().expect("a beginning").to_vec();
+    let renamed = reqwest::Client::new()
+        .patch(format!("{base}/api/v1/repos/{OWNER}/assets"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": "renamed" }))
+        .send()
+        .await
+        .unwrap();
+    let status = renamed.status();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        renamed.text().await.unwrap()
+    );
+    while let Some(part) = answer.chunk().await.expect("the archive goes on") {
+        got.extend_from_slice(&part);
+    }
+
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(got.as_slice()));
+    let mut found = None;
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap().ends_with("model.bin") {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            found = Some(data);
+        }
+    }
+    let found = found.expect("the model is in the archive");
+    assert!(
+        found == model,
+        "{}",
+        String::from_utf8_lossy(&found[..found.len().min(200)])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_archive_carries_lfs_objects_and_names_the_ones_it_cannot() {
     let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;

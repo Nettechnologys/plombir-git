@@ -557,13 +557,11 @@ fn not_transferable(platform: &str, turned_off: &[&'static str]) -> Vec<Cow<'sta
     off.chain(never.into_iter().map(Cow::Borrowed)).collect()
 }
 
-/// Build the receipt of a finished import into `<owner>/<name>.git` under
-/// `repo_root`.
+/// Build the receipt of a finished import into the repository at `repository`.
 pub(crate) async fn build(
     db: &DatabaseConnection,
-    repo_root: &Path,
+    repository: &Path,
     platform: &str,
-    target: (&str, &str),
     stats: &ImportStats,
 ) -> anyhow::Result<ImportReceipt> {
     let inventory = &stats.inventory;
@@ -691,7 +689,7 @@ pub(crate) async fn build(
         ));
     }
 
-    let repository = repo_root.join(format!("{}/{}.git", target.0, target.1));
+    let repository = repository.to_path_buf();
     let ci = if stats.repo_cloned {
         let repository = repository.clone();
         Some(
