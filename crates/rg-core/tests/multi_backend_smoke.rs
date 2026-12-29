@@ -6880,6 +6880,503 @@ async fn default_branch_changes_serialize_on_server_database() {
     prove_default_branch_changes_serialize(db).await;
 }
 
+/// An edit of a release with nobody asking whether it may be made.
+#[allow(clippy::too_many_arguments)]
+async fn update_release_guarded_unchecked(
+    db: DatabaseConnection,
+    repo_id: i64,
+    id: i64,
+    title: Option<String>,
+    body: Option<String>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    allow_publish: bool,
+) -> anyhow::Result<rg_db::ops::release_ops::ReleaseUpdateOutcome> {
+    rg_db::ops::release_ops::update_guarded_checked(
+        &db,
+        repo_id,
+        id,
+        title,
+        body,
+        is_draft,
+        is_prerelease,
+        chrono::Utc::now(),
+        allow_publish,
+        |_| Box::pin(std::future::ready(Ok(()))),
+        |_, _, _| Box::pin(std::future::ready(Ok(()))),
+    )
+    .await
+}
+
+/// What of a release waits for what, on PostgreSQL, MySQL and MariaDB, without
+/// sleeps. It has four connections of its own, so that the two sides, the look
+/// at who waits and the `FOR UPDATE NOWAIT` probes each have one.
+///
+/// A task of its own: inside the test that calls it, the two together need more
+/// stack than the thread of a test has.
+fn release_locks_hold(
+    database_url: String,
+    repo_id: i64,
+    user_id: i64,
+    release_id: i64,
+    suffix: String,
+    board_now: chrono::DateTime<chrono::Utc>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let lock_db =
+            rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+                .await
+                .expect("connect dedicated pool for release lock-wait assertions");
+        let backend = lock_db.get_database_backend();
+
+        let assert_row_locked_nowait = |probe_db: DatabaseConnection,
+                                        table: &'static str,
+                                        row_id: i64| async move {
+            let probe_tx = probe_db.begin().await.expect("begin NOWAIT probe");
+            let sql = format!("SELECT id FROM {table} WHERE id = {row_id} FOR UPDATE NOWAIT");
+            let probe = probe_tx
+                .query_one_raw(Statement::from_string(backend, sql))
+                .await;
+            probe_tx.rollback().await.expect("roll back NOWAIT probe");
+            assert!(
+                probe.is_err(),
+                "expected {table}#{row_id} to be exclusively locked (NOWAIT must fail), got {probe:?}"
+            );
+        };
+
+        async fn wait_for_db_lock_wait<T>(
+            probe_db: DatabaseConnection,
+            backend: DatabaseBackend,
+            table_hint: &'static str,
+            task: &tokio::task::JoinHandle<T>,
+        ) {
+            let query = match backend {
+                DatabaseBackend::Postgres => format!(
+                    "SELECT 1 AS held FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND datname = current_database() \
+                       AND cardinality(pg_blocking_pids(pid)) > 0 \
+                       AND query LIKE '%{table_hint}%'"
+                ),
+                DatabaseBackend::MySql => format!(
+                    "SELECT 1 AS held FROM information_schema.processlist \
+                     WHERE db = DATABASE() \
+                       AND id <> CONNECTION_ID() \
+                       AND command IN ('Execute', 'Query') \
+                       AND info LIKE '%{table_hint}%'"
+                ),
+                _ => unreachable!("server database smoke only runs on Postgres or MySQL/MariaDB"),
+            };
+            let needed_observations = if backend == DatabaseBackend::Postgres {
+                1usize
+            } else {
+                10usize
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut seen = 0usize;
+            loop {
+                assert!(
+                    !task.is_finished(),
+                    "competitor finished without waiting on {table_hint} lock"
+                );
+                let waiting = probe_db
+                    .query_one_raw(Statement::from_string(backend, query.clone()))
+                    .await
+                    .expect("query database lock wait state")
+                    .is_some();
+                if waiting {
+                    seen += 1;
+                    if seen >= needed_observations {
+                        assert!(
+                            !task.is_finished(),
+                            "competitor finished while verifying {table_hint} lock wait"
+                        );
+                        break;
+                    }
+                } else {
+                    seen = 0;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for database to report lock wait on {table_hint}"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Part 4A (Round 3 #2): an uncommitted repository-locked protected-tag
+        // revocation blocks release publication until commit, preventing both
+        // PostgreSQL READ COMMITTED split reads (`load_verified` 500) and
+        // MySQL/MariaDB REPEATABLE READ stale snapshots.
+        let draft_for_policy = match update_release_guarded_unchecked(
+            lock_db.clone(),
+            repo_id,
+            release_id,
+            None,
+            None,
+            Some(true),
+            None,
+            true,
+        )
+        .await
+        .expect("unpublish for policy lock-wait test")
+        {
+            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => *rec.release,
+            other => panic!("smoke-test release still exists: {other:?}"),
+        };
+        assert!(draft_for_policy.is_draft);
+
+        let rev_name = format!("relrev{suffix}");
+        let revoked_actor = rg_db::ops::user_ops::create_user(
+            &lock_db,
+            &rev_name,
+            &format!("{rev_name}@example.invalid"),
+            "unused",
+            "Release Lock Test Actor",
+        )
+        .await
+        .expect("create actor for release policy lock test");
+        rg_db::ops::repo_collaborator_ops::create(
+            &lock_db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(repo_id),
+                user_id: Set(revoked_actor.id),
+                permission: Set("write".to_string()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant collaborator write access");
+        let tag_rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
+            &lock_db,
+            Some(user_id),
+            rg_db::entities::protected_tag::ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo_id),
+                pattern: Set("v*".to_string()),
+                allowed_user_ids: Set(None),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+            },
+            Some(vec![user_id, revoked_actor.id]),
+        )
+        .await
+        .expect("create protected tag rule");
+
+        let admin_tx = lock_db.begin().await.expect("begin admin revocation tx");
+        rg_db::ops::administration_ops::lock_repository(&admin_tx, repo_id)
+            .await
+            .expect("admin locks repository");
+        let held = rg_db::user_grants::lock_principals(&admin_tx, &[user_id])
+            .await
+            .expect("admin locks principals");
+        rg_db::user_grants::replace(
+            &admin_tx,
+            &held,
+            rg_db::user_grants::Target::ProtectedTag(tag_rule.id),
+            Some(&[user_id]),
+        )
+        .await
+        .expect("admin writes uncommitted revocation");
+
+        let db_pub = lock_db.clone();
+        let repo_id_pub = repo_id;
+        let rel_id_pub = release_id;
+        let actor_id_pub = revoked_actor.id;
+        let pub_task = tokio::spawn(async move {
+            rg_core::release::service::update_release_guarded(
+                &db_pub,
+                repo_id_pub,
+                rel_id_pub,
+                Some("Must see revocation"),
+                None,
+                Some(false),
+                None,
+                actor_id_pub,
+                true,
+            )
+            .await
+        });
+        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &pub_task).await;
+        assert_row_locked_nowait(lock_db.clone(), "repositories", repo_id).await;
+
+        admin_tx.commit().await.expect("commit admin revocation");
+        let pub_err = pub_task
+            .await
+            .expect("join policy race publisher")
+            .expect_err("publisher must observe committed revocation and refuse");
+        assert!(
+            pub_err.is::<rg_core::error::Conflict>(),
+            "expected Conflict after waiting on repo lock, got: {pub_err:#}"
+        );
+        let still_draft_after_revoke = rg_db::ops::release_ops::find_by_id(&lock_db, release_id)
+            .await
+            .expect("re-read release after revocation")
+            .expect("release still exists");
+        assert!(still_draft_after_revoke.is_draft);
+
+        // Clean up tag protection rule before Part 4B.
+        assert!(
+            rg_db::ops::protected_tag_ops::delete_by_id(&lock_db, Some(user_id), tag_rule.id)
+                .await
+                .expect("delete temporary tag rule")
+        );
+
+        // Part 4B (Round 3 #4): two concurrent publish attempts serialize
+        // deterministically under repository + release locks. A stays held via
+        // oneshot until the database confirms B is waiting on the lock and
+        // NOWAIT confirms both the repository and release rows are held.
+        let (a_locked_tx, a_locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_release_tx, a_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let db_a = lock_db.clone();
+        let db_b = lock_db.clone();
+        let repo_id_race = repo_id;
+        let rel_id = release_id;
+        let owner_id_race = user_id;
+        let task_a = tokio::spawn(async move {
+            rg_db::ops::release_ops::update_guarded_checked(
+                &db_a,
+                repo_id_race,
+                rel_id,
+                Some("Race winner".to_string()),
+                None,
+                Some(false),
+                None,
+                chrono::Utc::now(),
+                true,
+                move |tx| {
+                    Box::pin(async move {
+                        let live = rg_db::entities::repository::Entity::find_by_id(repo_id_race)
+                            .filter(rg_db::entities::repository::Column::DeletedAt.is_null())
+                            .one(tx)
+                            .await?;
+                        assert!(live.is_some(), "repository must be live");
+                        Ok(())
+                    })
+                },
+                move |_tx, _current, _publishing| {
+                    Box::pin(async move {
+                        a_locked_tx.send(()).expect("notify A holds locks");
+                        a_release_rx.await.expect("wait for release signal");
+                        Ok(())
+                    })
+                },
+            )
+            .await
+        });
+        a_locked_rx.await.expect("task A acquired locks");
+        assert_row_locked_nowait(lock_db.clone(), "repositories", repo_id).await;
+        assert_row_locked_nowait(lock_db.clone(), "releases", release_id).await;
+
+        let task_b = tokio::spawn(async move {
+            rg_core::release::service::update_release_guarded(
+                &db_b,
+                repo_id_race,
+                rel_id,
+                Some("Race follower"),
+                None,
+                Some(false),
+                None,
+                owner_id_race,
+                true,
+            )
+            .await
+        });
+        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &task_b).await;
+        a_release_tx.send(()).expect("release task A");
+
+        let out_a = task_a.await.expect("join A").expect("guarded publish A");
+        let out_b = task_b.await.expect("join B").expect("guarded publish B");
+        match (out_a, out_b) {
+            (
+                rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec_a),
+                rg_core::release::service::ReleaseUpdate::Updated(rec_b),
+            ) => {
+                assert!(
+                    rec_a.published && rec_a.draft_changed == Some(false),
+                    "holder of locks must claim the single publish: {rec_a:?}"
+                );
+                assert!(
+                    !rec_b.published && rec_b.draft_changed.is_none(),
+                    "second concurrent publisher must wait on lock and observe published=false: {rec_b:?}"
+                );
+            }
+            other => panic!("expected two Updated outcomes, got {other:?}"),
+        }
+
+        // Part 4C (Round 4 #1): DELETE holds the release row lock (without
+        // holding the repository lock, matching `delete_release_metadata`).
+        // Both PATCH (`update_release_guarded`) and POST draft-resume
+        // (`publish_release`) execute the real permission check (`verify_repo`),
+        // wait on the release row lock BEFORE any plain SELECT, and once
+        // DELETE commits MUST return 404 NotFound("release") without events.
+        // Red before the lock-before-SELECT fix on MySQL/MariaDB REPEATABLE
+        // READ, green on PostgreSQL.
+        //
+        // 4C-1: PATCH vs held DELETE
+        let del_patch_draft = rg_db::ops::release_ops::create(
+            &lock_db,
+            rg_db::entities::release::ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo_id),
+                tag_name: Set(format!("v-del-patch-{suffix}")),
+                target_commitish: Set("main".to_string()),
+                title: Set("Patch vs delete".to_string()),
+                body: Set(None),
+                is_draft: Set(true),
+                is_prerelease: Set(false),
+                author_id: Set(Some(user_id)),
+                created_at: Set(board_now),
+                updated_at: Set(board_now),
+                original_author: NotSet,
+                original_author_id: NotSet,
+                original_service: NotSet,
+            },
+        )
+        .await
+        .expect("create draft for PATCH vs DELETE race");
+        let del_patch_tx = lock_db.begin().await.expect("begin PATCH DELETE tx");
+        rg_db::ops::release_ops::lock(&del_patch_tx, del_patch_draft.id)
+            .await
+            .expect("DELETE locks release row");
+        assert!(
+            rg_db::ops::release_ops::delete_by_id(&del_patch_tx, del_patch_draft.id)
+                .await
+                .expect("DELETE removes release row in tx")
+        );
+        let db_patch = lock_db.clone();
+        let repo_id_del = repo_id;
+        let owner_id_del = user_id;
+        let del_patch_id = del_patch_draft.id;
+        let patch_vs_del = tokio::spawn(async move {
+            rg_core::release::service::update_release_guarded(
+                &db_patch,
+                repo_id_del,
+                del_patch_id,
+                Some("Should 404"),
+                None,
+                Some(false),
+                None,
+                owner_id_del,
+                true,
+            )
+            .await
+        });
+        wait_for_db_lock_wait(lock_db.clone(), backend, "releases", &patch_vs_del).await;
+        assert_row_locked_nowait(lock_db.clone(), "releases", del_patch_draft.id).await;
+        del_patch_tx.commit().await.expect("commit PATCH DELETE tx");
+        let patch_err = patch_vs_del
+            .await
+            .expect("join PATCH vs DELETE")
+            .expect_err("PATCH of deleted draft must refuse with 404, not publish");
+        let patch_nf = patch_err
+            .downcast_ref::<rg_core::error::NotFound>()
+            .unwrap_or_else(|| panic!("expected NotFound(\"release\"), got: {patch_err:#}"));
+        assert_eq!(patch_nf.resource, "release");
+
+        // 4C-2: POST draft-resume vs held DELETE
+        let post_git_dir = tempfile::tempdir().expect("tempdir for POST vs DELETE bare repo");
+        let bare_path = post_git_dir.path().join("repo.git");
+        let git = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway");
+        assert!(git
+            .run(&["init", "--bare", &bare_path.to_string_lossy()], None)
+            .unwrap()
+            .success());
+        let work_path = post_git_dir.path().join("work");
+        assert!(git
+            .run(
+                &[
+                    "clone",
+                    &bare_path.to_string_lossy(),
+                    &work_path.to_string_lossy()
+                ],
+                None
+            )
+            .unwrap()
+            .success());
+        std::fs::write(work_path.join("README.md"), "hello\n").unwrap();
+        let post_tag = format!("v-del-post-{suffix}");
+        for args in [
+            vec!["config", "user.name", "Smoke"],
+            vec!["config", "user.email", "smoke@example.invalid"],
+            vec!["add", "README.md"],
+            vec!["commit", "-m", "init"],
+            vec!["branch", "-M", "main"],
+            vec!["push", "-u", "origin", "main"],
+            vec!["tag", post_tag.as_str()],
+            vec!["push", "origin", post_tag.as_str()],
+        ] {
+            let out = git.run(&args, Some(&work_path)).unwrap();
+            assert!(out.success(), "git {args:?} failed: {}", out.stderr_str());
+        }
+        let del_post_draft = rg_db::ops::release_ops::create(
+            &lock_db,
+            rg_db::entities::release::ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo_id),
+                tag_name: Set(post_tag.clone()),
+                target_commitish: Set("main".to_string()),
+                title: Set("Post vs delete".to_string()),
+                body: Set(None),
+                is_draft: Set(true),
+                is_prerelease: Set(false),
+                author_id: Set(Some(user_id)),
+                created_at: Set(board_now),
+                updated_at: Set(board_now),
+                original_author: NotSet,
+                original_author_id: NotSet,
+                original_service: NotSet,
+            },
+        )
+        .await
+        .expect("create draft for POST vs DELETE race");
+        let del_post_tx = lock_db.begin().await.expect("begin POST DELETE tx");
+        rg_db::ops::release_ops::lock(&del_post_tx, del_post_draft.id)
+            .await
+            .expect("DELETE locks POST draft row");
+        assert!(
+            rg_db::ops::release_ops::delete_by_id(&del_post_tx, del_post_draft.id)
+                .await
+                .expect("DELETE removes POST draft row in tx")
+        );
+        let db_post = lock_db.clone();
+        let bare_for_post = bare_path.clone();
+        let post_tag_clone = post_tag.clone();
+        let post_vs_del = tokio::spawn(async move {
+            rg_core::release::service::publish_release(
+                &db_post,
+                &bare_for_post,
+                repo_id_del,
+                owner_id_del,
+                &post_tag_clone,
+                "Post vs delete",
+                None,
+                "main",
+                false,
+                false,
+                |_| {},
+            )
+            .await
+        });
+        wait_for_db_lock_wait(lock_db.clone(), backend, "releases", &post_vs_del).await;
+        assert_row_locked_nowait(lock_db.clone(), "releases", del_post_draft.id).await;
+        del_post_tx.commit().await.expect("commit POST DELETE tx");
+        let post_err = post_vs_del
+            .await
+            .expect("join POST vs DELETE")
+            .expect_err("POST resume of deleted draft must refuse with 404, not publish");
+        let post_nf = post_err
+            .downcast_ref::<rg_core::error::NotFound>()
+            .unwrap_or_else(|| panic!("expected NotFound(\"release\"), got: {post_err:#}"));
+        assert_eq!(post_nf.resource, "release");
+
+        lock_db.close().await.expect("close lock test pool");
+    })
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn migrations_crud_counters_and_fts_work_on_server_database() {
@@ -8202,30 +8699,6 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     )
     .await
     .expect("create smoke-test release");
-    let update_release_guarded_unchecked =
-        |db: sea_orm::DatabaseConnection,
-         repo_id: i64,
-         id: i64,
-         title: Option<String>,
-         body: Option<String>,
-         is_draft: Option<bool>,
-         is_prerelease: Option<bool>,
-         allow_publish: bool| async move {
-            rg_db::ops::release_ops::update_guarded_checked(
-                &db,
-                repo_id,
-                id,
-                title,
-                body,
-                is_draft,
-                is_prerelease,
-                chrono::Utc::now(),
-                allow_publish,
-                |_| Box::pin(std::future::ready(Ok(()))),
-                |_, _, _| Box::pin(std::future::ready(Ok(()))),
-            )
-            .await
-        };
     let (release, published) = match update_release_guarded_unchecked(
         db.clone(),
         repo.id,
@@ -8364,463 +8837,16 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         }
         other => panic!("expected Updated(_, true), got {other:?}"),
     }
-    // Round 3 (#2 + #4): deterministic lock-wait proofs on PostgreSQL, MySQL,
-    // and MariaDB without sleeps. Uses a dedicated 4-connection pool so A, B,
-    // lock-wait introspection, and `FOR UPDATE NOWAIT` probes run concurrently
-    // on distinct server connections.
-    {
-        let lock_db =
-            rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
-                .await
-                .expect("connect dedicated pool for release lock-wait assertions");
-        let backend = lock_db.get_database_backend();
-
-        let assert_row_locked_nowait = |probe_db: DatabaseConnection,
-                                        table: &'static str,
-                                        row_id: i64| async move {
-            let probe_tx = probe_db.begin().await.expect("begin NOWAIT probe");
-            let sql = format!("SELECT id FROM {table} WHERE id = {row_id} FOR UPDATE NOWAIT");
-            let probe = probe_tx
-                .query_one_raw(Statement::from_string(backend, sql))
-                .await;
-            probe_tx.rollback().await.expect("roll back NOWAIT probe");
-            assert!(
-                probe.is_err(),
-                "expected {table}#{row_id} to be exclusively locked (NOWAIT must fail), got {probe:?}"
-            );
-        };
-
-        async fn wait_for_db_lock_wait<T>(
-            probe_db: DatabaseConnection,
-            backend: DatabaseBackend,
-            table_hint: &'static str,
-            task: &tokio::task::JoinHandle<T>,
-        ) {
-            let query = match backend {
-                DatabaseBackend::Postgres => format!(
-                    "SELECT 1 AS held FROM pg_stat_activity \
-                     WHERE wait_event_type = 'Lock' \
-                       AND datname = current_database() \
-                       AND cardinality(pg_blocking_pids(pid)) > 0 \
-                       AND query LIKE '%{table_hint}%'"
-                ),
-                DatabaseBackend::MySql => format!(
-                    "SELECT 1 AS held FROM information_schema.processlist \
-                     WHERE db = DATABASE() \
-                       AND id <> CONNECTION_ID() \
-                       AND command IN ('Execute', 'Query') \
-                       AND info LIKE '%{table_hint}%'"
-                ),
-                _ => unreachable!("server database smoke only runs on Postgres or MySQL/MariaDB"),
-            };
-            let needed_observations = if backend == DatabaseBackend::Postgres {
-                1usize
-            } else {
-                10usize
-            };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            let mut seen = 0usize;
-            loop {
-                assert!(
-                    !task.is_finished(),
-                    "competitor finished without waiting on {table_hint} lock"
-                );
-                let waiting = probe_db
-                    .query_one_raw(Statement::from_string(backend, query.clone()))
-                    .await
-                    .expect("query database lock wait state")
-                    .is_some();
-                if waiting {
-                    seen += 1;
-                    if seen >= needed_observations {
-                        assert!(
-                            !task.is_finished(),
-                            "competitor finished while verifying {table_hint} lock wait"
-                        );
-                        break;
-                    }
-                } else {
-                    seen = 0;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for database to report lock wait on {table_hint}"
-                );
-                tokio::task::yield_now().await;
-            }
-        }
-
-        // Part 4A (Round 3 #2): an uncommitted repository-locked protected-tag
-        // revocation blocks release publication until commit, preventing both
-        // PostgreSQL READ COMMITTED split reads (`load_verified` 500) and
-        // MySQL/MariaDB REPEATABLE READ stale snapshots.
-        let draft_for_policy = match update_release_guarded_unchecked(
-            lock_db.clone(),
-            repo.id,
-            release.id,
-            None,
-            None,
-            Some(true),
-            None,
-            true,
-        )
-        .await
-        .expect("unpublish for policy lock-wait test")
-        {
-            rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec) => *rec.release,
-            other => panic!("smoke-test release still exists: {other:?}"),
-        };
-        assert!(draft_for_policy.is_draft);
-
-        let rev_name = format!("relrev{suffix}");
-        let revoked_actor = rg_db::ops::user_ops::create_user(
-            &lock_db,
-            &rev_name,
-            &format!("{rev_name}@example.invalid"),
-            "unused",
-            "Release Lock Test Actor",
-        )
-        .await
-        .expect("create actor for release policy lock test");
-        rg_db::ops::repo_collaborator_ops::create(
-            &lock_db,
-            rg_db::entities::repo_collaborator::ActiveModel {
-                repo_id: Set(repo.id),
-                user_id: Set(revoked_actor.id),
-                permission: Set("write".to_string()),
-                created_at: Set(chrono::Utc::now()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("grant collaborator write access");
-        let tag_rule = rg_db::ops::protected_tag_ops::create_with_push_grants(
-            &lock_db,
-            Some(user.id),
-            rg_db::entities::protected_tag::ActiveModel {
-                id: NotSet,
-                repo_id: Set(repo.id),
-                pattern: Set("v*".to_string()),
-                allowed_user_ids: Set(None),
-                created_at: Set(chrono::Utc::now()),
-                updated_at: Set(chrono::Utc::now()),
-            },
-            Some(vec![user.id, revoked_actor.id]),
-        )
-        .await
-        .expect("create protected tag rule");
-
-        let admin_tx = lock_db.begin().await.expect("begin admin revocation tx");
-        rg_db::ops::administration_ops::lock_repository(&admin_tx, repo.id)
-            .await
-            .expect("admin locks repository");
-        let held = rg_db::user_grants::lock_principals(&admin_tx, &[user.id])
-            .await
-            .expect("admin locks principals");
-        rg_db::user_grants::replace(
-            &admin_tx,
-            &held,
-            rg_db::user_grants::Target::ProtectedTag(tag_rule.id),
-            Some(&[user.id]),
-        )
-        .await
-        .expect("admin writes uncommitted revocation");
-
-        let db_pub = lock_db.clone();
-        let repo_id_pub = repo.id;
-        let rel_id_pub = release.id;
-        let actor_id_pub = revoked_actor.id;
-        let pub_task = tokio::spawn(async move {
-            rg_core::release::service::update_release_guarded(
-                &db_pub,
-                repo_id_pub,
-                rel_id_pub,
-                Some("Must see revocation"),
-                None,
-                Some(false),
-                None,
-                actor_id_pub,
-                true,
-            )
-            .await
-        });
-        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &pub_task).await;
-        assert_row_locked_nowait(lock_db.clone(), "repositories", repo.id).await;
-
-        admin_tx.commit().await.expect("commit admin revocation");
-        let pub_err = pub_task
-            .await
-            .expect("join policy race publisher")
-            .expect_err("publisher must observe committed revocation and refuse");
-        assert!(
-            pub_err.is::<rg_core::error::Conflict>(),
-            "expected Conflict after waiting on repo lock, got: {pub_err:#}"
-        );
-        let still_draft_after_revoke = rg_db::ops::release_ops::find_by_id(&lock_db, release.id)
-            .await
-            .expect("re-read release after revocation")
-            .expect("release still exists");
-        assert!(still_draft_after_revoke.is_draft);
-
-        // Clean up tag protection rule before Part 4B.
-        assert!(
-            rg_db::ops::protected_tag_ops::delete_by_id(&lock_db, Some(user.id), tag_rule.id)
-                .await
-                .expect("delete temporary tag rule")
-        );
-
-        // Part 4B (Round 3 #4): two concurrent publish attempts serialize
-        // deterministically under repository + release locks. A stays held via
-        // oneshot until the database confirms B is waiting on the lock and
-        // NOWAIT confirms both the repository and release rows are held.
-        let (a_locked_tx, a_locked_rx) = tokio::sync::oneshot::channel::<()>();
-        let (a_release_tx, a_release_rx) = tokio::sync::oneshot::channel::<()>();
-        let db_a = lock_db.clone();
-        let db_b = lock_db.clone();
-        let repo_id_race = repo.id;
-        let rel_id = release.id;
-        let owner_id_race = user.id;
-        let task_a = tokio::spawn(async move {
-            rg_db::ops::release_ops::update_guarded_checked(
-                &db_a,
-                repo_id_race,
-                rel_id,
-                Some("Race winner".to_string()),
-                None,
-                Some(false),
-                None,
-                chrono::Utc::now(),
-                true,
-                move |tx| {
-                    Box::pin(async move {
-                        let live = rg_db::entities::repository::Entity::find_by_id(repo_id_race)
-                            .filter(rg_db::entities::repository::Column::DeletedAt.is_null())
-                            .one(tx)
-                            .await?;
-                        assert!(live.is_some(), "repository must be live");
-                        Ok(())
-                    })
-                },
-                move |_tx, _current, _publishing| {
-                    Box::pin(async move {
-                        a_locked_tx.send(()).expect("notify A holds locks");
-                        a_release_rx.await.expect("wait for release signal");
-                        Ok(())
-                    })
-                },
-            )
-            .await
-        });
-        a_locked_rx.await.expect("task A acquired locks");
-        assert_row_locked_nowait(lock_db.clone(), "repositories", repo.id).await;
-        assert_row_locked_nowait(lock_db.clone(), "releases", release.id).await;
-
-        let task_b = tokio::spawn(async move {
-            rg_core::release::service::update_release_guarded(
-                &db_b,
-                repo_id_race,
-                rel_id,
-                Some("Race follower"),
-                None,
-                Some(false),
-                None,
-                owner_id_race,
-                true,
-            )
-            .await
-        });
-        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &task_b).await;
-        a_release_tx.send(()).expect("release task A");
-
-        let out_a = task_a.await.expect("join A").expect("guarded publish A");
-        let out_b = task_b.await.expect("join B").expect("guarded publish B");
-        match (out_a, out_b) {
-            (
-                rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(rec_a),
-                rg_core::release::service::ReleaseUpdate::Updated(rec_b),
-            ) => {
-                assert!(
-                    rec_a.published && rec_a.draft_changed == Some(false),
-                    "holder of locks must claim the single publish: {rec_a:?}"
-                );
-                assert!(
-                    !rec_b.published && rec_b.draft_changed.is_none(),
-                    "second concurrent publisher must wait on lock and observe published=false: {rec_b:?}"
-                );
-            }
-            other => panic!("expected two Updated outcomes, got {other:?}"),
-        }
-
-        // Part 4C (Round 4 #1): DELETE holds the release row lock (without
-        // holding the repository lock, matching `delete_release_metadata`).
-        // Both PATCH (`update_release_guarded`) and POST draft-resume
-        // (`publish_release`) execute the real permission check (`verify_repo`),
-        // wait on the release row lock BEFORE any plain SELECT, and once
-        // DELETE commits MUST return 404 NotFound("release") without events.
-        // Red before the lock-before-SELECT fix on MySQL/MariaDB REPEATABLE
-        // READ, green on PostgreSQL.
-        //
-        // 4C-1: PATCH vs held DELETE
-        let del_patch_draft = rg_db::ops::release_ops::create(
-            &lock_db,
-            rg_db::entities::release::ActiveModel {
-                id: NotSet,
-                repo_id: Set(repo.id),
-                tag_name: Set(format!("v-del-patch-{suffix}")),
-                target_commitish: Set("main".to_string()),
-                title: Set("Patch vs delete".to_string()),
-                body: Set(None),
-                is_draft: Set(true),
-                is_prerelease: Set(false),
-                author_id: Set(Some(user.id)),
-                created_at: Set(board_now),
-                updated_at: Set(board_now),
-                original_author: NotSet,
-                original_author_id: NotSet,
-                original_service: NotSet,
-            },
-        )
-        .await
-        .expect("create draft for PATCH vs DELETE race");
-        let del_patch_tx = lock_db.begin().await.expect("begin PATCH DELETE tx");
-        rg_db::ops::release_ops::lock(&del_patch_tx, del_patch_draft.id)
-            .await
-            .expect("DELETE locks release row");
-        assert!(
-            rg_db::ops::release_ops::delete_by_id(&del_patch_tx, del_patch_draft.id)
-                .await
-                .expect("DELETE removes release row in tx")
-        );
-        let db_patch = lock_db.clone();
-        let repo_id_del = repo.id;
-        let owner_id_del = user.id;
-        let del_patch_id = del_patch_draft.id;
-        let patch_vs_del = tokio::spawn(async move {
-            rg_core::release::service::update_release_guarded(
-                &db_patch,
-                repo_id_del,
-                del_patch_id,
-                Some("Should 404"),
-                None,
-                Some(false),
-                None,
-                owner_id_del,
-                true,
-            )
-            .await
-        });
-        wait_for_db_lock_wait(lock_db.clone(), backend, "releases", &patch_vs_del).await;
-        assert_row_locked_nowait(lock_db.clone(), "releases", del_patch_draft.id).await;
-        del_patch_tx.commit().await.expect("commit PATCH DELETE tx");
-        let patch_err = patch_vs_del
-            .await
-            .expect("join PATCH vs DELETE")
-            .expect_err("PATCH of deleted draft must refuse with 404, not publish");
-        let patch_nf = patch_err
-            .downcast_ref::<rg_core::error::NotFound>()
-            .unwrap_or_else(|| panic!("expected NotFound(\"release\"), got: {patch_err:#}"));
-        assert_eq!(patch_nf.resource, "release");
-
-        // 4C-2: POST draft-resume vs held DELETE
-        let post_git_dir = tempfile::tempdir().expect("tempdir for POST vs DELETE bare repo");
-        let bare_path = post_git_dir.path().join("repo.git");
-        let git = rg_git::cli_gateway::global_gateway()
-            .as_ref()
-            .expect("git gateway");
-        assert!(git
-            .run(&["init", "--bare", &bare_path.to_string_lossy()], None)
-            .unwrap()
-            .success());
-        let work_path = post_git_dir.path().join("work");
-        assert!(git
-            .run(
-                &[
-                    "clone",
-                    &bare_path.to_string_lossy(),
-                    &work_path.to_string_lossy()
-                ],
-                None
-            )
-            .unwrap()
-            .success());
-        std::fs::write(work_path.join("README.md"), "hello\n").unwrap();
-        let post_tag = format!("v-del-post-{suffix}");
-        for args in [
-            vec!["config", "user.name", "Smoke"],
-            vec!["config", "user.email", "smoke@example.invalid"],
-            vec!["add", "README.md"],
-            vec!["commit", "-m", "init"],
-            vec!["branch", "-M", "main"],
-            vec!["push", "-u", "origin", "main"],
-            vec!["tag", post_tag.as_str()],
-            vec!["push", "origin", post_tag.as_str()],
-        ] {
-            let out = git.run(&args, Some(&work_path)).unwrap();
-            assert!(out.success(), "git {args:?} failed: {}", out.stderr_str());
-        }
-        let del_post_draft = rg_db::ops::release_ops::create(
-            &lock_db,
-            rg_db::entities::release::ActiveModel {
-                id: NotSet,
-                repo_id: Set(repo.id),
-                tag_name: Set(post_tag.clone()),
-                target_commitish: Set("main".to_string()),
-                title: Set("Post vs delete".to_string()),
-                body: Set(None),
-                is_draft: Set(true),
-                is_prerelease: Set(false),
-                author_id: Set(Some(user.id)),
-                created_at: Set(board_now),
-                updated_at: Set(board_now),
-                original_author: NotSet,
-                original_author_id: NotSet,
-                original_service: NotSet,
-            },
-        )
-        .await
-        .expect("create draft for POST vs DELETE race");
-        let del_post_tx = lock_db.begin().await.expect("begin POST DELETE tx");
-        rg_db::ops::release_ops::lock(&del_post_tx, del_post_draft.id)
-            .await
-            .expect("DELETE locks POST draft row");
-        assert!(
-            rg_db::ops::release_ops::delete_by_id(&del_post_tx, del_post_draft.id)
-                .await
-                .expect("DELETE removes POST draft row in tx")
-        );
-        let db_post = lock_db.clone();
-        let bare_for_post = bare_path.clone();
-        let post_tag_clone = post_tag.clone();
-        let post_vs_del = tokio::spawn(async move {
-            rg_core::release::service::publish_release(
-                &db_post,
-                &bare_for_post,
-                repo_id_del,
-                owner_id_del,
-                &post_tag_clone,
-                "Post vs delete",
-                None,
-                "main",
-                false,
-                false,
-                |_| {},
-            )
-            .await
-        });
-        wait_for_db_lock_wait(lock_db.clone(), backend, "releases", &post_vs_del).await;
-        assert_row_locked_nowait(lock_db.clone(), "releases", del_post_draft.id).await;
-        del_post_tx.commit().await.expect("commit POST DELETE tx");
-        let post_err = post_vs_del
-            .await
-            .expect("join POST vs DELETE")
-            .expect_err("POST resume of deleted draft must refuse with 404, not publish");
-        let post_nf = post_err
-            .downcast_ref::<rg_core::error::NotFound>()
-            .unwrap_or_else(|| panic!("expected NotFound(\"release\"), got: {post_err:#}"));
-        assert_eq!(post_nf.resource, "release");
-
-        lock_db.close().await.expect("close lock test pool");
-    }
+    release_locks_hold(
+        database_url.clone(),
+        repo.id,
+        user.id,
+        release.id,
+        suffix.to_string(),
+        board_now,
+    )
+    .await
+    .expect("the locks of a release");
     assert!(rg_db::ops::release_ops::delete_by_id(&db, release.id)
         .await
         .expect("delete smoke-test release"));
