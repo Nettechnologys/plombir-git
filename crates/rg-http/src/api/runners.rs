@@ -4843,9 +4843,7 @@ async fn decrypted_repo_secrets(
 }
 
 fn encrypt_job_mask(state: &AppState, secrets: &[String]) -> anyhow::Result<String> {
-    let values = serde_json::to_string(secrets)?;
-    let key = rg_core::auth::encryption::derive_key(&state.encryption_key);
-    rg_core::auth::encryption::encrypt(&values, &key)
+    rg_core::agent::job::seal_mask_snapshot(secrets, &state.encryption_key)
 }
 
 fn decrypt_job_mask(
@@ -4856,9 +4854,7 @@ fn decrypt_job_mask(
         .mask_secrets_encrypted
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("job has no issued secret snapshot"))?;
-    let key = rg_core::auth::encryption::derive_key(&state.encryption_key);
-    let values = rg_core::auth::encryption::decrypt(snapshot, &key)?;
-    Ok(serde_json::from_str(&values)?)
+    rg_core::agent::job::open_mask_snapshot(snapshot, &state.encryption_key)
 }
 
 /// Every secret value of the job's repository, in every scope, for masking

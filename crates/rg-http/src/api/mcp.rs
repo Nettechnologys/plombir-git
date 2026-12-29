@@ -127,8 +127,11 @@ impl rg_mcp::ApiTransport for InProcessTransport {
             }
             let body = match body {
                 Some(json) => {
-                    builder = builder.header(header::CONTENT_TYPE, "application/json");
-                    axum::body::Body::from(serde_json::to_vec(&json)?)
+                    let bytes = serde_json::to_vec(&json)?;
+                    builder = builder
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_LENGTH, bytes.len());
+                    axum::body::Body::from(bytes)
                 }
                 None => axum::body::Body::empty(),
             };

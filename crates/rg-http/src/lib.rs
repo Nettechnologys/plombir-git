@@ -20,6 +20,7 @@
 // every refused request to move a value one frame up.
 #![allow(clippy::result_large_err)]
 
+pub mod agent_mask;
 pub mod api;
 pub mod build_info;
 pub mod client_ip;
