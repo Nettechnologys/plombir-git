@@ -368,18 +368,35 @@ pub async fn publish_from_spool_with_meta(
         None => None,
     };
 
-    let recorded = rg_db::ops::ci_retention_ops::replace_cache_entry_with_meta(
-        db,
-        repo_id,
-        key_hash,
-        replaces.as_deref(),
-        archive.to_string_lossy().as_ref(),
-        size,
-        Some(sha256),
-        policy.cache_retention_days,
-        meta,
-    )
-    .await;
+    let recorded = match meta {
+        Some(meta) => {
+            rg_db::ops::ci_retention_ops::replace_cache_entry_with_meta(
+                db,
+                repo_id,
+                key_hash,
+                replaces.as_deref(),
+                archive.to_string_lossy().as_ref(),
+                size,
+                Some(sha256),
+                policy.cache_retention_days,
+                Some(meta),
+            )
+            .await
+        }
+        None => {
+            rg_db::ops::ci_retention_ops::replace_cache_entry(
+                db,
+                repo_id,
+                key_hash,
+                replaces.as_deref(),
+                archive.to_string_lossy().as_ref(),
+                size,
+                Some(sha256),
+                policy.cache_retention_days,
+            )
+            .await
+        }
+    };
 
     let recorded = match recorded {
         Ok(recorded) => recorded,

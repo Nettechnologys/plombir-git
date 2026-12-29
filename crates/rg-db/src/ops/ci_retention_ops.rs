@@ -437,7 +437,6 @@ pub async fn find_latest_cache_by_prefix(
     }
     let backend = db.get_database_backend();
     let bound = FarDate::bound(backend, now);
-    let upper = next_utf8_prefix(prefix);
 
     let mut query = ci_cache_entry::Entity::find()
         .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
@@ -448,13 +447,14 @@ pub async fn find_latest_cache_by_prefix(
 
     if backend == DatabaseBackend::MySql {
         let col = sea_orm::sea_query::Alias::new("cache_key_exact");
-        query = query.filter(Expr::col(col.clone()).gte(prefix.as_bytes().to_vec()));
-        if let Some(upper) = upper {
-            query = query.filter(Expr::col(col).lt(upper.into_bytes()));
+        let prefix_bytes = prefix.as_bytes();
+        query = query.filter(Expr::col(col.clone()).gte(prefix_bytes.to_vec()));
+        if let Some(upper) = next_bytes_prefix(prefix_bytes) {
+            query = query.filter(Expr::col(col).lt(upper));
         }
     } else {
         query = query.filter(ci_cache_entry::Column::CacheKey.gte(prefix));
-        if let Some(upper) = upper {
+        if let Some(upper) = next_utf8_prefix(prefix) {
             query = query.filter(ci_cache_entry::Column::CacheKey.lt(upper));
         }
     }
