@@ -1762,8 +1762,9 @@ fn lacking(
         Some(Lacking::Expressions)
     } else if protocol < rg_core::ci::ARTIFACTS_PROTOCOL && uses_protocol_11_artifacts(&context) {
         Some(Lacking::Artifacts)
-    } else if uses_protocol_12_caches(job, &steps, &context)
-        || (job.steps.is_some() && job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
+    } else if job.steps.is_some()
+        && (uses_protocol_12_caches(job, &steps, &context)
+            || job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
     {
         Some(Lacking::Caches)
     } else {

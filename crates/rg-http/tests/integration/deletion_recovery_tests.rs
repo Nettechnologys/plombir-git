@@ -157,7 +157,7 @@ async fn a_deletion_killed_after_its_commit_leaves_no_bytes_behind() {
         .await
         .expect("mark the deletion committed");
     assert!(
-        rg_db::ops::artifact_ops::delete_by_id(&app.db, artifact_id)
+        rg_db::ops::artifact_ops::delete_by_id(&app.db, &stored)
             .await
             .expect("delete the artifact row"),
         "the fixture did not delete the metadata it was supposed to commit"

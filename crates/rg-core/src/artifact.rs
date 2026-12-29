@@ -247,7 +247,7 @@ pub async fn delete(
             &artifact.file_path,
         )
         .await?;
-        let answer = rg_db::ops::artifact_ops::delete_by_id(db, artifact.id).await;
+        let answer = rg_db::ops::artifact_ops::delete_by_id(db, artifact).await;
         match row_deletion::<ArtifactRow>(db, artifact.id, answer).await {
             RowDeletion::Deleted(deleted) => {
                 staging.retire(storage).await?;

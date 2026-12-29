@@ -577,10 +577,9 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
                  to the repository gate; deletion only receives that anchored model",
             ),
             (
-                "rg-http/src/api/ci_retention.rs",
-                "the retention sweep receives `artifact.id` from `list_expired`, optionally \
-                 re-anchors its job to the requested repository, and hands that same model to \
-                 reversible storage staging before deleting its row",
+                "rg-core/src/artifact.rs",
+                "delete takes the model from ArtifactWrite, the repo-filtered or instance retention sweep, \
+                 or list_expired_by_job for the starting job. The delete matches both its id and job_id",
             ),
             (
                 "rg-core/src/deletion_recovery.rs",
