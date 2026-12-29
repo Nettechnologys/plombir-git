@@ -1923,9 +1923,6 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         .await;
     if built_in.failed && exit_code == 0 {
         exit_code = -1;
-        // Told as a success when its last step ended.
-        let end = steps_end(run, &states, &carried_env, &printed, exit_code);
-        reporter.job_ended(end.exit_code, &end.outputs);
     }
     let mut log = combined_log(&results, run.steps.len(), &printed);
     let mask = printed.mask();
@@ -1933,6 +1930,9 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         push_line(&mut log, &mask_value(mask.as_ref(), notice));
     }
     let end = steps_end(run, &states, &carried_env, &printed, exit_code);
+    if has_tail_actions(run) || run.steps.is_empty() || built_in.failed {
+        reporter.job_ended(end.exit_code, &end.outputs);
+    }
     if let Some(notice) = &end.notice {
         push_line(&mut log, notice);
     }
@@ -2469,7 +2469,16 @@ fn steps_end(
     }
 }
 
-/// [`StepReporter::job_ended`], when step `number` was the last one.
+/// Whether the job has any built-in action positioned after its last command step.
+fn has_tail_actions(run: &StepRun<'_>) -> bool {
+    run.support
+        .built_in
+        .iter()
+        .any(|action| action.after >= run.steps.len())
+}
+
+/// [`StepReporter::job_ended`], when step `number` was the last one and no
+/// tail built-in action remains to run after it.
 fn tell_if_last(
     run: &StepRun<'_>,
     number: usize,
@@ -2479,7 +2488,7 @@ fn tell_if_last(
     exit_code: i32,
     reporter: &mut impl StepReporter,
 ) {
-    if number == run.steps.len() {
+    if number == run.steps.len() && !has_tail_actions(run) {
         let end = steps_end(run, states, carried_env, printed, exit_code);
         reporter.job_ended(end.exit_code, &end.outputs);
     }
@@ -5367,6 +5376,200 @@ mod tests {
             );
             if let Some(url) = result.outputs.get("url") {
                 assert_eq!(url, "***.example");
+            }
+        }
+    }
+
+    /// H1: when a tail `upload-artifact` or `download-artifact` runs after the
+    /// last command step, `StepReporter::job_ended` must not fire until the tail
+    /// action finishes and job outputs (including `artifact-id`) are computed.
+    #[tokio::test]
+    async fn tail_artifact_actions_delay_job_ended_until_after_completion() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::Notify;
+
+        struct BarrierArtifacts {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            upload_result: Result<Uploaded, String>,
+            download_result: Result<Vec<String>, String>,
+        }
+
+        impl BuiltInArtifacts for BarrierArtifacts {
+            fn upload<'a>(&'a self, _request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let answer = self.upload_result.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer
+                })
+            }
+
+            fn download<'a>(
+                &'a self,
+                _wanted: &'a crate::artifact_files::Wanted,
+            ) -> ArtifactAnswer<'a, Vec<String>> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let answer = self.download_result.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer
+                })
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct SharedEnds(Arc<Mutex<Vec<(i32, BTreeMap<String, String>)>>>);
+
+        impl StepReporter for SharedEnds {
+            async fn started(&mut self, _number: usize) {}
+            async fn finished(&mut self, _result: &StepResult) {}
+            fn job_ended(&mut self, exit_code: i32, outputs: &BTreeMap<String, String>) {
+                self.0.lock().unwrap().push((exit_code, outputs.clone()));
+            }
+        }
+
+        // Case 1: tail upload succeeds and exports `artifact-id` into job outputs.
+        // Case 2: tail upload fails with `if-no-files-found: error` -> never reported exit 0.
+        // Case 3: tail download fails -> never reported exit 0.
+        let cases: Vec<(
+            BuiltIn,
+            Result<Uploaded, String>,
+            Result<Vec<String>, String>,
+            i32,
+            Option<&str>,
+        )> = vec![
+            (
+                BuiltIn::Upload {
+                    name: "dist".into(),
+                    paths: vec!["dist".into()],
+                    if_no_files_found: IfNoFilesFound::Error,
+                    retention_days: None,
+                    overwrite: false,
+                    include_hidden_files: true,
+                },
+                Ok(Uploaded::Published {
+                    id: 4242,
+                    warning: None,
+                }),
+                Ok(vec![]),
+                0,
+                Some("4242"),
+            ),
+            (
+                BuiltIn::Upload {
+                    name: "dist".into(),
+                    paths: vec!["missing".into()],
+                    if_no_files_found: IfNoFilesFound::Error,
+                    retention_days: None,
+                    overwrite: false,
+                    include_hidden_files: true,
+                },
+                Ok(Uploaded::NoFiles("none matched".into())),
+                Ok(vec![]),
+                -1,
+                Some(""),
+            ),
+            (
+                BuiltIn::Download {
+                    name: Some("dist".into()),
+                    pattern: None,
+                    path: "out".into(),
+                    merge: false,
+                },
+                Ok(Uploaded::NoFiles(String::new())),
+                Err("missing artifact".into()),
+                -1,
+                None,
+            ),
+        ];
+
+        for (does, upload_result, download_result, expected_code, expected_out) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let env = job_env();
+            let mask = LogMask::new(&[]);
+            let steps = vec![step("Build", "true")];
+            let built_in = vec![BuiltInAction {
+                after: steps.len(),
+                id: Some("art".into()),
+                uses: "actions/upload-artifact@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does,
+                answered_before: false,
+            }];
+            let declared = if expected_out.is_some() {
+                BTreeMap::from([(
+                    "id".to_owned(),
+                    "${{ steps.art.outputs.artifact-id }}".to_owned(),
+                )])
+            } else {
+                BTreeMap::new()
+            };
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let artifacts = BarrierArtifacts {
+                entered: entered.clone(),
+                release: release.clone(),
+                upload_result,
+                download_result,
+            };
+            let mut reporter = SharedEnds::default();
+            let observed = reporter.0.clone();
+
+            let work = run_steps(
+                &StepRun {
+                    steps: &steps,
+                    job_env: &env,
+                    workspace: root.path(),
+                    temp: root.path(),
+                    actions: root.path(),
+                    fetched: root.path(),
+                    backend: StepBackend::Local,
+                    mask: &mask,
+                    minute: MINUTE,
+                    needs: &BTreeMap::new(),
+                    outputs: &declared,
+                    secrets: None,
+                    support: JobSupport {
+                        built_in: &built_in,
+                        artifacts: Some(&artifacts),
+                        ..JobSupport::default()
+                    },
+                },
+                &mut reporter,
+            );
+
+            let result = tokio::join!(work, async {
+                entered.notified().await;
+                assert!(
+                    observed.lock().unwrap().is_empty(),
+                    "job_ended must not fire while a tail artifact action is still in progress: {:?}",
+                    *observed.lock().unwrap()
+                );
+                release.notify_one();
+            })
+            .0;
+
+            assert_eq!(result.exit_code, expected_code, "{}", result.log);
+            let ends = observed.lock().unwrap().clone();
+            assert_eq!(
+                ends.len(),
+                1,
+                "expected exactly one job_ended call: {ends:?}"
+            );
+            assert_eq!(ends[0].0, expected_code);
+            if let Some(expected_out) = expected_out {
+                assert_eq!(
+                    ends[0].1.get("id").map(String::as_str),
+                    Some(expected_out),
+                    "job_ended must carry outputs produced by the tail action"
+                );
             }
         }
     }

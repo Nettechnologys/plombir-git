@@ -810,6 +810,10 @@ struct HttpStepReporter<'a> {
     job: ClaimedJob,
     token: &'a str,
     held: &'a HeldJob,
+    /// When `true`, an end-of-job artifact still has to be published after
+    /// `run_job_steps` returns, so a zero exit code must not mark the job
+    /// `Ended(success)` ahead of publication.
+    defer_success: bool,
 }
 
 impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
@@ -846,6 +850,9 @@ impl rg_process::ci_steps::StepReporter for HttpStepReporter<'_> {
     }
 
     fn job_ended(&mut self, exit_code: i32, outputs: &std::collections::BTreeMap<String, String>) {
+        if self.defer_success && exit_code == 0 {
+            return;
+        }
         self.held.ended(&JobEnd::of(exit_code, outputs.clone()));
     }
 }
@@ -1409,6 +1416,13 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     .to_string(),
                             )
                         } else if let Some(steps) = &job.steps {
+                            let defer_success = job.artifact_name.is_some()
+                                || job.actions.iter().any(|action| {
+                                    matches!(
+                                        action.does,
+                                        rg_process::ci_steps::BuiltIn::Artifact { .. }
+                                    )
+                                });
                             let mut reporter = HttpStepReporter {
                                 client,
                                 server,
@@ -1416,6 +1430,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job: claimed,
                                 token,
                                 held,
+                                defer_success,
                             };
                             let archives = crate::api::HttpActionArchives {
                                 client,
@@ -1584,12 +1599,19 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     })
                     .await;
 
-                    // It has run, whatever becomes of its cache and its artifact.
+                    // It has run, whatever becomes of its cache. When an
+                    // end-of-job artifact still has to be published, defer
+                    // marking success until publication finishes so a graceful
+                    // stop mid-upload cannot report success without the artifact.
+                    let has_end_artifact =
+                        job.artifact_name.is_some() || taken.artifact.is_some();
                     let end = owned
                         .as_ref()
                         .map(|(exit_code, _)| JobEnd::of(*exit_code, job_outputs));
                     if let Some(end) = &end {
-                        held.ended(end);
+                        if !(end.exit_code == 0 && has_end_artifact) {
+                            held.ended(end);
+                        }
                     }
 
                     // A finished script is asked once more before anything it
@@ -1689,8 +1711,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             log.push_str(&unpublished.said);
                             if unpublished.fails_the_job {
                                 end = JobEnd::of(1, end.outputs);
-                                held.ended(&end);
                             }
+                        }
+                        if has_end_artifact {
+                            held.ended(&end);
                         }
                         // A failed job saves no cache.
                         if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
