@@ -910,6 +910,28 @@ async fn hold_base(
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
+/// Persisted pull request together with the exact transitions performed by
+/// this update request under row lock.
+#[derive(Debug, Clone)]
+pub struct PullRequestUpdate {
+    pub pull_request: PullRequest,
+    /// `true` only when this request itself moved `state` into `"open"`.
+    pub reopened: bool,
+    /// `true` only when this request itself moved `state` into `"closed"`.
+    pub closed: bool,
+    /// `Some(true)` if this request converted the PR to draft, `Some(false)` if
+    /// this request marked it ready for review.
+    pub draft_changed: Option<bool>,
+}
+
+struct UpdateTxResult {
+    written: bool,
+    reopened: bool,
+    closed: bool,
+    draft_changed: Option<bool>,
+    before_state: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
@@ -923,7 +945,46 @@ pub async fn update_pr(
     milestone_id: Option<Option<i64>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-) -> Result<PullRequest> {
+) -> Result<PullRequestUpdate> {
+    update_pr_gated(
+        db,
+        repo_root,
+        repo_id,
+        number,
+        title,
+        body,
+        state,
+        is_draft,
+        milestone_id,
+        actor_id,
+        delivery_tracker,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+/// Testable boundary of [`update_pr`]: `before_write_tx` runs after all early
+/// reads and validations and immediately before entering the locked write
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_pr_gated<F, Fut>(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    number: i64,
+    title: Option<String>,
+    body: Option<String>,
+    state: Option<String>,
+    is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
+    actor_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    before_write_tx: F,
+) -> Result<PullRequestUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     crate::text_limits::check_optional(
         "title",
         title.as_deref(),
@@ -983,9 +1044,6 @@ pub async fn update_pr(
         Some("closed") => {
             changes.state = Set("closed".to_string());
             changes.auto_merge_enabled = Set(false);
-            if pr.closed_at.is_none() {
-                changes.closed_at = Set(Some(Utc::now()));
-            }
         }
         // Not by hand: a merged pull request names the commit it became.
         Some(other) => {
@@ -1004,39 +1062,79 @@ pub async fn update_pr(
     } else {
         None
     };
+
+    before_write_tx().await;
+
     // What is allowed was judged by the state read above, so it is written only
-    // while that is still the state.
+    // while that is still the state. Lock the PR row first so `reopened`,
+    // `closed`, and `draft_changed` reflect the exact transition made by this
+    // request rather than a stale pre-read snapshot.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let written = match milestone_id.flatten() {
-        None => pull_request_ops::change(db, pr.id, judged_by, changes).await?,
-        Some(milestone) => {
-            rg_db::contention::retry_transaction("put a pull request into a milestone", || {
-                let changes = changes.clone();
-                async move {
-                    let txn = db.begin().await.context("db: begin transaction")?;
-                    let written = async {
-                        hold_milestone(&txn, Some(milestone)).await?;
-                        pull_request_ops::change(&txn, pr.id, judged_by, changes).await
-                    }
-                    .await;
-                    end_transaction(txn, written, "pull request update").await
+    let milestone_to_hold = milestone_id.flatten();
+    let state_ref = state.as_deref();
+    let write_db = pools.write();
+    let tx_result = rg_db::contention::retry_transaction("update pull request", || {
+        let changes = changes.clone();
+        async move {
+            let txn = write_db.begin().await.context("db: begin transaction")?;
+            let outcome = async {
+                hold_milestone(&txn, milestone_to_hold).await?;
+                let Some(current) = pull_request_ops::lock_by_id_for_update(&txn, pr.id).await?
+                else {
+                    return Err(NotFound::new("pull request").into());
+                };
+                if judged_by.is_some_and(|expected| current.state != expected) {
+                    return Ok(UpdateTxResult {
+                        written: false,
+                        reopened: false,
+                        closed: false,
+                        draft_changed: None,
+                        before_state: current.state,
+                    });
                 }
-            })
-            .await?
+                let mut changes = changes;
+                if state_ref == Some("closed") && current.closed_at.is_none() {
+                    changes.closed_at = Set(Some(Utc::now()));
+                }
+                let before_state = current.state;
+                let before_is_draft = current.is_draft;
+                let changed = pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
+                if !changed {
+                    return Ok(UpdateTxResult {
+                        written: false,
+                        reopened: false,
+                        closed: false,
+                        draft_changed: None,
+                        before_state,
+                    });
+                }
+                let reopened = state_ref == Some("open") && before_state != "open";
+                let closed = state_ref == Some("closed") && before_state != "closed";
+                let draft_changed = is_draft.filter(|&d| d != before_is_draft);
+                Ok(UpdateTxResult {
+                    written: true,
+                    reopened,
+                    closed,
+                    draft_changed,
+                    before_state,
+                })
+            }
+            .await;
+            end_transaction(txn, outcome, "pull request update").await
         }
-    };
+    })
+    .await?;
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
-    if !written {
+    if !tx_result.written {
         return Err(crate::error::conflict(format!(
             "the pull request became `{}` while it was being changed; look at it and try again",
             updated.state
         )));
     }
-    let new_state = state.filter(|state| *state != pr.state);
-    if new_state.as_deref() == Some("open") {
+    if tx_result.reopened {
         match super::held_commits::follow_opened(db, repo_root, pr.id).await {
             // At its tip already, but not always by this call: a push finds it as soon as it
             // is open.
@@ -1068,7 +1166,7 @@ pub async fn update_pr(
             ),
         }
     }
-    if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
+    if let Some(is_draft) = tx_result.draft_changed {
         let event_type = if is_draft {
             "pull_request_converted_to_draft"
         } else {
@@ -1095,8 +1193,9 @@ pub async fn update_pr(
             );
         }
     }
-    if let Some(new_state) = new_state {
-        let closed = new_state == "closed";
+    if tx_result.reopened || tx_result.closed {
+        let closed = tx_result.closed;
+        let new_state = if closed { "closed" } else { "open" };
         // Everything from here on tells of a transition that is persisted: a
         // failed write must not announce a close, nor cancel its CI.
         if closed {
@@ -1130,7 +1229,7 @@ pub async fn update_pr(
             Some(actor_id),
             event_type,
             None,
-            serde_json::json!({"from": pr.state, "to": new_state}),
+            serde_json::json!({"from": tx_result.before_state, "to": new_state}),
         )
         .await
         {
@@ -1156,7 +1255,12 @@ pub async fn update_pr(
             super::ci::cancel_pull_request_ci(db, &updated, "pull request left `open`").await;
         }
     }
-    Ok(updated)
+    Ok(PullRequestUpdate {
+        pull_request: updated,
+        reopened: tx_result.reopened,
+        closed: tx_result.closed,
+        draft_changed: tx_result.draft_changed,
+    })
 }
 
 // ── Diff ────────────────────────────────────────────────────────────────

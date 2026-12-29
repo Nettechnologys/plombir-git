@@ -1802,7 +1802,7 @@ fn uses_protocol_13_event_conditions(
         let mut rest = text;
         while let Some(open) = rest.find("${{") {
             let after = &rest[open + 3..];
-            let Some(close) = after.find("}}") else {
+            let Some(close) = rg_core::ci::end_of_expression(after) else {
                 break;
             };
             if rg_core::ci::reads_event_context(after[..close].trim()) {

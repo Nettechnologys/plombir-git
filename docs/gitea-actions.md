@@ -1885,7 +1885,9 @@ private or deleted forks. External runners below protocol 13 are refused
 conditions reference a new `github.event.*` field; steps that only read
 `${{ github.event.* }}` in `run:` or `env:` continue to run via server-supplied
 `CI_EVENT_*`, while `$GITHUB_EVENT_PATH` on those older runners stays `{}` as
-before. Any other `github.event.*` expression outside that table is refused by
+before. Step and action `if:` conditions read runner-protected `github.*` /
+`CI_*` / `CI_EVENT_*` values (immune to `step.env` overrides) starting from
+runner protocol 13. Any other `github.event.*` expression outside that table is refused by
 name when the workflow is read.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see

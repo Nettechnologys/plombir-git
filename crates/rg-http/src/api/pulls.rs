@@ -794,32 +794,32 @@ pub async fn update_pr(
     )
     .await
     {
-        Ok(pr) => {
-            // Reopening is a `pull_request` event of its own: the head may have
-            // moved (or the base may have) while the PR sat closed, and nothing
-            // ran CI for it in the meantime.
-            if existing.state != "open" && pr.state == "open" {
+        Ok(updated) => {
+            // Reopening is a `pull_request` event of its own: trigger CI only
+            // when this request itself moved the PR into `open`.
+            if updated.reopened {
                 state.spawn_pull_request_ci_for_action(
-                    pr.clone(),
+                    updated.pull_request.clone(),
                     Some(rg_core::pull_request::ci::PR_ACTION_REOPENED),
                     Some(actor_id),
                 );
             }
             // Marking a draft pull request ready for review fires the
-            // `ready_for_review` activity type (matched only by workflows that
-            // opt into it via `pull_request.types:`, matching GitHub).
-            if existing.is_draft && !pr.is_draft && pr.state == "open" {
+            // `ready_for_review` activity type only when this request itself
+            // moved `is_draft` from `true` to `false` under lock (matched only
+            // by workflows that opt into it via `pull_request.types:`).
+            if updated.draft_changed == Some(false) && updated.pull_request.state == "open" {
                 state.spawn_pull_request_ci_for_action(
-                    pr.clone(),
+                    updated.pull_request.clone(),
                     Some(rg_core::pull_request::ci::PR_ACTION_READY_FOR_REVIEW),
                     Some(actor_id),
                 );
             }
             // It may stand in the merge queue, which takes neither.
-            if pr.state != "open" || pr.is_draft {
+            if updated.closed || updated.draft_changed == Some(true) {
                 state.wake_merge_queue(repo_model).await;
             }
-            (StatusCode::OK, Json(pr)).into_response()
+            (StatusCode::OK, Json(updated.pull_request)).into_response()
         }
         // A rejected title or an unparseable state → 400 from the service's
         // own markers; a draft change on a PR that is no longer open → 409,
