@@ -17,6 +17,19 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<PullR
         .context("db: find PR by id")
 }
 
+/// Find pull requests by IDs (batch query using IN clause).
+/// Returns only existing pull requests — missing IDs are silently skipped.
+pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<PullRequest>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    PrEntity::find()
+        .filter(pull_request::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+        .context("db: find PRs by ids")
+}
+
 /// Read one PR while holding its ownership row for a state handoff.
 ///
 /// PostgreSQL and MySQL render this as `SELECT .. FOR UPDATE`. SQLite omits the
@@ -1658,7 +1671,8 @@ pub async fn delete_with_dependents(
     pr_id: i64,
 ) -> Result<PrDeletion> {
     use crate::entities::{
-        attachment, merge_queue_entry, pr_event, pr_review, pr_reviewer_request, review_comment,
+        attachment, merge_queue_entry, pr_event, pr_label, pr_review, pr_reviewer_request,
+        review_comment,
     };
 
     crate::contention::retry_transaction("delete pull request", || async move {
@@ -1729,6 +1743,11 @@ pub async fn delete_with_dependents(
             .exec(&txn)
             .await
             .context("db: delete PR events")?;
+        pr_label::Entity::delete_many()
+            .filter(pr_label::Column::PrId.eq(pr_id))
+            .exec(&txn)
+            .await
+            .context("db: delete PR labels")?;
         merge_queue_entry::Entity::delete_many()
             .filter(merge_queue_entry::Column::PrId.eq(pr_id))
             .exec(&txn)

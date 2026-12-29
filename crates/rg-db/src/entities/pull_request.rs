@@ -36,7 +36,8 @@ pub struct Model {
     /// (github.com), `gitlab` (gitlab.com), or `github:<host>` / `gitlab:<host>`
     /// for any other server, whose ids are never matched to a sign-in.
     pub original_service: Option<String>,
-    /// Assigned reviewer (nullable)
+    /// Deprecated legacy column, always `None` (`null` in API responses).
+    /// Requested reviewers live in `pr_reviewer_requests`.
     pub reviewer_id: Option<i64>,
     /// The branch containing changes (source)
     pub head_branch: String,
@@ -76,7 +77,11 @@ pub struct Model {
     pub ci_approved_at: Option<DateTimeUtc>,
     /// Milestone id (nullable)
     pub milestone_id: Option<i64>,
-    /// Label names stored as JSON array: ["bug","feature"]
+    /// Retired legacy JSON array column kept for non-destructive rollback
+    /// (`m20261228_000075_pull_request_labels`). Production code never reads
+    /// or writes it; canonical labels live in `pr_labels` and are serialized
+    /// by `PullRequestWithLabels`.
+    #[serde(skip)]
     pub labels: Option<String>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

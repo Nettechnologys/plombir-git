@@ -28,7 +28,10 @@ pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Lab
 }
 
 /// List all labels for a repo.
-pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<Label>> {
+pub async fn list_by_repo<C>(db: &C, repo_id: i64) -> Result<Vec<Label>>
+where
+    C: ConnectionTrait,
+{
     LabelEntity::find()
         .filter(label::Column::RepoId.eq(repo_id))
         .order_by_asc(label::Column::Name)

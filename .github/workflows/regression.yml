@@ -705,6 +705,11 @@ jobs:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
+      - name: Prove pull request labels migrate and resume on PostgreSQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib pull_request_labels_backfill_and_resume_on_a_server_database -- --ignored --nocapture
+
       # Drops everything in the database it is given, so it gets its own.
       - name: Create a PostgreSQL database to interrupt migrations in
         run: >-
@@ -944,6 +949,11 @@ jobs:
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
+
+      - name: Prove pull request labels migrate and resume on MySQL
+        env:
+          PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib pull_request_labels_backfill_and_resume_on_a_server_database -- --ignored --nocapture
 
       # MySQL commits each DDL statement by itself, so this is where a migration
       # can be left half done. Drops everything in the database it is given.

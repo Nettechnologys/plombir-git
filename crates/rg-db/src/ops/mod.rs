@@ -59,6 +59,7 @@ pub mod pipeline_matrix_ops;
 pub mod pipeline_ops;
 pub mod pipeline_step_ops;
 pub mod pr_event_ops;
+pub mod pr_label_ops;
 pub mod pr_review_ops;
 pub mod pr_reviewer_request_ops;
 pub mod protected_branch_ops;
