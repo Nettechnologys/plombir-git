@@ -2437,6 +2437,7 @@ impl PipelineRunner {
         };
         let (job_environment, secret_values, ignored_variables, egress) = self
             .job_environment_with_event(
+                Some(job_id),
                 ci_job_token.as_deref(),
                 variables,
                 environment_id,
@@ -3393,6 +3394,7 @@ impl PipelineRunner {
         token_scopes: &str,
     ) -> Result<JobEnvironment> {
         self.job_environment_with_event(
+            None,
             ci_job_token,
             variables,
             environment_id,
@@ -3403,8 +3405,10 @@ impl PipelineRunner {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn job_environment_with_event(
         &self,
+        job_id: Option<i64>,
         ci_job_token: Option<&str>,
         variables: Option<&str>,
         environment_id: Option<i64>,
@@ -3415,7 +3419,7 @@ impl PipelineRunner {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing job environment")?;
-        let agent_credentials = self.agent_run_credentials(&pipeline).await?;
+        let agent_credentials = self.agent_run_credentials(&pipeline, job_id).await?;
         let ci_credentials = rg_core::ci::receives_ci_secrets(&pipeline.trigger_type);
         let mut env = std::collections::BTreeMap::new();
         let mut secret_values = Vec::new();
@@ -3567,6 +3571,7 @@ impl PipelineRunner {
     async fn agent_run_credentials(
         &self,
         pipeline: &rg_db::entities::pipeline::Model,
+        job_id: Option<i64>,
     ) -> Result<Option<rg_core::agent::job::JobCredentials>> {
         if pipeline.trigger_type != rg_core::ci::AGENT_RUN_EVENT {
             return Ok(None);
@@ -3599,7 +3604,21 @@ impl PipelineRunner {
                 anyhow::bail!("this agent run job was not started: {why}")
             }
             Some(Ok(credentials)) => {
-                rg_core::agent::job::store_token(&self.db, &credentials.token).await?;
+                if let Some(job_id) = job_id {
+                    let sealed_mask = rg_core::agent::job::seal_mask_snapshot(
+                        &credentials.masked,
+                        encryption_key,
+                    )?;
+                    rg_core::agent::job::store_token_with_mask(
+                        &self.db,
+                        job_id,
+                        &sealed_mask,
+                        &credentials.token,
+                    )
+                    .await?;
+                } else {
+                    rg_core::agent::job::store_token(&self.db, &credentials.token).await?;
+                }
                 Ok(Some(credentials))
             }
         }

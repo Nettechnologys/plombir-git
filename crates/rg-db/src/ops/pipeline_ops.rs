@@ -3895,6 +3895,25 @@ pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) ->
     assign_job_with_snapshot(db, &job, runner_id, None).await
 }
 
+/// Store the sealed secret mask snapshot of `job_id`, for a runner that starts
+/// the job locally without going through [`assign_job_with_mask_snapshot`].
+pub async fn set_job_mask_snapshot(
+    db: &impl ConnectionTrait,
+    job_id: i64,
+    encrypted_snapshot: &str,
+) -> Result<()> {
+    pipeline_job::Entity::update_many()
+        .col_expr(
+            pipeline_job::Column::MaskSecretsEncrypted,
+            Expr::value(Some(encrypted_snapshot.to_string())),
+        )
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .exec(db)
+        .await
+        .context("db: store sealed job mask snapshot")?;
+    Ok(())
+}
+
 /// Claim a job and persist its sealed log mask in the same conditional write.
 /// The runner must never receive secret values without the matching durable
 /// snapshot; a refused claim stores neither ownership nor the snapshot.

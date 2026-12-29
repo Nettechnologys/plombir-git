@@ -28,6 +28,7 @@ mod agent_profile_tests;
 mod agent_run_ci_gate_tests;
 mod agent_run_launch_tests;
 mod agent_run_token_tests;
+mod agent_text_masking_tests;
 mod archive_lfs_tests;
 mod archive_substitution_tests;
 mod cargo_live_client_tests;

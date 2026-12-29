@@ -368,6 +368,64 @@ pub fn hand_out(token: PreparedToken) -> Box<rg_db::ops::pipeline_ops::HandOutFn
     })
 }
 
+/// Seal a job's secret mask values into the ciphertext stored in
+/// `pipeline_jobs.mask_secrets_encrypted`.
+pub fn seal_mask_snapshot(secrets: &[String], encryption_key: &str) -> Result<String> {
+    let values = serde_json::to_string(secrets).context("serialize job secret mask snapshot")?;
+    let key = crate::auth::encryption::derive_key(encryption_key);
+    crate::auth::encryption::encrypt(&values, &key).context("encrypt job secret mask snapshot")
+}
+
+/// Open a sealed `pipeline_jobs.mask_secrets_encrypted` snapshot back into the
+/// secret values that were issued to the job.
+pub fn open_mask_snapshot(sealed: &str, encryption_key: &str) -> Result<Vec<String>> {
+    let key = crate::auth::encryption::derive_key(encryption_key);
+    let values = crate::auth::encryption::decrypt(sealed, &key)
+        .context("decrypt job secret mask snapshot")?;
+    serde_json::from_str(&values).context("parse job secret mask snapshot")
+}
+
+/// [`store_token_in`] in a transaction of its own, together with the job's
+/// sealed secret mask snapshot (`pipeline_jobs.mask_secrets_encrypted`), for
+/// the embedded runner.
+pub async fn store_token_with_mask(
+    db: &DatabaseConnection,
+    job_id: i64,
+    encrypted_snapshot: &str,
+    token: &PreparedToken,
+) -> Result<()> {
+    use sea_orm::TransactionTrait;
+    rg_db::contention::retry_transaction("store an agent run token and mask snapshot", || async {
+        let txn = db
+            .begin()
+            .await
+            .context("db: begin storing a run token and mask snapshot")?;
+        let outcome: Result<()> = async {
+            store_token_in(&txn, token).await?;
+            rg_db::ops::pipeline_ops::set_job_mask_snapshot(&txn, job_id, encrypted_snapshot)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => txn
+                .commit()
+                .await
+                .context("db: commit the run token and mask snapshot"),
+            Err(error) => {
+                if let Err(rollback) = txn.rollback().await {
+                    tracing::warn!(
+                        error = %format!("{rollback:#}"),
+                        "a run token write could not be rolled back"
+                    );
+                }
+                Err(error)
+            }
+        }
+    })
+    .await
+}
+
 /// [`store_token_in`] in a transaction of its own, for the embedded runner,
 /// which hands its job to nobody but itself.
 pub async fn store_token(db: &DatabaseConnection, token: &PreparedToken) -> Result<()> {

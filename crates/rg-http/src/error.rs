@@ -157,6 +157,10 @@ pub enum AppError {
     /// was too slow.
     #[error("{0}")]
     Timeout(String),
+    /// 500 — the server could not read or decrypt the secret mask for an agent
+    /// run, so the write was refused rather than published unmasked.
+    #[error("{0}")]
+    AgentMaskUnavailable(String),
     #[error("{0}")]
     InternalError(String),
 }
@@ -182,6 +186,7 @@ impl AppError {
             Self::TryAgain(_) => "TRY_AGAIN",
             Self::Busy(_) => "SERVER_BUSY",
             Self::Timeout(_) => "GIT_TIMEOUT",
+            Self::AgentMaskUnavailable(_) => "AGENT_MASK_UNAVAILABLE",
             Self::InternalError(_) => "INTERNAL_ERROR",
         }
     }
@@ -208,7 +213,9 @@ impl AppError {
             | Self::TryAgain(_)
             | Self::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::AgentMaskUnavailable(_) | Self::InternalError(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 }
@@ -233,6 +240,12 @@ impl IntoResponse for AppError {
         // H-05: internal detail (DB errors, git command lines) must never
         // reach the client — log it for operators, return a generic message.
         let sanitized_message = match &self {
+            Self::AgentMaskUnavailable(msg) => {
+                tracing::error!(error = %msg, "Agent secret mask unavailable; refused text write");
+                "the server could not read the agent run's secret mask, so the text was not \
+                 published"
+                    .to_string()
+            }
             Self::InternalError(msg) => {
                 tracing::error!(error = %msg, "Internal server error returned to client");
                 "Internal server error".to_string()
@@ -442,6 +455,13 @@ impl From<anyhow::Error> for AppError {
         // What a runner sends for a job whose log is not kept any more.
         if let Some(refusal) = e.downcast_ref::<rg_db::ops::pipeline_ops::LogIsDeleted>() {
             return Self::Conflict(refusal.to_string());
+        }
+        // Fail-closed secret masking for an agent run's text writes: log the
+        // full cause for operators, answer with a clear static message.
+        if e.downcast_ref::<rg_core::agent::mask::SecretMaskUnavailable>()
+            .is_some()
+        {
+            return Self::AgentMaskUnavailable(format!("{e:#}"));
         }
 
         // Many `rg_db::ops` helpers return `anyhow::Result`, wrapping the

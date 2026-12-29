@@ -237,6 +237,9 @@ pub(crate) struct RouteTable {
     /// What the requests that change something run on, for a table whose
     /// clients may leave before the answer. See [`crate::carried_out`].
     carried_out_on: Option<rg_core::task_tracker::TaskTracker>,
+    /// Application state for central secret masking on agent-run text writes
+    /// ([`crate::agent_mask`]).
+    mask_state: Option<AppState>,
 }
 
 /// Applied to a route's `MethodRouter` before it is registered — the per-route
@@ -421,7 +424,15 @@ impl RouteTable {
             router: Router::new(),
             facts: Vec::new(),
             carried_out_on: None,
+            mask_state: None,
         }
+    }
+
+    /// Mask agent-run secrets in text-publishing routes registered on this
+    /// table ([`crate::agent_mask`]).
+    pub(crate) fn masking_agent_text(mut self, state: &AppState) -> Self {
+        self.mask_state = Some(state.clone());
+        self
     }
 
     /// Carry out every request to a route added from here on that may change
@@ -458,6 +469,23 @@ impl RouteTable {
         handler: &'static str,
     ) -> Self {
         let full_path = format!("{}{}", self.prefix, path);
+        // Mask agent-run secrets in JSON text fields before the handler runs,
+        // inside `agent_scope::enforce` so out-of-scope requests are refused
+        // before touching the database or request body (card_048494b497e6).
+        let method_router = match (
+            &self.mask_state,
+            crate::agent_mask::masked_fields(method, &full_path),
+        ) {
+            (Some(state), Some(fields)) => {
+                let state = state.clone();
+                method_router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        crate::agent_mask::mask_request(state.clone(), fields, req, next)
+                    },
+                ))
+            }
+            _ => method_router,
+        };
         // Every route answers to a narrowed token's repository confinement,
         // judged from the level declared right here — so a route cannot be
         // added without it, and a handler cannot forget it
