@@ -274,7 +274,7 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
         match backend {
             DatabaseBackend::Sqlite => "EXPLAIN QUERY PLAN ",
             DatabaseBackend::Postgres => "EXPLAIN ",
-            DatabaseBackend::MySql => "EXPLAIN FORMAT=TRADITIONAL ",
+            DatabaseBackend::MySql => "EXPLAIN FORMAT=JSON ",
         },
     );
     let rows = if backend == DatabaseBackend::Postgres {
@@ -290,15 +290,30 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
     };
     let index = "idx_ci_cache_entries_prefix_lookup";
     if backend == DatabaseBackend::MySql {
+        // A prepared EXPLAIN need not expose the column labels of the
+        // traditional result set. Both MySQL variants expose the range
+        // and key length in a single JSON document.
+        fn table(v: &serde_json::Value) -> Option<&serde_json::Value> {
+            if v.get("table_name").is_some() {
+                return Some(v);
+            }
+            match v {
+                serde_json::Value::Object(o) => o.values().find_map(table),
+                serde_json::Value::Array(a) => a.iter().find_map(table),
+                _ => None,
+            }
+        }
         let row = rows.first().unwrap();
-        let col = |name: &str| {
-            row.try_get::<String>("", name).unwrap_or_else(|_| {
-                String::from_utf8(row.try_get::<Vec<u8>>("", name).unwrap()).unwrap()
-            })
-        };
-        let access = col("type");
-        let used = col("key");
-        let length = col("key_len");
+        let raw = row.try_get_by_index::<String>(0).unwrap_or_else(|_| {
+            String::from_utf8(row.try_get_by_index::<Vec<u8>>(0).unwrap()).unwrap()
+        });
+        let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let scan = table(&plan).unwrap_or_else(|| panic!("{raw}"));
+        let access = &scan["access_type"];
+        let used = &scan["key"];
+        let length = scan["key_length"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{raw}"));
         eprintln!("{backend:?} type={access} key={used} key_len={length}");
         assert_eq!(access, "range");
         assert_eq!(used, index);
