@@ -34,8 +34,8 @@ use indexmap::IndexMap;
 
 use crate::config::{
     ActionExpression, ActionJobTemplates, ActionPlace, ActionTemplate, ActionTemplatePart,
-    ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction, JobConfig,
-    VariantAction,
+    ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction,
+    DownloadActionSpec, JobConfig, UploadActionOptions, VariantAction,
 };
 
 /// A parsed Gitea Actions workflow file.
@@ -2066,15 +2066,22 @@ const CHECKOUT_INPUTS: &[&str] = &["fetch-depth"];
 const CACHE_INPUTS: &[&str] = &["path", "key"];
 
 /// The `with:` inputs `actions/upload-artifact` is translated from.
+const UPLOAD_ARTIFACT_INPUTS: &[&str] = &[
+    "name",
+    "path",
+    "if-no-files-found",
+    "retention-days",
+    "overwrite",
+    "include-hidden-files",
+    "compression-level",
+];
+
+/// The `with:` inputs `actions/download-artifact` is translated from.
 ///
-/// `build_job_script` reads these two into an [`ArtifactsConfig`]. The rest
-/// change behaviour Plombir Git's artifact store does not implement —
-/// `retention-days` overrides a policy the repository owns, `overwrite`,
-/// `if-no-files-found` and `include-hidden-files` decide what an empty or
-/// partial match means, `compression-level` picks an archive format that is
-/// not the `tar` this engine writes — so accepting them would report the
-/// opposite of what the workflow asked for.
-const UPLOAD_ARTIFACT_INPUTS: &[&str] = &["name", "path"];
+/// Cross-run and GitHub-API inputs (`run-id`, `github-token`, `repository`,
+/// `artifact-ids`) are deliberately refused by name: downloads stay strictly
+/// inside the current pipeline without a GitHub token.
+const DOWNLOAD_ARTIFACT_INPUTS: &[&str] = &["name", "pattern", "path", "merge-multiple"];
 
 /// The name `actions/upload-artifact` publishes under without a `name:`, as on
 /// GitHub.
@@ -2082,7 +2089,7 @@ const DEFAULT_ARTIFACT_NAME: &str = "artifact";
 
 /// The `uses:` values this engine implements natively.
 ///
-/// A constant rather than two literals inside the filter below, because the
+/// A constant rather than literals inside the filter below, because the
 /// list is half of what `docs/gitea-actions.md` promises an author: the page is
 /// held to it by `every_boundary_the_engine_enforces_is_named_in_the_documentation`,
 /// so an action gained or lost cannot leave the page behind.
@@ -2090,6 +2097,7 @@ const SUPPORTED_ACTIONS: &[&str] = &[
     "actions/checkout@",
     "actions/cache@",
     "actions/upload-artifact@",
+    "actions/download-artifact@",
 ];
 
 /// Whether `uses` is one of the [`SUPPORTED_ACTIONS`] this engine implements
@@ -2112,8 +2120,10 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
         CHECKOUT_INPUTS
     } else if uses.starts_with("actions/cache@") {
         CACHE_INPUTS
-    } else if uses.starts_with("actions/upload-artifact@") {
+    } else if is_upload(uses) {
         UPLOAD_ARTIFACT_INPUTS
+    } else if is_download(uses) {
+        DOWNLOAD_ARTIFACT_INPUTS
     } else {
         // Any other action is already refused whole, inputs and all.
         return Vec::new();
@@ -2133,6 +2143,172 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
         .collect::<Vec<_>>();
     unknown.sort();
     unknown
+}
+
+/// Strip a leading `${{ github.workspace }}` (or `${{ github['workspace'] }}`)
+/// from a `path:` line of `actions/upload-artifact` or `actions/download-artifact`.
+/// Preserves a leading `!` negation marker.
+fn strip_github_workspace_prefix(line: &str) -> String {
+    let trimmed = line.trim();
+    let (negated, body) = match trimmed.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let Some(after_open) = body.strip_prefix("${{") else {
+        return trimmed.to_owned();
+    };
+    let Some(close) = end_of_expression(after_open) else {
+        return trimmed.to_owned();
+    };
+    let expr = after_open[..close].trim();
+    let is_workspace = expr.eq_ignore_ascii_case("github.workspace")
+        || expr.eq_ignore_ascii_case("github['workspace']")
+        || expr.eq_ignore_ascii_case("github[\"workspace\"]");
+    if !is_workspace {
+        return trimmed.to_owned();
+    }
+    let rest = &after_open[close + 2..];
+    let normalized = if rest.is_empty() {
+        "."
+    } else if let Some(after_slash) = rest.strip_prefix('/') {
+        let after_slashes = after_slash.trim_start_matches('/');
+        if after_slashes.is_empty() {
+            "."
+        } else {
+            after_slashes
+        }
+    } else {
+        return trimmed.to_owned();
+    };
+    if negated {
+        format!("!{normalized}")
+    } else {
+        normalized.to_owned()
+    }
+}
+
+fn parse_if_no_files_found(
+    value: &str,
+) -> std::result::Result<rg_process::ci_steps::IfNoFilesFound, String> {
+    match value.trim() {
+        "warn" => Ok(rg_process::ci_steps::IfNoFilesFound::Warn),
+        "error" => Ok(rg_process::ci_steps::IfNoFilesFound::Error),
+        "ignore" => Ok(rg_process::ci_steps::IfNoFilesFound::Ignore),
+        other => Err(format!(
+            "input 'if-no-files-found' must be 'warn', 'error' or 'ignore', got `{other}`"
+        )),
+    }
+}
+
+fn parse_retention_days(value: &str) -> std::result::Result<u32, String> {
+    match value.trim().parse::<u32>() {
+        Ok(days) if (1..=90).contains(&days) => Ok(days),
+        _ => Err(format!(
+            "input 'retention-days' must be a whole number from 1 to 90, got `{}`",
+            value.trim()
+        )),
+    }
+}
+
+fn parse_bool_action_input(input: &str, value: &str) -> std::result::Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "input '{input}' must be 'true' or 'false', got `{other}`"
+        )),
+    }
+}
+
+fn parse_compression_level(value: &str) -> std::result::Result<u8, String> {
+    match value.trim().parse::<u8>() {
+        Ok(level) if level <= 9 => Ok(level),
+        _ => Err(format!(
+            "input 'compression-level' must be a whole number from 0 to 9, got `{}`",
+            value.trim()
+        )),
+    }
+}
+
+fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> Vec<String> {
+    let Some(uses) = step.uses.as_deref() else {
+        return Vec::new();
+    };
+    let prefix = format!("{job_name}: step {} {uses}", index + 1);
+    let mut errors = Vec::new();
+    if is_upload(uses) {
+        if let Some(value) = step.with.get("if-no-files-found") {
+            if let Err(err) = parse_if_no_files_found(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("retention-days") {
+            if let Err(err) = parse_retention_days(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("overwrite") {
+            if let Err(err) = parse_bool_action_input("overwrite", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("include-hidden-files") {
+            if let Err(err) = parse_bool_action_input("include-hidden-files", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("compression-level") {
+            if let Err(err) = parse_compression_level(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+    } else if is_download(uses) {
+        if let Some(value) = step.with.get("merge-multiple") {
+            if let Err(err) = parse_bool_action_input("merge-multiple", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        let name = step
+            .with
+            .get("name")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        let pattern = step
+            .with
+            .get("pattern")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if name.is_some() && pattern.is_some() {
+            errors.push(format!(
+                "{prefix} inputs 'name' and 'pattern' cannot be used together"
+            ));
+        }
+        if let Some(name) = name.filter(|v| !v.contains("${{")) {
+            if let Err(err) = rg_process::kept_files::check_actions_artifact_name(name) {
+                errors.push(format!("{prefix} input 'name': {err}"));
+            }
+        }
+        if let Some(pattern) = pattern.filter(|v| !v.contains("${{")) {
+            if let Err(err) = rg_process::kept_paths::check_artifact_pattern(pattern) {
+                errors.push(format!("{prefix} input 'pattern': {err}"));
+            }
+        }
+        if let Some(path) = step.with.get("path") {
+            let normalized = strip_github_workspace_prefix(path);
+            if !normalized.contains("${{") {
+                let wanted = rg_process::artifact_files::Wanted {
+                    name: None,
+                    pattern: None,
+                    path: normalized,
+                    merge: false,
+                };
+                if let Err(err) = wanted.check() {
+                    errors.push(format!("{prefix} input 'path': {err}"));
+                }
+            }
+        }
+    }
+    errors
 }
 
 const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
@@ -3238,15 +3414,18 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
         for (index, step) in job.steps.iter().enumerate() {
             let uses = step.uses.as_deref().unwrap_or_default();
             // The `with:` inputs that are job fields rather than shell text:
-            // an artifact's name and paths, and a cache's paths (its key is
+            // an artifact's name/pattern/paths, and a cache's paths (its key is
             // expanded by the runners and checked with the `run:` text).
-            let inputs: &[&str] = if uses.starts_with("actions/upload-artifact@") {
+            let inputs: &[&str] = if is_upload(uses) {
                 &["name", "path"]
-            } else if uses.starts_with("actions/cache@") {
+            } else if is_download(uses) {
+                &["name", "pattern", "path"]
+            } else if is_cache(uses) {
                 &["path"]
             } else {
                 &[]
             };
+            let allows_workspace = is_upload(uses) || is_download(uses);
             for input in inputs {
                 let Some(value) = step.with.get(*input) else {
                     continue;
@@ -3255,7 +3434,12 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
                 // (`JobEnv::in_text`); every other name is the template's.
                 let site = format!("{job_name}: step {} with.{input}", index + 1);
                 for line in value.lines() {
-                    if let Some(template) = compile_action_template(line) {
+                    let normalized = if allows_workspace && *input == "path" {
+                        strip_github_workspace_prefix(line)
+                    } else {
+                        line.to_owned()
+                    };
+                    if let Some(template) = compile_action_template(&normalized) {
                         step_fields.extend(
                             template
                                 .unsupported_expressions()
@@ -4236,28 +4420,11 @@ impl GiteaWorkflow {
         // ran green against a tree that had neither. Same for `actions/cache`,
         // where only `path` and `key` are read.
         unsupported.extend(self.jobs.iter().flat_map(|(job_name, job)| {
-            job.steps
-                .iter()
-                .enumerate()
-                .flat_map(move |(index, step)| unsupported_action_inputs(job_name, index, step))
-        }));
-        // A job publishes one artifact, so a second `actions/upload-artifact`
-        // step in the same job is refused by name rather than resolved. The
-        // translation keeps the last one it reads, and the workflow shows two
-        // uploads where only one archive would ever exist — the same silent
-        // last-wins the duplicate `stages:` entry is refused for.
-        unsupported.extend(self.jobs.iter().filter_map(|(job_name, job)| {
-            let uploads = job
-                .steps
-                .iter()
-                .filter(|step| {
-                    step.uses
-                        .as_deref()
-                        .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
-                })
-                .count();
-            (uploads > 1)
-                .then(|| format!("{job_name}: {uploads} actions/upload-artifact steps in one job"))
+            job.steps.iter().enumerate().flat_map(move |(index, step)| {
+                unsupported_action_inputs(job_name, index, step)
+                    .into_iter()
+                    .chain(validate_artifact_action_inputs(job_name, index, step))
+            })
         }));
         unsupported.extend(unsupported_service_declarations(self));
         unsupported.extend(uses_of_a_reserved_mark(self));
@@ -4875,6 +5042,77 @@ impl GiteaWorkflow {
             taken.map_or_else(|_| BTreeSet::new(), |()| job_level_secrets.clone())
         };
 
+        // Whether this job needs runner protocol 11 (`BuiltIn::Upload` / `BuiltIn::Download`)
+        // instead of the legacy single post-job `pipeline_jobs.artifacts` / `BuiltIn::Artifact`.
+        let upload_count = job
+            .steps
+            .iter()
+            .filter(|step| step.uses.as_deref().is_some_and(is_upload))
+            .count();
+        let has_download = job
+            .steps
+            .iter()
+            .any(|step| step.uses.as_deref().is_some_and(is_download));
+        let upload_id_is_read = |id: &str| {
+            let needle = format!("steps.{id}.outputs.artifact-id");
+            let matches_text = |text: &str| {
+                text.to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase())
+            };
+            job.outputs.values().any(|v| matches_text(v))
+                || job.steps.iter().any(|s| {
+                    s.run.as_deref().is_some_and(matches_text)
+                        || s.condition.as_deref().is_some_and(matches_text)
+                        || s.env.values().any(|v| matches_text(v))
+                        || s.working_directory.as_deref().is_some_and(matches_text)
+                        || s.with.values().any(|v| matches_text(v))
+                })
+        };
+        let upload_needs_protocol_11 = |step: &GiteaStep| {
+            let if_no_files = step
+                .with
+                .get("if-no-files-found")
+                .and_then(|v| parse_if_no_files_found(v).ok())
+                .unwrap_or_default();
+            let retention = step
+                .with
+                .get("retention-days")
+                .and_then(|v| parse_retention_days(v).ok());
+            let overwrite = step
+                .with
+                .get("overwrite")
+                .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                .unwrap_or(false);
+            let include_hidden = step
+                .with
+                .get("include-hidden-files")
+                .and_then(|v| parse_bool_action_input("include-hidden-files", v).ok())
+                .unwrap_or(true);
+            let runs_after_fail = step
+                .condition
+                .as_deref()
+                .is_some_and(crate::condition::runs_after_failure);
+            let reads_artifact_id = step.id.as_deref().is_some_and(&upload_id_is_read);
+            let non_legacy_name = step.with.get("name").is_some_and(|raw| {
+                let text = env.in_text(raw, &step.env);
+                !text.contains("${{") && !rg_process::kept_files::is_legacy_artifact_name(&text)
+            });
+            if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
+                || retention.is_some()
+                || overwrite
+                || !include_hidden
+                || runs_after_fail
+                || reads_artifact_id
+                || non_legacy_name
+        };
+        let use_protocol_11_artifacts = has_download
+            || upload_count > 1
+            || job
+                .steps
+                .iter()
+                .filter(|step| step.uses.as_deref().is_some_and(is_upload))
+                .any(upload_needs_protocol_11);
+
         // Process steps
         let mut has_checkout = false;
         let default_working_directory = job
@@ -4934,7 +5172,11 @@ impl GiteaWorkflow {
             });
             // A built-in action that the runner decides, or fills in, or each
             // variant.
-            let waits = step.uses.is_some() && env.waits_for_the_steps(step, &steps);
+            let is_p11_artifact = step.uses.as_deref().is_some_and(|uses| {
+                is_download(uses) || (use_protocol_11_artifacts && is_upload(uses))
+            });
+            let waits =
+                is_p11_artifact || (step.uses.is_some() && env.waits_for_the_steps(step, &steps));
             let at_run_time = waits || env.reads_what_a_step_may_write(step, &steps);
             let place = ActionPlace {
                 after: steps.len(),
@@ -5015,25 +5257,9 @@ impl GiteaWorkflow {
                     }
                     continue;
                 }
-                if uses.starts_with("actions/upload-artifact@") {
-                    // One artifact per job, because one job publishes one
-                    // archive: a second step would otherwise replace the first
-                    // silently, and the workflow would show two uploads where
-                    // only the last one exists. The last-wins reading is
-                    // refused by name in `validate_supported_actions`.
+                if is_upload(uses) {
                     if let Some(path) = step.with.get("path") {
-                        // Only `env.*` is read here, as text: the name and the
-                        // paths are job fields, rendered per matrix variant
-                        // when the graph is written (`ActionJobTemplates::
-                        // artifact_name` / `artifact_paths`), and never reach
-                        // a shell that would expand the `${MATRIX_OS}`
-                        // `JobEnv::substitute` defers an expression to.
-                        //
-                        // Without a name it is GitHub's `artifact`. The native
-                        // default — the job's name — is `<file>/<job>` here,
-                        // which no artifact name may spell, so every unnamed
-                        // upload used to be refused.
-                        let paths = action_field_lines(path, env, &step.env);
+                        let paths = artifact_path_lines(path, env, &step.env);
                         let name = step.with.get("name").map_or_else(
                             || DEFAULT_ARTIFACT_NAME.to_owned(),
                             |name| env.in_text(name, &step.env),
@@ -5042,7 +5268,42 @@ impl GiteaWorkflow {
                             name: Some(name),
                             paths,
                         };
-                        if let Some(action) = of_a_variant {
+                        if use_protocol_11_artifacts {
+                            let upload_opts = UploadActionOptions {
+                                if_no_files_found: step
+                                    .with
+                                    .get("if-no-files-found")
+                                    .and_then(|v| parse_if_no_files_found(v).ok())
+                                    .unwrap_or_default(),
+                                retention_days: step
+                                    .with
+                                    .get("retention-days")
+                                    .and_then(|v| parse_retention_days(v).ok()),
+                                overwrite: step
+                                    .with
+                                    .get("overwrite")
+                                    .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                                    .unwrap_or(false),
+                                include_hidden_files: step
+                                    .with
+                                    .get("include-hidden-files")
+                                    .and_then(|v| {
+                                        parse_bool_action_input("include-hidden-files", v).ok()
+                                    })
+                                    .unwrap_or(true),
+                            };
+                            if let Some(action) = of_a_variant {
+                                let (published, artifact_name, artifact_paths) =
+                                    split_artifacts(published);
+                                variant_actions.push(VariantAction {
+                                    artifacts: Some(published),
+                                    artifact_name,
+                                    artifact_paths,
+                                    upload: Some(upload_opts),
+                                    ..action
+                                });
+                            }
+                        } else if let Some(action) = of_a_variant {
                             let (published, artifact_name, artifact_paths) =
                                 split_artifacts(published);
                             variant_actions.push(VariantAction {
@@ -5058,6 +5319,16 @@ impl GiteaWorkflow {
                         script.push(
                             "echo \"actions/upload-artifact requires 'path'\" >&2; exit 78".into(),
                         );
+                    }
+                    continue;
+                }
+                if is_download(uses) {
+                    if let Some(action) = of_a_variant {
+                        let download = env.download_action_spec(step);
+                        variant_actions.push(VariantAction {
+                            download: Some(download),
+                            ..action
+                        });
                     }
                     continue;
                 }
@@ -6610,7 +6881,7 @@ fn reads_the_matrix(condition: &str) -> bool {
 fn answered_for_each_variant(step: &GiteaStep) -> bool {
     step.uses
         .as_deref()
-        .is_some_and(|uses| is_cache(uses) || uses.starts_with("actions/upload-artifact@"))
+        .is_some_and(|uses| is_cache(uses) || is_upload(uses) || is_download(uses))
 }
 
 /// The `if:` of a step with every `matrix.<name>` in it written as the value
@@ -6659,7 +6930,11 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
         ));
     }
     let after_a_failure = crate::condition::runs_after_failure(condition);
-    (step.uses.is_some() && after_a_failure).then(|| {
+    let runs_in_sequence = step
+        .uses
+        .as_deref()
+        .is_some_and(|uses| is_upload(uses) || is_download(uses));
+    (step.uses.is_some() && !runs_in_sequence && after_a_failure).then(|| {
         format!(
             "step {} if: {condition} — a natively implemented action runs once, after a job that \
              succeeded, so it cannot run after a failure",
@@ -7045,12 +7320,12 @@ impl GiteaWorkflow {
                 }
             }
             for step in &job.steps {
-                if step
-                    .uses
-                    .as_deref()
-                    .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
-                {
+                if step.uses.as_deref().is_some_and(is_upload) {
                     for field in ["name", "path"] {
+                        note(field, step.with.get(field).map_or("", String::as_str));
+                    }
+                } else if step.uses.as_deref().is_some_and(is_download) {
+                    for field in ["name", "pattern", "path"] {
                         note(field, step.with.get(field).map_or("", String::as_str));
                     }
                 }
@@ -8299,7 +8574,7 @@ impl<'a> JobEnv<'a> {
             })
         };
         let condition = step.condition.as_deref().unwrap_or_default();
-        let fields = ["key", "name", "path"]
+        let fields = ["key", "name", "pattern", "path"]
             .into_iter()
             .filter_map(|field| step.with.get(field));
         let reads_one = names_in_condition(condition)
@@ -8368,6 +8643,29 @@ impl<'a> JobEnv<'a> {
             Some(written(text, Some(&step.env), opened))
         };
         let cache = step.uses.as_deref().is_some_and(is_cache);
+        let upload = step.uses.as_deref().is_some_and(is_upload);
+        let download = step.uses.as_deref().is_some_and(is_download);
+        let paths = if download {
+            Vec::new()
+        } else {
+            let raw_path = step
+                .with
+                .get("path")
+                .map(String::as_str)
+                .unwrap_or_default();
+            raw_path
+                .lines()
+                .map(|line| {
+                    let line = if upload {
+                        strip_github_workspace_prefix(line)
+                    } else {
+                        line.trim().to_owned()
+                    };
+                    written(&line, Some(&step.env), true)
+                })
+                .filter(|path| !path.is_empty())
+                .collect()
+        };
         AtRunTime {
             env: step
                 .env
@@ -8376,17 +8674,74 @@ impl<'a> JobEnv<'a> {
                 .collect(),
             name: if cache {
                 field("key", false).unwrap_or_default()
+            } else if download {
+                String::new()
             } else {
                 field("name", true).unwrap_or_else(|| DEFAULT_ARTIFACT_NAME.to_owned())
             },
-            paths: field("path", true)
-                .unwrap_or_default()
-                .lines()
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            paths,
             answered_before,
+        }
+    }
+
+    /// Encode `actions/download-artifact` inputs for the runner, preserving
+    /// `${{ env.* }}` and converting matrix/github/inputs into placeholders.
+    fn download_action_spec(&self, step: &GiteaStep) -> DownloadActionSpec {
+        let written = |text: &str| {
+            let read = step
+                .env
+                .values()
+                .map(String::as_str)
+                .chain([text])
+                .flat_map(workflow_expressions)
+                .filter_map(|name| Some(context_member(&name, "env")?.to_owned()))
+                .collect();
+            let unread = JobEnv {
+                inputs: &read,
+                values: HashMap::new(),
+                secrets: Default::default(),
+                budget: self.budget.clone(),
+            };
+            unread
+                .parts(text, Some(&step.env), true)
+                .into_iter()
+                .map(|part| match part {
+                    TextPart::Text(text) => rg_process::ci_steps::seal_placeholders(&text),
+                    TextPart::Expression(key) if context_member(&key, "env").is_some() => {
+                        format!("${{{{ {key} }}}}")
+                    }
+                    expression => references(&[expression], &self.secrets),
+                })
+                .collect::<String>()
+        };
+        let name = step
+            .with
+            .get("name")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(written);
+        let pattern = step
+            .with
+            .get("pattern")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(written);
+        let path = step
+            .with
+            .get("path")
+            .map(|v| strip_github_workspace_prefix(v))
+            .map(|v| written(&v))
+            .unwrap_or_else(|| ".".to_owned());
+        let merge = step
+            .with
+            .get("merge-multiple")
+            .and_then(|v| parse_bool_action_input("merge-multiple", v).ok())
+            .unwrap_or(false);
+        DownloadActionSpec {
+            name,
+            pattern,
+            path,
+            merge,
         }
     }
 
@@ -8628,6 +8983,29 @@ pub(crate) fn reads_variables(shell: Option<&str>) -> bool {
 
 fn is_cache(uses: &str) -> bool {
     uses.starts_with("actions/cache@")
+}
+
+fn is_upload(uses: &str) -> bool {
+    uses.starts_with("actions/upload-artifact@")
+}
+
+fn is_download(uses: &str) -> bool {
+    uses.starts_with("actions/download-artifact@")
+}
+
+/// The `path:` lines of `actions/upload-artifact`, normalizing any leading
+/// `${{ github.workspace }}` prefix and reading `env.*` as text.
+fn artifact_path_lines(
+    input: &str,
+    env: &JobEnv<'_>,
+    step_env: &HashMap<String, String>,
+) -> Vec<String> {
+    input
+        .lines()
+        .map(strip_github_workspace_prefix)
+        .filter(|path| !path.is_empty())
+        .map(|path| env.in_text(&path, step_env))
+        .collect()
 }
 
 /// The `path:` lines of `actions/cache` / `actions/upload-artifact`, one path
@@ -12565,6 +12943,136 @@ mod schedule_tests {
             !script.contains("echo never"),
             "the step whose condition names another entry must not run: {script}"
         );
+    }
+
+    #[test]
+    fn download_artifact_and_multiple_uploads_validate_and_reject_unsupported_inputs() {
+        // Starter-style python-publish workflow with push trigger, multiple uploads,
+        // github.workspace prefix, retention-days, overwrite, include-hidden-files,
+        // compression-level, and if: always() on upload.
+        let valid = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p dist target && echo whl > dist/pkg.whl && echo jar > target/app.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 5
+          compression-level: 6
+          overwrite: true
+          include-hidden-files: false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SARIF file
+          path: ${{ github.workspace }}/target/*.jar
+          if-no-files-found: ignore
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: ${{ github.workspace }}/dist
+      - run: ls -la dist
+  collect:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          path: all
+          merge-multiple: true
+"#;
+        let wf = GiteaWorkflow::parse(valid).unwrap();
+        wf.validate_supported_actions().unwrap();
+        let cfg = wf.to_ci_config(&test_context());
+        let build_actions = &cfg.jobs["build"]
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions;
+        assert_eq!(build_actions.len(), 2);
+        assert!(build_actions[0].upload.is_some());
+        assert_eq!(build_actions[0].upload.unwrap().retention_days, Some(5));
+        assert!(build_actions[0].upload.unwrap().overwrite);
+        assert!(!build_actions[0].upload.unwrap().include_hidden_files);
+        assert_eq!(
+            build_actions[1].at_run_time.as_ref().unwrap().paths,
+            vec!["target/*.jar".to_owned()]
+        );
+        let pub_actions = &cfg.jobs["publish"]
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions;
+        assert_eq!(pub_actions.len(), 1);
+        let dl = pub_actions[0].download.as_ref().unwrap();
+        assert_eq!(dl.name.as_deref(), Some("python-package-distributions"));
+        assert_eq!(dl.path, "dist");
+
+        // Refused inputs on download-artifact must name the input.
+        for (input, value) in [
+            ("run-id", "12345"),
+            ("github-token", "tok"),
+            ("repository", "other/repo"),
+            ("artifact-ids", "1,2"),
+        ] {
+            let yml = format!(
+                "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          {input}: {value}\n"
+            );
+            let err = GiteaWorkflow::parse(&yml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(input), "{input}: {err}");
+        }
+
+        // name + pattern together refused.
+        let both = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          name: a\n          pattern: 'a*'\n";
+        let err = GiteaWorkflow::parse(both)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("name") && err.contains("pattern"), "{err}");
+
+        // Out-of-range retention-days / compression-level / bad if-no-files-found / bad overwrite.
+        for (input, value) in [
+            ("retention-days", "0"),
+            ("retention-days", "91"),
+            ("if-no-files-found", "abort"),
+            ("overwrite", "maybe"),
+            ("include-hidden-files", "yes"),
+            ("compression-level", "10"),
+        ] {
+            let yml = format!(
+                "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: dist\n          {input}: {value}\n"
+            );
+            let err = GiteaWorkflow::parse(&yml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(input), "{input}={value}: {err}");
+        }
+
+        // github.workspace without slash prefix is refused.
+        let bad_ws = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: ${{ github.workspace }}extra\n";
+        let err = GiteaWorkflow::parse(bad_ws)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("github.workspace"), "{err}");
     }
 }
 
