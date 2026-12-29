@@ -2049,7 +2049,6 @@ mod issue_write_rights_tests {
         repo: rg_db::entities::repository::Model,
         collab: repo_collaborator::Model,
         bug_id: i64,
-        docs_id: i64,
         milestone_id: i64,
     }
 
@@ -2170,7 +2169,7 @@ mod issue_write_rights_tests {
             .await
             .unwrap()
             .id;
-            let docs_id = rg_db::ops::label_ops::create(
+            let _docs_id = rg_db::ops::label_ops::create(
                 &db,
                 label::ActiveModel {
                     id: sea_orm::NotSet,
@@ -2209,7 +2208,6 @@ mod issue_write_rights_tests {
                 repo,
                 collab,
                 bug_id,
-                docs_id,
                 milestone_id,
             }
         }
@@ -2307,11 +2305,16 @@ mod issue_write_rights_tests {
         let repo = f.repo.clone();
         let collab_id = f.collab.id;
         let number = writer_issue.number;
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let revoke_hook: IssueTestHook = Arc::new(move || {
             let db = db.clone();
             let owner_name = owner_name.clone();
             let repo = repo.clone();
+            let once = Arc::clone(&once);
             Box::pin(async move {
+                if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 crate::left_access::lower_permission(
                     &db,
                     owner_id,
@@ -2617,11 +2620,16 @@ mod issue_write_rights_tests {
         let owner_name = f.owner.username.clone();
         let repo = f.repo.clone();
         let collab_id = f.collab.id;
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let revoke_hook: IssueTestHook = Arc::new(move || {
             let db = db.clone();
             let owner_name = owner_name.clone();
             let repo = repo.clone();
+            let once = Arc::clone(&once);
             Box::pin(async move {
+                if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 crate::left_access::lower_permission(
                     &db,
                     owner_id,
