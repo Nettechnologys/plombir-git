@@ -2265,8 +2265,8 @@ mod tests {
     #[test]
     fn ai_list_filters_reject_non_integer_milestone_id_and_keep_null_unfiltered() {
         for (tool, expected_path) in [
-            ("ai_list_issues", "/ai/repos/alice/app/issues"),
-            ("ai_list_prs", "/ai/repos/alice/app/prs"),
+            ("ai_list_issues", "/api/v1/ai/repos/alice/app/issues"),
+            ("ai_list_prs", "/api/v1/ai/repos/alice/app/prs"),
         ] {
             // Absent and null leave milestone_id out of the query.
             for args in [
@@ -2379,7 +2379,7 @@ mod tests {
         let (answer, sent) =
             call_recorded("search", serde_json::json!({ "q": "bug", "type": null }));
         assert!(!answer.starts_with("Error:"), "{answer}");
-        assert_eq!(sent, vec![("GET".into(), "/search?q=bug".into())]);
+        assert_eq!(sent, vec![("GET".into(), "/api/v1/search?q=bug".into())]);
 
         // Explicit empty string for `state` / `type` is forwarded so the server rejects it.
         let (answer, sent) = call_recorded(
@@ -2389,11 +2389,17 @@ mod tests {
         assert!(!answer.starts_with("Error:"), "{answer}");
         assert_eq!(
             sent,
-            vec![("GET".into(), "/ai/repos/alice/app/issues?state=".into())]
+            vec![(
+                "GET".into(),
+                "/api/v1/ai/repos/alice/app/issues?state=".into()
+            )]
         );
 
         let (answer, sent) = call_recorded("search", serde_json::json!({ "q": "bug", "type": "" }));
         assert!(!answer.starts_with("Error:"), "{answer}");
-        assert_eq!(sent, vec![("GET".into(), "/search?q=bug&type=".into())]);
+        assert_eq!(
+            sent,
+            vec![("GET".into(), "/api/v1/search?q=bug&type=".into())]
+        );
     }
 }

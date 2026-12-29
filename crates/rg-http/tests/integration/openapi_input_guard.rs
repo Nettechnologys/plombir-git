@@ -97,7 +97,14 @@ async fn handler_inputs_reach_the_published_openapi_document() {
             // both have to stay published: `labels` is the legacy comma-split
             // string, `label` the repeated key that is the only way to name a
             // label whose own name contains a comma (card_84d081b18275).
-            &["label", "labels", "page", "per_page", "state"][..],
+            &[
+                "label",
+                "labels",
+                "milestone_id",
+                "page",
+                "per_page",
+                "state",
+            ][..],
         ),
         ("get", "/repos/{owner}/{name}/milestones", &["state"][..]),
         // The one thing that tells two builds of a gem apart when their written
@@ -167,7 +174,7 @@ async fn handler_inputs_reach_the_published_openapi_document() {
         (
             "get",
             "/repos/{owner}/{name}/pulls",
-            &["page", "per_page", "state"][..],
+            &["milestone_id", "page", "per_page", "state"][..],
         ),
         (
             "get",
