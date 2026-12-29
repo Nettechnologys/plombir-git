@@ -3105,6 +3105,59 @@ mod archive_upload_tests {
     /// over-ceiling upload would then have to travel in full before the server
     /// could say no.
     #[tokio::test]
+    async fn cache_wire_preserves_plain_keys_and_marks_encoded_ones() {
+        let server = spawn_recording_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("job-7");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("dep"), b"data").unwrap();
+        let client = reqwest::Client::new();
+        for (key, encoded) in [
+            ("build/linux: a+b%20", false),
+            ("ключ", true),
+            (" space ", true),
+        ] {
+            save_cache(
+                &client,
+                &server.url,
+                4,
+                7,
+                "token",
+                key,
+                &["dep".into()],
+                &workspace,
+                of_size(None),
+            )
+            .await
+            .unwrap();
+            // The recorder returns no archive. Only inspect the request.
+            let _ =
+                super::restore_cache(&client, &server.url, 4, 7, "token", key, &workspace).await;
+            let mut requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            let wire = if encoded {
+                urlencoding::encode(key).into_owned()
+            } else {
+                key.to_string()
+            };
+            for request in requests.drain(..) {
+                assert!(
+                    request
+                        .head
+                        .lines()
+                        .any(|line| line == format!("x-cache-key: {wire}")),
+                    "{}",
+                    request.head
+                );
+                assert_eq!(
+                    request.head.contains("x-plombir-git-cache-key-encoded: 1"),
+                    encoded
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_saved_cache_is_streamed_with_its_length_declared() {
         let server = spawn_recording_server().await;
         let workspace = tempfile::tempdir().unwrap();

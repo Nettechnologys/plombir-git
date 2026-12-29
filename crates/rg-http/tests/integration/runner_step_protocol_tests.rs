@@ -10007,14 +10007,21 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
         let token = seeded.runner_token.clone();
         let version = version.clone();
         let key = key.to_owned();
+        let db = db.clone();
         let rks: Vec<String> = restore_keys.into_iter().map(str::to_owned).collect();
         async move {
+            let attempt = rg_db::ops::pipeline_ops::get_job(&db, job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .attempt;
             client
                 .post(format!(
                     "{base}/api/v1/runners/{}/jobs/{job_id}/cache/restore",
                     seeded.runner_id
                 ))
                 .bearer_auth(&token)
+                .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
                 .json(&serde_json::json!({
                     "key": key,
                     "restore_keys": rks,
@@ -10615,6 +10622,11 @@ async fn requeue_frees_quota_immediately_and_stale_attempt_publish_cleans_up_blo
     let (entry, saved) = publish(attempt2).await.unwrap();
     assert!(saved);
     assert!(!publish(attempt2).await.unwrap().1);
+    let late = publish(attempt1).await.unwrap_err();
+    assert!(
+        late.is::<rg_db::ops::ci_retention_ops::StaleCacheAttempt>(),
+        "{late:#}"
+    );
     std::fs::remove_file(entry.file_path).unwrap();
     assert!(publish(attempt2).await.unwrap().1);
     rg_db::ops::ci_retention_ops::expire_cache_scope(&db, repo_id, &scope)
@@ -11086,8 +11098,29 @@ async fn cache_old_wire_format_maps_only_actions_to_versioned_keys() {
     );
     assert_eq!(put().send().await.unwrap().status(), StatusCode::NO_CONTENT);
     let version = rg_core::ci::cache_paths_version(&["out".into()]);
-    let read=client.post(format!("{url}/cache/restore")).bearer_auth(token)
-        .json(&serde_json::json!({"key":"plain","version":version,"lookup_only":false,"restore_keys":[]})).send().await.unwrap();
+    let attempt = claimed.json::<serde_json::Value>().await.unwrap()["attempt"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+    let restore = |v: &str| {
+        client.post(format!("{url}/cache/restore")).bearer_auth(token)
+        .json(&serde_json::json!({"key":"plain","version":v,"lookup_only":false,"restore_keys":[]}))
+    };
+    let missing = restore(&version).send().await.unwrap();
+    let wrong = restore(&"a".repeat(64))
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (missing.status(), wrong.status()),
+        (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+    );
+    let read = restore(&version)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(read.bytes().await.unwrap().as_ref(), b"tar");
     let get = || {
@@ -11102,4 +11135,151 @@ async fn cache_old_wire_format_maps_only_actions_to_versioned_keys() {
     );
     change(&db, id, |row| row.steps = Set(None)).await;
     assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cache_protocol_covers_runner_os_outside_steps() {
+    use sea_orm::Set;
+    use serde_json::json;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "runtime-fields").await;
+    let os = "${RUNNER_OS}";
+    let mut missed = vec![];
+    for (n, ctx) in [
+        json!({}),
+        json!({}),
+        json!({}),
+        json!({}),
+        json!({"outputs":{"label":os}}),
+        json!({"env_outputs":{"label":os}}),
+        json!({"actions":[{"does":{"upload_artifact":{"name":os,"paths":["out"]}}}]}),
+        json!({"actions":[{"does":{"download_artifact":{"name":"data","path":os}}}]}),
+        json!({"actions":[{"does":{"cache":{"key":os,"paths":["out"]}}}]}),
+        json!({"settled_actions":{"cache":["key",[os]]}}),
+        json!({"settled_actions":{"artifact":[os,["out"]]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = job(&db, seeded.stage_id, &format!("field{n}"), &["echo hi"]).await;
+        change(&db, id, |row| {
+            row.steps = Set(Some(json!([{"run":"echo hi"}]).to_string()));
+            row.job_context = Set(Some(ctx.to_string()));
+            match n {
+                0 => row.variables = Set(Some(json!({"HERE":os}).to_string())),
+                1 => row.artifacts = Set(Some(json!({"name":"result","paths":[os]}).to_string())),
+                2 => row.cache_key = Set(Some(os.into())),
+                3 => row.cache_paths = Set(Some(json!([os]).to_string())),
+                _ => {}
+            }
+        })
+        .await;
+        let old = poll(&base, &seeded, Some("11")).await;
+        if old.status() != StatusCode::UPGRADE_REQUIRED
+            || !old.text().await.unwrap().contains("protocol 12")
+        {
+            missed.push(n);
+        }
+        change(&db, id, |row| row.status = Set("success".into())).await;
+    }
+    assert!(missed.is_empty(), "fields missed: {missed:?}");
+}
+
+#[tokio::test]
+async fn composite_cache_and_artifact_failures_are_absorbed_on_both_runners() {
+    let files = [
+        (
+            "restore",
+            "cache/restore",
+            "path: out, key: absent, fail-on-cache-miss: true",
+        ),
+        ("save", "cache/save", "path: out, key: save"),
+        ("download", "download-artifact", "name: absent"),
+        (
+            "cache",
+            "cache",
+            "path: out, key: cold, fail-on-cache-miss: true",
+        ),
+        (
+            "upload",
+            "upload-artifact",
+            "name: absent, path: absent, if-no-files-found: error",
+        ),
+    ];
+    let mut workflow=String::from("on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir out && echo data > out/file\n");
+    let mut sources = vec![];
+    for (name, action, inputs) in files {
+        sources.push((format!("/ran/ci/contents/.gitea/actions/{name}/action.yml"),
+            format!("name: {name}\nruns:\n  using: composite\n  steps:\n    - uses: actions/{action}@v4\n      with: {{{inputs}}}\n")));
+        workflow.push_str(&format!("      - id: {name}\n        uses: ./.gitea/actions/{name}\n        continue-on-error: true\n"));
+        workflow.push_str(&r#"      - run: echo "CHECK-NAME=${{ steps.NAME.outcome }}/${{ steps.NAME.conclusion }}"
+"#.replace("NAME",name));
+    }
+    let sources: Vec<_> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    for runner in RUNNERS {
+        let limits = rg_core::storage_quota::StorageLimits {
+            ci_cache_max_entries_per_repo: Some(0),
+            ..Default::default()
+        };
+        let ran = run_within(limits, runner, &sources, &workflow, Started::Push).await;
+        let log = ran.log("build");
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        let ctx: serde_json::Value =
+            serde_json::from_str(ran.jobs["build"].job_context.as_deref().unwrap()).unwrap();
+        let actions = ctx["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), files.len());
+        for (name, _, _) in files {
+            assert!(
+                log.contains(&format!("CHECK-{name}=failure/success")),
+                "{runner}: {log}"
+            );
+        }
+        assert!(
+            actions.iter().all(|a| a["continue_on_error"] == true),
+            "{ctx}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anonymous_composite_steps_are_hidden_from_outcome_filters() {
+    let action = r#"name: nested
+runs:
+  using: composite
+  steps:
+    - id: sub
+      shell: sh
+      run: exit 1
+      continue-on-error: true
+"#;
+    let workflow = r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.gitea/actions/nested
+      - if: contains(steps.*.outcome, 'failure')
+        run: exit 1
+      - run: echo filtered
+"#;
+    for runner in RUNNERS {
+        let ran = run_within(
+            Default::default(),
+            runner,
+            &[("/ran/ci/contents/.gitea/actions/nested/action.yml", action)],
+            workflow,
+            Started::Push,
+        )
+        .await;
+        assert_eq!(
+            ran.pipeline.status,
+            "success",
+            "{runner}: {}",
+            ran.log("build")
+        );
+        assert!(ran.log("build").contains("filtered"));
+    }
 }

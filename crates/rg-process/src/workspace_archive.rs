@@ -2655,6 +2655,138 @@ mod cache_tests {
     use super::*;
     use crate::artifact_files::UnpackBudget;
 
+    #[cfg(unix)]
+    fn restore(
+        portable: bool,
+        workspace: &Path,
+        link: Option<&Path>,
+        child: bool,
+    ) -> io::Result<()> {
+        let mut archive = tar::Builder::new(Vec::new());
+        if let Some(target) = link {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_mode(0o777);
+            h.set_size(0);
+            archive.append_link(&mut h, "alias", target).unwrap();
+        }
+        if child {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_size(1);
+            archive
+                .append_data(&mut h, "alias/config", &b"x"[..])
+                .unwrap();
+        }
+        let bytes = archive.into_inner().unwrap();
+        let budget = &mut UnpackBudget::for_step(None);
+        let stop = &Stop::default();
+        if portable {
+            unpack_portable(
+                &bytes[..],
+                Path::new(""),
+                workspace,
+                Path::new(""),
+                budget,
+                stop,
+                true,
+            )
+        } else {
+            unpack_cache(&bytes[..], workspace, budget, stop)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_links_keep_external_targets_but_never_write_through_them() {
+        for portable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().join("job");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            for target in [
+                Path::new("/usr/bin/python3"),
+                Path::new("../outside"),
+                outside.as_path(),
+            ] {
+                restore(portable, &workspace, Some(target), false).unwrap();
+                assert_eq!(std::fs::read_link(workspace.join("alias")).unwrap(), target);
+                assert!(restore(portable, &workspace, None, true).is_err());
+                assert!(!outside.join("config").exists());
+                std::fs::remove_file(workspace.join("alias")).unwrap();
+            }
+            assert!(restore(portable, &workspace, Some(&outside), true).is_err());
+            assert!(!outside.join("config").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_refuses_links_to_root_git() {
+        for portable in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let git = workspace.path().join(".git");
+            std::fs::create_dir(&git).unwrap();
+            for target in [
+                Path::new(".git"),
+                Path::new("dir/../.git/config"),
+                git.as_path(),
+            ] {
+                assert!(
+                    restore(portable, workspace.path(), Some(target), false).is_err(),
+                    "{target:?}, portable={portable}"
+                );
+                assert!(workspace.path().join("alias").symlink_metadata().is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_overlay_never_writes_through_an_existing_git_alias() {
+        for portable in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let git = workspace.path().join(".git");
+            std::fs::create_dir(&git).unwrap();
+            std::os::unix::fs::symlink(".git", workspace.path().join("inner")).unwrap();
+            std::os::unix::fs::symlink("inner", workspace.path().join("alias")).unwrap();
+            let result = restore(portable, workspace.path(), None, true);
+            assert!(!git.join("config").exists(), "portable={portable}");
+            assert!(result.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_skips_fifos_and_still_restores_the_directory() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("data"), b"file").unwrap();
+        for name in ["pipe1", "pipe2"] {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(src.path().join(name))
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut archive = WorkspaceArchive::new(src.path(), Vec::new())
+            .unwrap()
+            .for_cache();
+        archive.append_declared(&[".".into()]).unwrap();
+        let bytes = archive.finish().unwrap();
+        unpack_cache(
+            &bytes[..],
+            dst.path(),
+            &mut UnpackBudget::for_step(None),
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dst.path().join("data")).unwrap(), b"file");
+        assert!(!dst.path().join("pipe1").exists());
+        assert!(!dst.path().join("pipe2").exists());
+    }
+
     #[test]
     fn cache_does_not_transfer_git_or_exceed_the_download_budget() {
         let src = tempfile::tempdir().unwrap();
@@ -2718,7 +2850,7 @@ mod cache_tests {
         )
         .unwrap_err()
         .to_string()
-        .contains("unsupported"));
+        .contains("cache entry"));
     }
 
     #[tokio::test]
