@@ -121,6 +121,7 @@ impl WorkflowTriggers {
                     pull_request,
                     pull_request_target,
                     merge_group,
+                    release,
                     schedule,
                     workflow_dispatch,
                     workflow_call,
@@ -133,6 +134,7 @@ impl WorkflowTriggers {
                         .is_some()
                         .then_some(PULL_REQUEST_TARGET_TRIGGER),
                     merge_group.is_some().then_some(MERGE_GROUP_TRIGGER),
+                    release.is_some().then_some(RELEASE_TRIGGER),
                     schedule.is_some().then_some(SCHEDULE_TRIGGER),
                     workflow_dispatch
                         .is_some()
@@ -184,6 +186,9 @@ pub struct WorkflowTriggerSingle {
     /// merge-queue checks at all, with no error anywhere (card_69d4f18b0b23).
     #[serde(default, deserialize_with = "deserialize_present_filter")]
     pub merge_group: Option<EventFilter>,
+    /// Release publication trigger (`on: release` / `on: { release: { types: [...] } }`).
+    #[serde(default, deserialize_with = "deserialize_present_filter")]
+    pub release: Option<EventFilter>,
     /// `on: schedule`, kept as the YAML the author wrote.
     ///
     /// Not deserialized into a typed list: [`WorkflowTriggers`] is untagged, so
@@ -555,6 +560,8 @@ const RUN_NAME_MAX: usize = 255;
 const PULL_REQUEST_TRIGGER: &str = "pull_request";
 /// The `on:` spelling of the merge queue's speculative-merge event.
 const MERGE_GROUP_TRIGGER: &str = "merge_group";
+/// The `on:` spelling of [`rg_core::ci::RELEASE_EVENT`].
+const RELEASE_TRIGGER: &str = rg_core::ci::RELEASE_EVENT;
 /// Parsed, matched by nothing: the workflow would be taken from the base branch
 /// rather than from the PR's head, which no producer here does (card_c8f24edaee89).
 const PULL_REQUEST_TARGET_TRIGGER: &str = "pull_request_target";
@@ -570,7 +577,7 @@ fn is_runnable_trigger(name: &str) -> bool {
 /// `on-mapping-strict` of its own workflow schema (`actions/languageservices`,
 /// `workflow-v1.0.json`) without those of [`is_runnable_trigger`]. A repository
 /// brought over from there has files for them. Any other name is a mistake.
-const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
+const EVENTS_WITHOUT_A_SOURCE: [&str; 30] = [
     "branch_protection_rule",
     "check_run",
     "check_suite",
@@ -597,7 +604,6 @@ const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
     "pull_request_review_comment",
     PULL_REQUEST_TARGET_TRIGGER,
     "registry_package",
-    "release",
     "repository_dispatch",
     "status",
     "watch",
@@ -3818,6 +3824,7 @@ impl GiteaWorkflow {
             // Nothing emits it, so its filters select nothing.
             pull_request_target: _,
             merge_group,
+            release,
             schedule: _,
             workflow_dispatch: _,
             workflow_call: _,
@@ -3828,6 +3835,7 @@ impl GiteaWorkflow {
             ("push", push.as_ref()),
             (PULL_REQUEST_TRIGGER, pull_request.as_ref()),
             (MERGE_GROUP_TRIGGER, merge_group.as_ref()),
+            (RELEASE_TRIGGER, release.as_ref()),
         ]
         .into_iter()
         .filter_map(|(trigger_name, filter)| filter.map(|filter| (trigger_name, filter)))
@@ -3840,14 +3848,32 @@ impl GiteaWorkflow {
             .event_filters()
             .into_iter()
             .flat_map(|(trigger_name, filter)| {
-                filter
+                let mut keys: Vec<String> = filter
                     .other
                     .keys()
-                    .filter(move |key| {
+                    .filter(|key| {
                         !(key.as_str() == "types"
                             && crate::trigger_rules::trigger_accepts_types_key(trigger_name))
                     })
-                    .map(move |key| format!("{trigger_name}.{key}"))
+                    .map(|key| format!("{trigger_name}.{key}"))
+                    .collect();
+                // GitHub's `on: release` only accepts `types:`; ref/path
+                // filters are not valid keys under `release:`.
+                if trigger_name == RELEASE_TRIGGER {
+                    for (key, present) in [
+                        ("branches", filter.branches.is_some()),
+                        ("branches-ignore", filter.branches_ignore.is_some()),
+                        ("tags", filter.tags.is_some()),
+                        ("tags-ignore", filter.tags_ignore.is_some()),
+                        ("paths", filter.paths.is_some()),
+                        ("paths-ignore", filter.paths_ignore.is_some()),
+                    ] {
+                        if present {
+                            keys.push(format!("{trigger_name}.{key}"));
+                        }
+                    }
+                }
+                keys
             })
             .collect::<Vec<_>>();
         unsupported.sort();
@@ -4450,6 +4476,7 @@ impl GiteaWorkflow {
                     pull_request,
                     pull_request_target: _,
                     merge_group,
+                    release,
                     schedule: _,
                     workflow_dispatch,
                     workflow_call: _,
@@ -4495,6 +4522,14 @@ impl GiteaWorkflow {
                     // used to match nothing at all (card_69d4f18b0b23).
                     MERGE_GROUP_TRIGGER => {
                         base_branch_matches(merge_group.as_ref().or(pull_request.as_ref()))
+                    }
+                    RELEASE_TRIGGER => {
+                        release.is_some()
+                            && crate::trigger_rules::action_matches_filter(
+                                RELEASE_TRIGGER,
+                                release.as_ref(),
+                                action,
+                            )
                     }
                     // A manual run carries no ref filter of its own — GitHub's
                     // `workflow_dispatch` takes `inputs`, not `branches` — so

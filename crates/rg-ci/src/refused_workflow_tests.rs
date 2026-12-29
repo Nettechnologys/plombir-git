@@ -31,8 +31,8 @@ jobs:
 /// GitHub starts it, and nothing here does.
 const RELEASE: &str = r#"
 on:
-  release:
-    types: [published]
+  deployment:
+    types: [created]
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -468,7 +468,7 @@ async fn a_workflow_file_for_an_event_without_a_source_is_skipped() {
         let ran = Ran::of(&files, TestEvent::on(event, None)).await.unwrap();
         assert_eq!(ran.statuses().await, expected(&shown), "{event}");
         let log = ran.log(REFUSED).await;
-        for said in ["release.yml does not run", "for release.", "push"] {
+        for said in ["release.yml does not run", "for deployment.", "push"] {
             assert!(log.contains(said), "{said}: {log}");
         }
         // Once more, as a retry of the run asks.
@@ -521,7 +521,7 @@ async fn a_workflow_file_for_an_event_without_a_source_makes_no_pipeline() {
     let paths = form.notes.iter().map(|note| note.path.as_str());
     let paths: Vec<&str> = paths.collect();
     assert_eq!(paths, [".gitea/workflows/release.yml"]);
-    assert!(form.notes[0].reason.contains("for release."));
+    assert!(form.notes[0].reason.contains("for deployment."));
 }
 
 /// It runs for the events that this server has, a tick among them.
@@ -529,7 +529,7 @@ async fn a_workflow_file_for_an_event_without_a_source_makes_no_pipeline() {
 async fn a_workflow_file_runs_for_those_of_its_events_that_have_a_source() {
     let mixed = GOOD.replace(
         "[push, pull_request, merge_group, workflow_dispatch]",
-        "{ push: {}, release: { types: [published] }, pull_request_target: { types: [opened] }, \
+        "{ push: {}, deployment: { types: [created] }, pull_request_target: { types: [opened] }, \
          schedule: [{ cron: '0 3 * * *' }] }",
     );
     let files = [("ci.yml", GOOD), ("release.yml", mixed.as_str())];
@@ -542,7 +542,10 @@ async fn a_workflow_file_runs_for_those_of_its_events_that_have_a_source() {
     let ran = Ran::of(&files, TestEvent::on("push", None)).await.unwrap();
     assert_eq!(ran.statuses().await, expected(&shown));
     let log = ran.log(REFUSED).await;
-    assert!(log.contains("for pull_request_target, release."), "{log}");
+    assert!(
+        log.contains("for pull_request_target, deployment."),
+        "{log}"
+    );
 
     let pipeline = pipeline_ops::get_pipeline(&ran.db, ran.pipeline).await;
     let commit = pipeline.unwrap().unwrap().commit_sha;

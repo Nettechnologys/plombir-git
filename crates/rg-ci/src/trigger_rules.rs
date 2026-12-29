@@ -1,5 +1,5 @@
-//! Validation and matching rules for event `types:` filters (`pull_request`,
-//! and later `release`).
+//! Validation and matching rules for event `types:` filters (`pull_request`
+//! and `release`).
 //!
 //! Kept in its own module so workflow trigger evolution stays out of the large
 //! `gitea_actions.rs` translation paths.
@@ -13,9 +13,20 @@ pub(crate) const PULL_REQUEST_TYPES: [&str; 3] = [
     rg_core::pull_request::ci::PR_ACTION_REOPENED,
 ];
 
+/// Activity types emitted on release publication.
+///
+/// GitHub documents seven `release` types (`published`, `unpublished`,
+/// `created`, `edited`, `deleted`, `prereleased`, `released`). ForgeKeep emits
+/// `release` CI on publication (direct publish and draft -> published), which
+/// satisfies `published`, `created` (direct publish only), `released`
+/// (non-prerelease only), and `prereleased` (direct prerelease only). The other
+/// three (`unpublished`, `edited`, `deleted`) are refused by name.
+pub(crate) const RELEASE_TYPES: [&str; 4] = ["published", "created", "released", "prereleased"];
+
 /// Whether `trigger_name` accepts a `types:` key under `on.<trigger>:`.
 pub(crate) fn trigger_accepts_types_key(trigger_name: &str) -> bool {
     trigger_name == rg_core::pull_request::ci::PULL_REQUEST_EVENT
+        || trigger_name == rg_core::ci::RELEASE_EVENT
 }
 
 /// Validate the `types:` value of one trigger, if present.
@@ -60,6 +71,10 @@ pub(crate) fn validate_trigger_types(
 /// Whether `action` satisfies the `types:` filter (or default types) of
 /// `trigger_name`.
 ///
+/// `action` may be a single activity type (`"opened"`) or a comma-separated set
+/// of activity types satisfied simultaneously by one publication event (e.g.
+/// `"published,created,released"` for a direct non-prerelease publication).
+///
 /// `action = None` means the caller has no specific activity type (e.g. a
 /// pipeline retry, fork CI approval, or `merge_group` alias) and matches any
 /// valid trigger declaration.
@@ -71,19 +86,22 @@ pub(crate) fn action_matches_filter(
     let Some(action) = action else {
         return true;
     };
+    let mut actions = action.split(',').filter(|a| !a.is_empty());
     let Some(raw) = filter.and_then(|f| f.other.get("types")) else {
         let defaults = supported_types_for(trigger_name);
-        return defaults.is_empty() || defaults.contains(&action);
+        return defaults.is_empty() || actions.any(|candidate| defaults.contains(&candidate));
     };
     let Ok(declared) = parse_types_value(trigger_name, raw) else {
         return false;
     };
-    declared.iter().any(|item| item == action)
+    actions.any(|candidate| declared.iter().any(|item| item == candidate))
 }
 
 fn supported_types_for(trigger_name: &str) -> &'static [&'static str] {
     if trigger_name == rg_core::pull_request::ci::PULL_REQUEST_EVENT {
         &PULL_REQUEST_TYPES
+    } else if trigger_name == rg_core::ci::RELEASE_EVENT {
+        &RELEASE_TYPES
     } else {
         &[]
     }
@@ -277,6 +295,196 @@ jobs:
             let wf = GiteaWorkflow::parse(yaml).unwrap();
             let err = wf.validate_supported_triggers().unwrap_err().to_string();
             assert!(err.contains(must_contain), "{yaml} -> {err}");
+        }
+    }
+
+    #[test]
+    fn release_trigger_accepts_publication_types_and_refuses_unsupported_types_and_ref_filters() {
+        use rg_core::ci::{
+            RELEASE_ACTION_DIRECT, RELEASE_ACTION_DIRECT_PRERELEASE, RELEASE_ACTION_FROM_DRAFT,
+            RELEASE_ACTION_FROM_DRAFT_PRERELEASE, RELEASE_EVENT,
+        };
+
+        let bare =
+            GiteaWorkflow::parse("on: release\njobs:\n  p:\n    steps:\n      - run: echo ok\n")
+                .unwrap();
+        bare.validate_supported_triggers().unwrap();
+        for action in [
+            RELEASE_ACTION_DIRECT,
+            RELEASE_ACTION_DIRECT_PRERELEASE,
+            RELEASE_ACTION_FROM_DRAFT,
+            RELEASE_ACTION_FROM_DRAFT_PRERELEASE,
+        ] {
+            assert!(bare.matches_event_action(
+                RELEASE_EVENT,
+                Some(action),
+                "refs/tags/v1.0.0",
+                "main",
+                &ChangedPaths::unknown(),
+            ));
+        }
+
+        // `types: [created]` (npm-publish.yml): direct publish only, NOT draft -> publish.
+        let created = GiteaWorkflow::parse(
+            "on:\n  release:\n    types: [created]\njobs:\n  p:\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        created.validate_supported_triggers().unwrap();
+        assert!(created.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT),
+            "refs/tags/v1.0.0",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(created.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT_PRERELEASE),
+            "refs/tags/v1.0.0-rc1",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(!created.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_FROM_DRAFT),
+            "refs/tags/v1.0.0",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+
+        // `types: [released]`: non-prerelease only.
+        let released = GiteaWorkflow::parse(
+            "on:\n  release:\n    types: [released]\njobs:\n  p:\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        released.validate_supported_triggers().unwrap();
+        assert!(released.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT),
+            "refs/tags/v1.0.0",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(released.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_FROM_DRAFT),
+            "refs/tags/v1.0.0",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(!released.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT_PRERELEASE),
+            "refs/tags/v1.0.0-rc1",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+
+        // `types: [prereleased]`: direct prerelease only, NOT draft -> prerelease.
+        let prereleased = GiteaWorkflow::parse(
+            "on:\n  release:\n    types: [prereleased]\njobs:\n  p:\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        prereleased.validate_supported_triggers().unwrap();
+        assert!(prereleased.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT_PRERELEASE),
+            "refs/tags/v1.0.0-rc1",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(!prereleased.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_DIRECT),
+            "refs/tags/v1.0.0",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+        assert!(!prereleased.matches_event_action(
+            RELEASE_EVENT,
+            Some(RELEASE_ACTION_FROM_DRAFT_PRERELEASE),
+            "refs/tags/v1.0.0-rc1",
+            "main",
+            &ChangedPaths::unknown(),
+        ));
+
+        // Unsupported release types & ref filters refused by name.
+        for (yaml, expected) in [
+            (
+                "on:\n  release:\n    types: [unpublished]\njobs:\n  p:\n    steps:\n      - run: echo 1\n",
+                "unpublished",
+            ),
+            (
+                "on:\n  release:\n    types: [edited]\njobs:\n  p:\n    steps:\n      - run: echo 1\n",
+                "edited",
+            ),
+            (
+                "on:\n  release:\n    types: [deleted]\njobs:\n  p:\n    steps:\n      - run: echo 1\n",
+                "deleted",
+            ),
+            (
+                "on:\n  release:\n    branches: [main]\njobs:\n  p:\n    steps:\n      - run: echo 1\n",
+                "release.branches",
+            ),
+        ] {
+            let wf = GiteaWorkflow::parse(yaml).unwrap();
+            let err = wf.validate_supported_triggers().unwrap_err().to_string();
+            assert!(err.contains(expected), "missing {expected:?} in: {err}");
+        }
+    }
+
+    #[test]
+    fn starter_workflows_pass_trigger_validation() {
+        let npm_publish = r#"
+name: Node.js Package
+on:
+  release:
+    types: [created]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+"#;
+        let python_publish = r#"
+name: Upload Python Package
+on:
+  release:
+    types: [published]
+jobs:
+  release-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m build
+"#;
+        let docker_publish = r#"
+name: Docker
+on:
+  schedule:
+    - cron: '30 8 * * *'
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo build
+"#;
+        for (name, yaml) in [
+            ("npm-publish.yml", npm_publish),
+            ("python-publish.yml", python_publish),
+            ("docker-publish.yml", docker_publish),
+        ] {
+            let wf = GiteaWorkflow::parse(yaml)
+                .unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
+            wf.validate_supported_triggers()
+                .unwrap_or_else(|e| panic!("{name} failed trigger validation: {e}"));
         }
     }
 }

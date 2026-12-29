@@ -873,6 +873,31 @@ impl AppState {
             storage_limits: self.storage_limits,
         }
     }
+
+    /// Trigger `on: release` CI for a newly published release, tracked on
+    /// `delivery_tracker` so graceful shutdown drains it.
+    pub fn spawn_release_ci(
+        &self,
+        repo_id: i64,
+        actor_id: i64,
+        tag_name: String,
+        event_action: &'static str,
+    ) {
+        let state = self.clone();
+        self.delivery_tracker.spawn(async move {
+            let ci = state.pipeline_ci();
+            rg_core::release::ci::trigger_release_ci_best_effort(
+                &state.db,
+                &state.repo_root,
+                repo_id,
+                actor_id,
+                &tag_name,
+                event_action,
+                &ci,
+            )
+            .await;
+        });
+    }
 }
 
 /// How much longer than its grace window a stopping server may take: for the

@@ -165,6 +165,17 @@ pub fn ensure_dispatch_inputs_fit(
     )))
 }
 
+/// The event name a published release pipeline is created under.
+pub const RELEASE_EVENT: &str = "release";
+
+/// Activity types satisfied by a single release publication (comma-separated
+/// for matching against `release.types:` while emitting one pipeline; the first
+/// token is the primary `github.event.action`).
+pub const RELEASE_ACTION_DIRECT: &str = "published,created,released";
+pub const RELEASE_ACTION_DIRECT_PRERELEASE: &str = "published,created,prereleased";
+pub const RELEASE_ACTION_FROM_DRAFT: &str = "published,released";
+pub const RELEASE_ACTION_FROM_DRAFT_PRERELEASE: &str = "published";
+
 /// Every event a pipeline may be created under.
 ///
 /// The vocabulary is `Workflow::matches_event`'s, not this list's — the list
@@ -174,10 +185,11 @@ pub fn ensure_dispatch_inputs_fit(
 /// producers have already made exactly that mistake (`suggestion`, `manual`,
 /// `retry`), and each failed the same way: a workflow file that is perfectly
 /// valid, and no pipeline.
-pub const PIPELINE_EVENTS: [&str; 5] = [
+pub const PIPELINE_EVENTS: [&str; 6] = [
     "push",
     crate::pull_request::ci::PULL_REQUEST_EVENT,
     "merge_group",
+    RELEASE_EVENT,
     WORKFLOW_DISPATCH_EVENT,
     SCHEDULE_EVENT,
 ];

@@ -279,6 +279,7 @@ jobs:
 | `push` | A push to the repository. |
 | `pull_request` | A pull request opened, updated or reopened. |
 | `merge_group` | The merge queue's speculative merge. |
+| `release` | A release published directly or transitioned from draft to published. See [Release runs](#release-runs). |
 | `workflow_dispatch` | The Run button, or the API. |
 | `schedule` | A tick of one of its `- cron:` entries. See [Scheduled runs](#scheduled-runs). |
 | `workflow_call` | Nothing — it declares the file *callable* by another workflow. See [Reusable workflows](#reusable-workflows). |
@@ -301,9 +302,50 @@ Refusing beats accepting here. A workflow declaring an event nobody emits parses
 perfectly and then never runs, and "my CI is silent" is a much worse thing to
 debug than a named error at push time.
 
+### Release runs
+
+`on: release` runs when a release is published — either directly (`POST /releases`
+with `is_draft: false`) or when a draft transitions to published (`PATCH
+/releases/{id}` with `is_draft: false`). Saving a draft, editing an already
+published release, deleting a release, and importing releases do not trigger it.
+
+```yaml
+name: Publish
+on:
+  release:
+    types: [published]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make publish
+```
+
+- **Activity types.** GitHub defines seven `release` types: `published`,
+  `unpublished`, `created`, `edited`, `deleted`, `prereleased` and `released`.
+  Plombir Git accepts bare `on: release` and any non-empty subset of
+  `published`, `created`, `released` and `prereleased`, firing at most once per
+  publication:
+  - direct non-prerelease publish matches `published`, `created` and `released`;
+  - direct pre-release publish matches `published`, `created` and `prereleased`;
+  - draft → published (non-prerelease) matches `published` and `released`;
+  - draft → published (pre-release) matches `published` only.
+  `unpublished`, `edited` and `deleted` are refused by name, and ref/path filter
+  keys (`branches`, `tags`, `paths`) are refused under `release:`.
+- **Commit, ref, permissions and secrets.** The workflow is read from the commit
+  the release's tag points to (peeling annotated tags to their commit), with
+  `GITHUB_SHA` set to that commit and `GITHUB_REF` set to `refs/tags/<tag>`.
+  Publishing a release enforces the same write permissions, tag-protection rules
+  and token ref scope as pushing the tag, and the run receives the same
+  repository secrets as a tag push.
+- **Two events when creating a tag.** Publishing a release whose tag did not yet
+  exist creates the tag and emits both a `push` event for the tag and a `release`
+  event — two separate events, as on GitHub.
+
 ### Events GitHub has and Plombir Git does not
 
-GitHub starts a workflow for many more events: `release`, `issues`, `deployment`,
+GitHub starts a workflow for many more events: `issues`, `deployment`,
 `workflow_run`, `pull_request_target`, `repository_dispatch` and the others of
 [its list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
 Nothing here emits them, and a file that names one is no mistake:
@@ -314,8 +356,8 @@ on:
   push:
     tags:
       - 'v*'
-  release:
-    types: [published]
+  deployment:
+    types: [created]
   pull_request_target:
     branches:
       - main
