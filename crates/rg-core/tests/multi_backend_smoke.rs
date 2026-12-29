@@ -8232,10 +8232,12 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("guarded edit of published release")
     {
-        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(row, published) => {
-            assert_eq!(row.title, "Published edit without tag check");
-            assert!(!row.is_draft);
-            assert!(!published);
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(record) => {
+            assert_eq!(record.release.title, "Published edit without tag check");
+            assert!(!record.release.is_draft);
+            assert!(!record.published);
+            assert_eq!(record.draft_changed, None);
+            assert_eq!(record.prerelease_changed, None);
         }
         other => panic!("expected Updated(_, false), got {other:?}"),
     }
@@ -8291,10 +8293,12 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("authorized publish after check")
     {
-        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(row, published) => {
-            assert!(!row.is_draft);
-            assert!(published);
-            assert_eq!(row.title, "Republished after check");
+        rg_db::ops::release_ops::ReleaseUpdateOutcome::Updated(record) => {
+            assert!(!record.release.is_draft);
+            assert!(record.published);
+            assert_eq!(record.draft_changed, Some(false));
+            assert_eq!(record.prerelease_changed, None);
+            assert_eq!(record.release.title, "Republished after check");
         }
         other => panic!("expected Updated(_, true), got {other:?}"),
     }

@@ -108,12 +108,24 @@ async fn create_once(db: &DatabaseConnection, model: ReleaseActiveModel) -> Resu
     Ok(created)
 }
 
-/// Outcome of [`update_guarded`].
+/// Persisted release row together with the exact field transitions performed
+/// by the single locked update transaction.
+#[derive(Debug)]
+pub struct ReleaseUpdateRecord {
+    pub release: Box<ReleaseModel>,
+    /// `true` iff this transaction atomically moved `is_draft` from `true` to `false`.
+    pub published: bool,
+    /// `Some(next)` iff this transaction changed `is_draft` to `next`.
+    pub draft_changed: Option<bool>,
+    /// `Some(next)` iff this transaction changed `is_prerelease` to `next`.
+    pub prerelease_changed: Option<bool>,
+}
+
+/// Outcome of [`update_guarded`] / [`update_guarded_checked`].
 #[derive(Debug)]
 pub enum ReleaseUpdateOutcome {
-    /// The release was updated; the boolean is `true` iff this call atomically
-    /// transitioned a draft release to published (`is_draft: true -> false`).
-    Updated(Box<ReleaseModel>, bool),
+    /// The release was updated with its exact committed field transitions.
+    Updated(ReleaseUpdateRecord),
     /// The release no longer exists.
     NotFound,
     /// `allow_publish` was `false` (the caller's pre-read snapshot saw an
@@ -154,7 +166,7 @@ pub async fn update(
     )
     .await?
     {
-        ReleaseUpdateOutcome::Updated(release, published) => Ok(Some((*release, published))),
+        ReleaseUpdateOutcome::Updated(record) => Ok(Some((*record.release, record.published))),
         ReleaseUpdateOutcome::NotFound => Ok(None),
         ReleaseUpdateOutcome::NeedsPublishCheck => {
             unreachable!("update_guarded with allow_publish=true never returns NeedsPublishCheck")
@@ -162,15 +174,8 @@ pub async fn update(
     }
 }
 
-/// [`update`], refusing to transition a draft release to published unless
-/// `allow_publish` is `true` (meaning the caller has already verified tag
-/// permissions and ensured the tag exists).
-///
-/// When `allow_publish` is `false` and `is_draft == Some(false)`, the row is
-/// locked and inspected inside the transaction: if the row is currently a draft
-/// (e.g. a concurrent unpublish raced after the caller's pre-read), the
-/// transaction rolls back and returns [`ReleaseUpdateOutcome::NeedsPublishCheck`]
-/// without writing.
+/// [`update_guarded_checked`] without an extra in-transaction publish policy
+/// callback (for callers that only test or rely on `allow_publish`).
 #[allow(clippy::too_many_arguments)]
 pub async fn update_guarded(
     db: &DatabaseConnection,
@@ -182,31 +187,78 @@ pub async fn update_guarded(
     updated_at: chrono::DateTime<chrono::Utc>,
     allow_publish: bool,
 ) -> Result<ReleaseUpdateOutcome> {
+    update_guarded_checked(
+        db,
+        id,
+        title,
+        body,
+        is_draft,
+        is_prerelease,
+        updated_at,
+        allow_publish,
+        |_, _| Box::pin(std::future::ready(Ok(()))),
+    )
+    .await
+}
+
+/// Update a release inside a single locked transaction.
+///
+/// Always acquires the row lock before reading `current`, decides in one place
+/// whether this call transitions `is_draft` from `true` to `false`
+/// (`publishing`), and executes at most one `UPDATE`:
+/// - when `publishing && !allow_publish`, rolls back and returns
+///   [`ReleaseUpdateOutcome::NeedsPublishCheck`] without writing;
+/// - when `publishing && allow_publish`, runs `check_publish(&transaction, &current)`
+///   inside the same transaction (DB-only policy re-check) before writing;
+/// - returns the exact committed `draft_changed` and `prerelease_changed`
+///   transitions performed by this call.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_guarded_checked<F>(
+    db: &DatabaseConnection,
+    id: i64,
+    title: Option<String>,
+    body: Option<String>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    allow_publish: bool,
+    check_publish: F,
+) -> Result<ReleaseUpdateOutcome>
+where
+    F: for<'a> FnOnce(
+        &'a DatabaseTransaction,
+        &'a ReleaseModel,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>,
+    >,
+{
     let transaction = db.begin().await.context("db: begin update release")?;
-    let guard_publish = is_draft == Some(false) && !allow_publish;
-    if guard_publish {
-        // Acquire the row lock before reading so a concurrent unpublish cannot
-        // slip between the check and the update (PostgreSQL, MySQL, MariaDB,
-        // SQLite). On MySQL/MariaDB REPEATABLE READ, the first SELECT happens
-        // after the locking UPDATE and therefore observes the latest committed
-        // `is_draft` value.
-        lock(&transaction, id).await?;
-        let Some(current) = ReleaseEntity::find_by_id(id)
-            .one(&transaction)
-            .await
-            .context("db: read locked release before guarded update")?
-        else {
-            crate::commit_transaction(transaction, "db: commit guarded release miss").await?;
-            return Ok(ReleaseUpdateOutcome::NotFound);
-        };
-        if current.is_draft {
-            // Roll back by dropping `transaction` without committing.
-            return Ok(ReleaseUpdateOutcome::NeedsPublishCheck);
-        }
+    // Acquire the row lock before reading so no concurrent publish/unpublish
+    // can slip between inspecting `is_draft` and writing the update (SQLite
+    // via write pool, PostgreSQL, MySQL, MariaDB). On MySQL/MariaDB REPEATABLE
+    // READ, the first SELECT happens after the locking UPDATE and observes the
+    // latest committed row and policy state.
+    lock(&transaction, id).await?;
+    let Some(current) = ReleaseEntity::find_by_id(id)
+        .one(&transaction)
+        .await
+        .context("db: read locked release before update")?
+    else {
+        crate::commit_transaction(transaction, "db: commit guarded release miss").await?;
+        return Ok(ReleaseUpdateOutcome::NotFound);
+    };
+    let publishing = current.is_draft && is_draft == Some(false);
+    if publishing && !allow_publish {
+        // Roll back by dropping `transaction` without committing.
+        return Ok(ReleaseUpdateOutcome::NeedsPublishCheck);
     }
-    let published = allow_publish
-        && is_draft == Some(false)
-        && make_public(&transaction, id, updated_at).await?;
+    if publishing {
+        check_publish(&transaction, &current).await?;
+    }
+
+    let draft_changed = is_draft.filter(|&next| next != current.is_draft);
+    let prerelease_changed = is_prerelease.filter(|&next| next != current.is_prerelease);
+
     let mut update =
         ReleaseEntity::update_many().col_expr(release::Column::UpdatedAt, Expr::value(updated_at));
     if let Some(title) = title {
@@ -223,9 +275,9 @@ pub async fn update_guarded(
     }
 
     let mut query = update.filter(release::Column::Id.eq(id));
-    if guard_publish {
-        // Defence in depth: the SQL itself refuses a draft -> published flip.
-        query = query.filter(release::Column::IsDraft.eq(false));
+    if is_draft.is_some() {
+        // Defence in depth: enforce the exact pre-state observed under lock.
+        query = query.filter(release::Column::IsDraft.eq(current.is_draft));
     }
     let result = query
         .exec(&transaction)
@@ -246,7 +298,12 @@ pub async fn update_guarded(
         .context("db: read the updated release")?;
     crate::commit_transaction(transaction, "db: commit update release").await?;
     Ok(match updated {
-        Some(release) => ReleaseUpdateOutcome::Updated(Box::new(release), published),
+        Some(release) => ReleaseUpdateOutcome::Updated(ReleaseUpdateRecord {
+            release: Box::new(release),
+            published: publishing,
+            draft_changed,
+            prerelease_changed,
+        }),
         None => ReleaseUpdateOutcome::NotFound,
     })
 }

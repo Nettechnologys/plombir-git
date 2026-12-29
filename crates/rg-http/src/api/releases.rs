@@ -569,7 +569,6 @@ pub async fn update_release(
     }
 
     let (link_owner, link_name) = (owner.clone(), name.clone());
-    let (was_draft, was_prerelease) = (release.is_draft, release.is_prerelease);
     let owned_state = state.clone();
     match state
         .tracked_ref_operation(async move {
@@ -579,7 +578,7 @@ pub async fn update_release(
             let mut current = release;
             let mut tag_checked = false;
             let mut attempts = 0usize;
-            let (updated, published) = loop {
+            let changes = loop {
                 let will_publish = current.is_draft && body.is_draft == Some(false);
                 if will_publish && !tag_checked {
                     let repo_path = owned_state.repo_root.join(format!("{owner}/{name}.git"));
@@ -614,8 +613,8 @@ pub async fn update_release(
                 )
                 .await?
                 {
-                    rg_core::release::service::ReleaseUpdate::Updated(updated, published) => {
-                        break (*updated, published);
+                    rg_core::release::service::ReleaseUpdate::Updated(changes) => {
+                        break changes;
                     }
                     rg_core::release::service::ReleaseUpdate::NeedsPublishCheck => {
                         attempts += 1;
@@ -636,26 +635,32 @@ pub async fn update_release(
                     }
                 }
             };
-            if published {
-                let action = if updated.is_prerelease {
+            if changes.published {
+                let action = if changes.release.is_prerelease {
                     rg_core::ci::RELEASE_ACTION_FROM_DRAFT_PRERELEASE
                 } else {
                     rg_core::ci::RELEASE_ACTION_FROM_DRAFT
                 };
-                owned_state.spawn_release_ci(repo.id, actor_id, updated.tag_name.clone(), action);
+                owned_state.spawn_release_ci(
+                    repo.id,
+                    actor_id,
+                    changes.release.tag_name.clone(),
+                    action,
+                );
             }
-            Ok(updated)
+            Ok(changes)
         })
         .await
     {
-        Ok(release) => {
+        Ok(changes) => {
+            let release = *changes.release;
             let coordinates = (link_owner.as_str(), link_name.as_str());
-            if release.is_draft != was_draft {
+            if let Some(is_draft) = changes.draft_changed {
                 record_release_event(
                     &state,
                     actor_id,
                     &headers,
-                    if release.is_draft {
+                    if is_draft {
                         "release.unpublish"
                     } else {
                         "release.publish"
@@ -667,7 +672,7 @@ pub async fn update_release(
                 )
                 .await;
             }
-            if release.is_prerelease != was_prerelease {
+            if let Some(is_prerelease) = changes.prerelease_changed {
                 record_release_event(
                     &state,
                     actor_id,
@@ -676,7 +681,7 @@ pub async fn update_release(
                     coordinates,
                     &release,
                     None,
-                    serde_json::json!({ "prerelease": release.is_prerelease }),
+                    serde_json::json!({ "prerelease": is_prerelease }),
                 )
                 .await;
             }
