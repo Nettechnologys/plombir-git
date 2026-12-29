@@ -485,7 +485,7 @@ const LEAF_COMPARISONS: &[(&str, &str, &[&str])] = &[
 /// that keeps those calls legitimate rather than signed off.
 const RELEASE_PRIMITIVES: &[&str] = &[
     "get_release",
-    "update_release",
+    "update_release_guarded",
     "delete_release",
     "get_asset",
     "list_assets",
