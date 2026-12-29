@@ -129,7 +129,10 @@ pub async fn get_label_names_by_issue_ids(
 /// helper run before the label row itself goes away, and a label carried by no
 /// issue legitimately matches zero rows. Only the single-row deletes whose
 /// `rows_affected` decides an HTTP status need to report it.
-pub async fn delete_by_label_id(db: &DatabaseConnection, label_id: i64) -> Result<()> {
+pub async fn delete_by_label_id<C>(db: &C, label_id: i64) -> Result<()>
+where
+    C: ConnectionTrait,
+{
     IssueLabelEntity::delete_many()
         .filter(issue_label::Column::LabelId.eq(label_id))
         .exec(db)

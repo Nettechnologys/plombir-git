@@ -53,6 +53,25 @@ where
     Ok(labels.into_iter().map(|l| l.label_id).collect())
 }
 
+/// Read the current committed label IDs for a pull request under an exclusive
+/// lock (`SELECT … FOR UPDATE` on PostgreSQL/MySQL/MariaDB).
+///
+/// Under InnoDB `REPEATABLE READ`, a plain `SELECT` reads from the snapshot
+/// established at the transaction's first plain read — which can precede
+/// acquiring the pull request row lock if an earlier check (permission or
+/// milestone hold) ran first. Locking the `pr_labels` rows by the indexed
+/// `pr_id` leading key forces a current read after the PR row is held.
+pub async fn get_label_ids_for_update(txn: &DatabaseTransaction, pr_id: i64) -> Result<Vec<i64>> {
+    let labels = PrLabelEntity::find()
+        .filter(pr_label::Column::PrId.eq(pr_id))
+        .order_by_asc(pr_label::Column::Id)
+        .lock_exclusive()
+        .all(txn)
+        .await
+        .context("db: lock PR label ids")?;
+    Ok(labels.into_iter().map(|l| l.label_id).collect())
+}
+
 /// Load the canonical label names for a batch of pull requests.
 ///
 /// Names come from `labels` through `pr_labels`; the retired
@@ -98,7 +117,10 @@ pub async fn get_label_names_by_pr_ids(
 }
 
 /// Delete all pull request label links for a label ID (used when deleting a label).
-pub async fn delete_by_label_id(db: &DatabaseConnection, label_id: i64) -> Result<()> {
+pub async fn delete_by_label_id<C>(db: &C, label_id: i64) -> Result<()>
+where
+    C: ConnectionTrait,
+{
     PrLabelEntity::delete_many()
         .filter(pr_label::Column::LabelId.eq(label_id))
         .exec(db)

@@ -14,6 +14,16 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Label
         .context("db: find label by id")
 }
 
+/// Lock one label row exclusively by primary key until `txn` ends, performing a
+/// current read on PostgreSQL, MySQL, and MariaDB.
+pub async fn lock_by_id_for_update(txn: &DatabaseTransaction, id: i64) -> Result<Option<Label>> {
+    LabelEntity::find_by_id(id)
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .context("db: lock label by id")
+}
+
 /// Find labels by IDs (batch query using IN clause).
 /// Returns only existing labels — missing IDs are silently skipped.
 pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Label>> {
@@ -93,6 +103,21 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
         .exec(db)
         .await
         .context("db: delete label")?;
+    Ok(result.rows_affected > 0)
+}
+
+/// Delete a label scoped to `repo_id` inside `db` (connection or transaction).
+/// `Ok(false)` means no matching row existed.
+pub async fn delete_by_id_in_repo<C>(db: &C, repo_id: i64, id: i64) -> Result<bool>
+where
+    C: ConnectionTrait,
+{
+    let result = LabelEntity::delete_many()
+        .filter(label::Column::Id.eq(id))
+        .filter(label::Column::RepoId.eq(repo_id))
+        .exec(db)
+        .await
+        .context("db: delete label in repository")?;
     Ok(result.rows_affected > 0)
 }
 
