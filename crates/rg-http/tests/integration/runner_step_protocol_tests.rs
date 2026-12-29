@@ -7869,6 +7869,11 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
     let (base, db) = spawn_test_app_with_db().await;
     let seeded = seed(&base, &db, "p12cache").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
     let client = reqwest::Client::new();
 
     // 0. A legacy single actions/cache job (no protocol-12 actions) still dispatches to protocol 11.
@@ -7992,7 +7997,7 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
         async move {
             let p = rg_db::ops::pipeline_ops::create_pipeline(
                 &db,
-                seeded.repo_id,
+                repo_id,
                 "1111111111111111111111111111111111111111",
                 ref_name,
                 "push",
@@ -8054,7 +8059,7 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     }
 
     // 2b. Renamed default branch (`main` -> `trunk`) switches fallback scope immediately.
-    let repo_row = rg_db::entities::repository::Entity::find_by_id(seeded.repo_id)
+    let repo_row = rg_db::entities::repository::Entity::find_by_id(repo_id)
         .one(&db)
         .await
         .unwrap()
@@ -8068,17 +8073,28 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     assert_eq!(miss_old_main.status(), StatusCode::NOT_FOUND);
 
     let trunk_job = make_ref_job("refs/heads/trunk", "trunk-run").await;
-    let up_trunk = put_versioned(trunk_job, "Linux-ключ-2", b"trunk-bytes".to_vec()).await;
+    // Also verify a long non-ASCII key (~400 UTF-8 bytes -> ~1200 percent-encoded header bytes) succeeds.
+    let long_utf8_key = format!("Linux-ключ-{}", "ж".repeat(180));
+    let up_trunk = put_versioned(trunk_job, &long_utf8_key, b"trunk-bytes".to_vec()).await;
     assert_eq!(up_trunk.status(), StatusCode::NO_CONTENT);
     let hit_trunk = post_restore(pr2_job, "Linux-ключ-3", vec!["Linux-ключ-"]).await;
     assert_eq!(hit_trunk.status(), StatusCode::OK);
+    let trunk_matched = urlencoding::decode(
+        hit_trunk
+            .headers()
+            .get("x-plombir-git-cache-matched-key")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trunk_matched, long_utf8_key);
     assert_eq!(hit_trunk.bytes().await.unwrap().as_ref(), b"trunk-bytes");
 
     // 3. Versioned cache rows are counted in repository cache storage/entry totals.
-    let (entry_count, total_bytes) =
-        rg_db::ops::ci_retention_ops::repo_cache_usage(&db, seeded.repo_id)
-            .await
-            .unwrap();
+    let (entry_count, total_bytes) = rg_db::ops::ci_retention_ops::repo_cache_usage(&db, repo_id)
+        .await
+        .unwrap();
     assert_eq!(entry_count, 3);
     assert_eq!(
         total_bytes,

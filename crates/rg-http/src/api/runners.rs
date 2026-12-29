@@ -3735,7 +3735,7 @@ pub async fn download_cache(
     };
     let mut expired_seen = false;
     let mut live = None;
-    for key_hash in scope.restore_hashes(key) {
+    for key_hash in scope.restore_hashes(&key) {
         // The row is the handle on the archive, not a hint about it: every
         // publication is written under its own name, so a file this lookup
         // cannot reach is residue rather than a cache.
@@ -4143,23 +4143,9 @@ pub async fn upload_cache(
     if !has_a_cache(&job) {
         return AppError::bad_request("job has no cache configuration").into_response();
     }
-    let raw_key = match cache_key_header(&headers) {
+    let key = match cache_key_header(&headers) {
         Ok(key) => key,
         Err(error) => return error.into_response(),
-    };
-    let key: std::borrow::Cow<'_, str> = if headers
-        .get("x-plombir-git-cache-key-encoded")
-        .and_then(|v| v.to_str().ok())
-        == Some("1")
-    {
-        match urlencoding::decode(raw_key) {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                return AppError::bad_request("invalid percent-encoded x-cache-key").into_response()
-            }
-        }
-    } else {
-        std::borrow::Cow::Borrowed(raw_key)
     };
     let version = match headers.get("x-plombir-git-cache-version") {
         Some(value) => match value.to_str() {
@@ -4416,11 +4402,24 @@ async fn cache_entry_for_download(
         .map_err(AppError::from)
 }
 
-fn cache_key_header(headers: &HeaderMap) -> Result<&str, AppError> {
-    let key = headers
+fn cache_key_header(headers: &HeaderMap) -> Result<std::borrow::Cow<'_, str>, AppError> {
+    let raw = headers
         .get("x-cache-key")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::bad_request("missing x-cache-key header"))?;
+    let encoded = headers
+        .get("x-plombir-git-cache-key-encoded")
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
+    let key = if encoded {
+        if raw.is_empty() || raw.len() > 512 * 3 {
+            return Err(AppError::bad_request("cache key must contain 1-512 bytes"));
+        }
+        urlencoding::decode(raw)
+            .map_err(|_| AppError::bad_request("invalid percent-encoded x-cache-key"))?
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     if key.is_empty() || key.len() > 512 {
         return Err(AppError::bad_request("cache key must contain 1-512 bytes"));
     }
