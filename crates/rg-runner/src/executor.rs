@@ -112,6 +112,7 @@ impl std::error::Error for NoArtifactFiles {}
 /// empty archive: publishing one would show an artifact on the pipeline whose
 /// emptiness is only discovered by whoever unpacks it. The writing stops at
 /// `most` bytes ([`rg_process::archive_limit`]).
+#[cfg(test)]
 pub(crate) fn pack_artifact(
     workspace: &std::path::Path,
     paths: &[String],

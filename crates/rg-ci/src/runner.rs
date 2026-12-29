@@ -4495,8 +4495,11 @@ mod tests {
         };
         type Packer =
             fn(&std::path::Path, &[String], &std::path::Path, Option<u64>, &Stop) -> Result<()>;
+        let pack_artifact_default: Packer = |ws, paths, archive, most, stop| {
+            pack_archive_from(ws, paths, archive, most, stop, true)
+        };
         let packers: [(&str, Packer); 2] = [
-            ("artifact", pack_archive_from),
+            ("artifact", pack_artifact_default),
             ("cache", PipelineRunner::pack_cache_archive),
         ];
         for (what, pack) in packers {
@@ -10153,6 +10156,7 @@ esac
             &archive,
             Some(most),
             &Stop::default(),
+            true,
         )
         .expect_err("it does not fit");
         assert!(archive_limit::refusal(&error).is_some(), "{error:#}");
@@ -10163,6 +10167,7 @@ esac
             &archive,
             None,
             &Stop::default(),
+            true,
         )
         .unwrap();
         assert!(std::fs::metadata(&archive).unwrap().len() > 4 * 1024 * 1024);
