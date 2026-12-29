@@ -192,6 +192,9 @@ const ALLOWED_WITHOUT_CONSUMER = new Map([
   // The MCP endpoint: an MCP client (an AI agent) speaks JSON-RPC to it with a
   // bot's token; the settings page only names its URL (card_60a80311d512).
   ['POST /api/v1/mcp', 'agent'],
+  // The tool `ask_question`: only the token of an agent run may ask, and a person
+  // writes a comment instead (card_ea30e1eef818).
+  ['POST /api/v1/repos/{owner}/{name}/issues/{number}/agent-question', 'agent'],
   ['POST /api/v1/repos/{owner}/{name}/webhooks/external/ci', 'external-webhook'],
 ]);
 

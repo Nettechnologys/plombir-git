@@ -312,6 +312,19 @@ const FOREIGN: &[Occupied] = &[
         by: &["CREATE INDEX idx_oci_upload_account_id ON oci_upload (id)"],
         named: "idx_oci_upload_account_id",
     },
+    Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &[
+            "CREATE TABLE agent_run_questions (id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, body TEXT NOT NULL)",
+        ],
+        named: "agent_run_questions",
+    },
+    Occupied {
+        migration: "m20261228_000073_agent_run_questions",
+        by: &["ALTER TABLE agent_runs ADD COLUMN answer_comment_id VARCHAR(20) NULL"],
+        named: "answer_comment_id",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

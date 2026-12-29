@@ -191,6 +191,7 @@ const TRANSPORTS: &[&str] = &["oci.rs", "api/lfs.rs", "api/lfs_locks.rs", "ws.rs
 const PREDICATES: &[&str] = &[
     "can_read_repo",
     "can_write_repo",
+    "can_write_repo_uncached",
     "can_admin_repo",
     "can_read",
     "can_write",
@@ -495,9 +496,9 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     ),
     (
         "rg-core/src/agent/run.rs",
-        "withdrawn",
+        "lost_access",
         "whether an active run may go on: the subjects are the person who started it and the bot, \
-         not whoever took their access away, and recovery asks it every minute with no request",
+         checked for recovery and again when either runner claims the job",
     ),
     (
         "rg-core/src/agent/run.rs",
@@ -1205,11 +1206,10 @@ fn the_permission_predicates_are_not_decided_in_the_other_crates_either() {
     let mut offenders = home_offenders(
         PREDICATE_HOME,
         PREDICATES,
-        // None of the family asks another one, so in its home a call is as much
-        // of an offence as anywhere. That the functions there are told apart is
-        // what the count of the membership guard below is about.
-        |_, _| false,
-        0,
+        // Only the cache wrapper delegates to the very same write check that
+        // launch transactions use directly. Pin both ends of that call.
+        |enclosing, name| enclosing == "can_write_repo" && name == "can_write_repo_uncached",
+        1,
     );
     let (mut elsewhere, scanned) = other_crate_offenders(
         PREDICATES,

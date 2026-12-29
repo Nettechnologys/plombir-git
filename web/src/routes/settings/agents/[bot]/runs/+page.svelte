@@ -95,70 +95,81 @@
   {:else if runList.length === 0}
     <div class="empty-state">{t('agent_runs.empty')}</div>
   {:else}
-    <table class="run-table">
-      <thead>
-        <tr>
-          <th>{t('agent_runs.col_status')}</th>
-          <th>{t('agent_runs.col_where')}</th>
-          <th>{t('agent_runs.col_result')}</th>
-          <th>{t('agent_runs.col_duration')}</th>
-          <th>{t('agent_runs.col_started')}</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each runList as run (run.id)}
-          <tr class="agent-run" data-run={run.id} data-status={run.status}>
-            <td>
-              <span class="agent-run-status status-{run.status}">
-                {t(`agent_runs.status.${run.status}`, undefined, formatTranslationFallback(run.status))}
-              </span>
-            </td>
-            <td>
-              {#if run.repository}
-                <a href={`/${run.repository}`}>{run.repository}</a>
-                {#if run.issue_number !== null}
-                  · <a class="agent-run-issue" href={`/${run.repository}/issues/${run.issue_number}`}>
-                    {t('agent_runs.issue', { number: run.issue_number })}
+    <div class="table-wrap">
+      <table class="run-table">
+        <thead>
+          <tr>
+            <th>{t('agent_runs.col_status')}</th>
+            <th>{t('agent_runs.col_where')}</th>
+            <th>{t('agent_runs.col_result')}</th>
+            <th>{t('agent_runs.col_duration')}</th>
+            <th>{t('agent_runs.col_started')}</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each runList as run (run.id)}
+            <tr class="agent-run" data-run={run.id} data-status={run.status}>
+              <td>
+                <span class="agent-run-status status-{run.status}">
+                  {t(`agent_runs.status.${run.status}`, undefined, formatTranslationFallback(run.status))}
+                </span>
+              </td>
+              <td>
+                {#if run.repository}
+                  <a href={`/${run.repository}`}>{run.repository}</a>
+                  {#if run.issue_number !== null}
+                    · <a class="agent-run-issue" href={`/${run.repository}/issues/${run.issue_number}`}>
+                      {t('agent_runs.issue', { number: run.issue_number })}
+                    </a>
+                  {/if}
+                {/if}
+              </td>
+              <td>
+                {#if run.pull_request_number !== null && run.repository}
+                  <a class="agent-run-pr" href={`/${run.repository}/pulls/${run.pull_request_number}`}>
+                    {t('agent_runs.pull_request', { number: run.pull_request_number })}
                   </a>
                 {/if}
-              {/if}
-            </td>
-            <td>
-              {#if run.pull_request_number !== null && run.repository}
-                <a class="agent-run-pr" href={`/${run.repository}/pulls/${run.pull_request_number}`}>
-                  {t('agent_runs.pull_request', { number: run.pull_request_number })}
-                </a>
-              {/if}
-              {#if run.failure_reason && run.status !== 'succeeded'}
-                <div class="agent-run-reason">{run.failure_reason}</div>
-              {/if}
-              {#if run.pipeline_id !== null && run.repository}
-                <div>
-                  <a class="agent-run-log" href={agentRunLogHref(run.repository, run.pipeline_id)}>
-                    {run.active ? t('agent_runs.live_log') : t('agent_runs.log')}
-                  </a>
-                </div>
-              {/if}
-            </td>
-            <td class="agent-run-duration">{formatRunDuration(run.duration_secs)}</td>
-            <td>{formatDate(run.created_at)}</td>
-            <td>
-              {#if run.can_cancel && run.active}
-                <button
-                  type="button"
-                  class="btn cancel-run"
-                  onclick={() => cancelRun(run)}
-                  disabled={cancellingRunId !== null}
-                >
-                  {cancellingRunId === run.id ? t('agent_runs.cancelling') : t('agent_runs.cancel')}
-                </button>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+                {#if run.question && run.issue_number !== null && run.repository}
+                  {#if run.question.comment_id !== null}
+                    <a class="agent-run-question" href={`/${run.repository}/issues/${run.issue_number}#comment-${run.question.comment_id}`}>
+                      {run.question.waiting ? t('agent_runs.question_waiting') : t('agent_runs.question')}
+                    </a>
+                  {:else}
+                    <span class="agent-run-question">{t('agent_runs.question_deleted')}</span>
+                  {/if}
+                {/if}
+                {#if run.failure_reason && run.status !== 'succeeded'}
+                  <div class="agent-run-reason">{run.failure_reason}</div>
+                {/if}
+                {#if run.pipeline_id !== null && run.repository}
+                  <div>
+                    <a class="agent-run-log" href={agentRunLogHref(run.repository, run.pipeline_id)}>
+                      {run.active ? t('agent_runs.live_log') : t('agent_runs.log')}
+                    </a>
+                  </div>
+                {/if}
+              </td>
+              <td class="agent-run-duration">{formatRunDuration(run.duration_secs)}</td>
+              <td>{formatDate(run.created_at)}</td>
+              <td>
+                {#if run.can_cancel && run.active}
+                  <button
+                    type="button"
+                    class="btn cancel-run"
+                    onclick={() => cancelRun(run)}
+                    disabled={cancellingRunId !== null}
+                  >
+                    {cancellingRunId === run.id ? t('agent_runs.cancelling') : t('agent_runs.cancel')}
+                  </button>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {/if}
 </div>
 
@@ -168,6 +179,7 @@
   .page-header { margin-bottom: 16px; }
   h1 { margin: 0 0 6px; font-size: 28px; }
   .page-header p, .muted { margin: 0; color: var(--text-secondary); }
+  .table-wrap { overflow-x: auto; }
   .run-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .run-table th, .run-table td {
     text-align: left;
@@ -180,9 +192,11 @@
     padding: 2px 8px;
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
     background: var(--bg-secondary);
   }
   .agent-run-status.status-succeeded { color: var(--success-text); }
+  .agent-run-status.status-asked { color: var(--warning-text); }
   .agent-run-status.status-failed,
   .agent-run-status.status-timed_out { color: var(--danger-text); }
   .agent-run-reason { color: var(--danger-text); }

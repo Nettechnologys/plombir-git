@@ -962,8 +962,15 @@ pub async fn add_comment(
     }: RepoAuthRead,
     Json(req): Json<CreateCommentRequest>,
 ) -> impl IntoResponse {
-    match rg_core::issue::add_comment(&state.db_pools(), repo_model.id, number, user_id, req.body)
-        .await
+    match rg_core::issue::add_comment_with_agent(
+        &state.db_pools(),
+        repo_model.id,
+        number,
+        user_id,
+        req.body,
+        &state.agent_run_launcher(),
+    )
+    .await
     {
         Ok(comment) => {
             match comment_response(

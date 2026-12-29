@@ -181,7 +181,7 @@ pub struct AgentRunGrant<'a> {
 /// nowhere else:
 ///
 /// - one repository, `repo` scope, kept off protected branches;
-/// - only the MCP tools of [`crate::agent::run::RUN_MCP_TOOLS`], plus the git
+/// - only the MCP tools of [`crate::agent::run::tools_of`], plus the git
 ///   transport (`allow_git`) — no other REST route;
 /// - writes only under `write_ref_prefix`, which must be the bot's own
 ///   `refs/heads/agent/<bot>/` or a branch under it, so no caller can hand a
@@ -238,7 +238,7 @@ pub fn agent_run_token_row(
             Utc::now() + chrono::Duration::seconds(grant.timeout_secs + AGENT_RUN_TOKEN_GRACE_SECS),
         ),
         repository_ids: Some(vec![grant.repository_id]),
-        mcp_tools: Some(crate::agent::run::RUN_MCP_TOOLS.join(",")),
+        mcp_tools: Some(crate::agent::run::tools_of(run).join(",")),
         deny_protected_merge: true,
         write_ref_prefix: Some(grant.write_ref_prefix.to_string()),
         allow_git: true,
