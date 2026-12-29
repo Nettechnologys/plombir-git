@@ -2827,7 +2827,7 @@ async fn run_github_import(
     // Step 7: Wiki
     if task.import_wiki {
         update_stage(db, task.id, "importing", 92, "Importing wiki...").await?;
-        stats.wiki_pages_imported = import_wiki_pages(
+        let wiki = import_wiki_pages(
             db,
             repo_id,
             wiki_clone_url(&task.source_url),
@@ -2835,8 +2835,8 @@ async fn run_github_import(
             wiki_staging_dir(repo_root, &task.target_owner, &task.target_name),
             source_credentials(&task.platform, &task.source_url, token),
             Some(importer),
-        )
-        .await?;
+        );
+        stats.wiki_pages_imported = turn.scope(wiki).await?;
         update_stage(
             db,
             task.id,
@@ -3218,7 +3218,7 @@ async fn run_gitlab_import(
     // wiki lives at the same address the user typed with one suffix added.
     if task.import_wiki {
         update_stage(db, task.id, "importing", 92, "Importing wiki...").await?;
-        stats.wiki_pages_imported = import_wiki_pages(
+        let wiki = import_wiki_pages(
             db,
             repo_id,
             wiki_clone_url(&task.source_url),
@@ -3226,8 +3226,8 @@ async fn run_gitlab_import(
             wiki_staging_dir(repo_root, &task.target_owner, &task.target_name),
             source_credentials(&task.platform, &task.source_url, token),
             Some(importer),
-        )
-        .await?;
+        );
+        stats.wiki_pages_imported = turn.scope(wiki).await?;
         update_stage(
             db,
             task.id,

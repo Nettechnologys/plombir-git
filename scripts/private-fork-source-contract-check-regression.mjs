@@ -13,10 +13,14 @@ const policy = path.resolve('crates/rg-core/src/pull_request/fork_source.rs');
 const mutations = [
   [service, 'fork_source::may_publish(', 'fork_source::unchecked('],
   [service, 'if frozen', 'if false'],
-  [service, 'fork_source::still_in_place(db, fork.as_deref())', 'unchecked(db, fork.as_deref())'],
-  [service, 'fork_source::still_in_place(db, fork).await?', 'unchecked(db, fork).await?'],
-  [service, 'fork_source::still_in_place(db, fork.as_ref()', 'unchecked(db, fork.as_ref()'],
-  [held, 'fork_source::still_in_place(&db, Some(&fork))', 'unchecked(&db, Some(&fork))'],
+  [service, 'fork_source::open(db, repo_root, &head_repo)', 'unchecked(db, repo_root, &head_repo)'],
+  [service, 'fork.as_ref().map_or(&*head_repo_path, ', 'named(&head_repo_path, '],
+  [service, 'fork.as_ref().map_or(&*head_path, ', 'named(&head_path, '],
+  [held, 'Arc::new(super::fork_source::open(', 'Arc::new(unchecked('],
+  [held, 'Some(super::fork_source::open(', 'Some(unchecked('],
+  [held, 'SourceAt::Fork(super::fork_source::open(', 'SourceAt::Fork(unchecked('],
+  [held, 'let held = super::fork_source::open(', 'let held = unchecked('],
+  [policy, 'hold_directory_of_for_request(db', 'open_directory(db'],
   [queue, 'fork_source::resolve(', 'fork_source::unchecked('],
   [policy, 'can_write_repo(', 'can_read_repo('],
   [policy, 'is_usable()', 'is_active'],
@@ -45,4 +49,4 @@ assert(checkDirectForkFetches(
   new Map([[bypass, 'fn bypass() { git.run(&[       ]); }']]),
   new Map([[bypass, 'fn bypass() { git.run(&["fetch"]); }']]),
 ).length, 'a new direct Git fetch bypass survived');
-console.log('Private fork source regression: 21 mutations rejected');
+console.log('Private fork source regression: 25 mutations rejected');

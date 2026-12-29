@@ -998,17 +998,6 @@ pub async fn play_job(
     {
         return AppError::from(closed).into_response();
     }
-    // Resolve the only fallible spawn prerequisite before publishing
-    // `pending`. The production CI engine's post-commit resume is an
-    // infallible task spawn; external-runner mode does not require a local bare
-    // repository at all, so existence is deliberately not asserted here.
-    let owner_display = match resolve_repo_storage_owner(&state, &repo, &owner).await {
-        Ok(owner) => owner,
-        Err(error) => return error.into_response(),
-    };
-    let repo_path = state
-        .repo_root
-        .join(format!("{}/{}.git", owner_display, name));
     let released = match rg_db::ops::pipeline_ops::play_manual_job_and_resume_pipeline_chain(
         &state.db,
         pipeline_id,
@@ -1031,7 +1020,6 @@ pub async fn play_job(
         .resume_pipeline(rg_core::ci::ResumePipelineParams {
             db: &state.db,
             repo_root: &state.repo_root,
-            repo_path: &repo_path,
             repo_id: repo.id,
             pipeline_id,
             docker_enabled: state.docker_enabled,

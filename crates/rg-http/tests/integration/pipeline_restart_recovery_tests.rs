@@ -23,7 +23,6 @@ use crate::common::{build_test_app_state, create_repo, register_full, setup_test
 struct ResumedPipeline {
     repo_id: i64,
     pipeline_id: i64,
-    repo_path: PathBuf,
 }
 
 /// A CI engine that records what it was asked to resume.
@@ -65,7 +64,6 @@ impl rg_core::ci::CiTrigger for RecordingCiEngine {
         let entry = ResumedPipeline {
             repo_id: params.repo_id,
             pipeline_id: params.pipeline_id,
-            repo_path: params.repo_path.to_path_buf(),
         };
         Box::pin(async move {
             self.resumed.lock().unwrap().push(entry);
@@ -89,8 +87,7 @@ struct Fixture {
 /// A real user and repository, plus an `AppState` whose CI engine records.
 ///
 /// The server is up because `create_repo` is the production path that puts the
-/// repository on disk under the owner directory the recovery has to rebuild
-/// from the database alone — the point of the `repo_path` assertion below.
+/// repository on disk.
 async fn fixture(owner: &str, repo_name: &str) -> Fixture {
     let (db, dir) = setup_test_db().await;
     let repo_root = dir.path().join("repos");
@@ -221,11 +218,6 @@ async fn a_pipeline_interrupted_by_a_restart_is_handed_back_to_a_runner() {
         vec![ResumedPipeline {
             repo_id: fixture.repo_id,
             pipeline_id,
-            // Rebuilt from the database alone — there is no request to read the
-            // owner off, which is why the recovery resolves it itself.
-            repo_path: fixture
-                .repo_root
-                .join(format!("{}/{}.git", fixture.owner, fixture.repo_name)),
         }],
         "the interrupted pipeline must be handed to a runner"
     );
@@ -325,9 +317,6 @@ async fn a_pipeline_whose_runner_died_inside_this_process_is_handed_to_a_new_one
         vec![ResumedPipeline {
             repo_id: fixture.repo_id,
             pipeline_id,
-            repo_path: fixture
-                .repo_root
-                .join(format!("{}/{}.git", fixture.owner, fixture.repo_name)),
         }],
         "a pipeline no runner is holding must be handed to one — `pending` on an instance with \
          no external runner has no producer at all"
@@ -513,9 +502,6 @@ async fn a_runner_removes_the_containers_of_a_canceled_pipeline(external_runners
         vec![ResumedPipeline {
             repo_id: fixture.repo_id,
             pipeline_id,
-            repo_path: fixture
-                .repo_root
-                .join(format!("{}/{}.git", fixture.owner, fixture.repo_name)),
         }],
         "the start of a server left the containers of a canceled pipeline at work"
     );

@@ -703,7 +703,6 @@ pub struct TriggerPipelineParams<'a> {
 pub struct AgentRunPipelineParams<'a> {
     pub db: &'a DatabaseConnection,
     pub repo_root: &'a Path,
-    pub repo_path: &'a Path,
     pub repo_id: i64,
     /// The default branch's head when the run was asked for.
     pub commit_sha: &'a str,
@@ -739,7 +738,6 @@ pub struct ResumePipelineParams<'a> {
     pub db: &'a DatabaseConnection,
     /// See [`TriggerPipelineParams::repo_root`].
     pub repo_root: &'a Path,
-    pub repo_path: &'a Path,
     pub repo_id: i64,
     pub pipeline_id: i64,
     pub docker_enabled: bool,

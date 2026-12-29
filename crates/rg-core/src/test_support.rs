@@ -131,6 +131,14 @@ impl TwoRepositories {
         std::fs::rename(self.at("other"), self.at("app")).unwrap();
         self.call(&self.other, "app").await;
     }
+
+    /// Both have their names again.
+    pub(crate) async fn swap_back(&self) {
+        std::fs::rename(self.at("app"), self.at("other")).unwrap();
+        self.call(&self.other, "other").await;
+        std::fs::rename(self.at("gone"), self.at("app")).unwrap();
+        self.call(&self.app, "app").await;
+    }
 }
 
 /// The `HEAD` of a repository, which whoever opens it has to wait for.

@@ -3505,8 +3505,11 @@ pub async fn download_workspace(
         Ok(None) => return AppError::not_found("pipeline not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    let directory =
-        rg_core::repo::reading::hold_directory_of(&state.db, &state.repo_root, pipeline.repo_id);
+    let directory = rg_core::repo::reading::hold_directory_of_for_request(
+        &state.db,
+        &state.repo_root,
+        pipeline.repo_id,
+    );
     let directory = match directory.await {
         Ok(directory) => directory,
         Err(error) => return AppError::from(error).into_response(),

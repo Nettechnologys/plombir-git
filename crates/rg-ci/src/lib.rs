@@ -488,7 +488,6 @@ async fn enqueue_agent_run_with_engine(
     let rg_core::ci::AgentRunPipelineParams {
         db,
         repo_root,
-        repo_path,
         repo_id,
         commit_sha,
         ref_name,
@@ -547,7 +546,6 @@ async fn enqueue_agent_run_with_engine(
     start_published_pipeline(PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -855,7 +853,6 @@ async fn resume_pipeline_with_engine(
         work,
         params.db,
         params.repo_root,
-        params.repo_path,
         params.repo_id,
         params.pipeline_id,
         params.docker_enabled,
@@ -982,7 +979,16 @@ async fn instance_action_repository(
     }
     let named = repo_root.join(format!("{namespace}/{}.git", repository.name));
     // By its id: no request waits here, and none takes the place of this.
-    let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repository.id).await?;
+    let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repository.id).await;
+    let held = match held {
+        Err(error) if error.is::<rg_core::error::NotFound>() => return Ok(None),
+        held => held?,
+    };
+    // It can have been withdrawn while the directory was looked for.
+    let now = rg_db::ops::repo_ops::find_by_id(db, repository.id).await?;
+    let Some(repository) = now.filter(|repository| repository.deleted_at.is_none()) else {
+        return Ok(None);
+    };
     Ok(Some(actions::InstanceRepository {
         directory: actions::ActionDirectory {
             named,
@@ -1393,7 +1399,6 @@ async fn trigger_pipeline_sent_by_with_engine(
     start_published_pipeline(PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -1426,7 +1431,6 @@ enum Published {
 struct PublishedPipeline<'a> {
     db: &'a sea_orm::DatabaseConnection,
     repo_root: &'a std::path::Path,
-    repo_path: &'a std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -1447,7 +1451,6 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     let PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -1492,7 +1495,6 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
             RunnerWork::Everything,
             db,
             repo_root,
-            repo_path,
             repo_id,
             pipeline_id,
             docker_enabled,
@@ -3784,12 +3786,9 @@ async fn go_on(
     db: &sea_orm::DatabaseConnection,
     pipeline: &rg_db::entities::pipeline::Model,
 ) -> Result<()> {
-    let (owner, name) = rg_core::repo::service::repository_identity(db, pipeline.repo_id).await?;
-    let repo_path = context.repo_root.join(format!("{owner}/{name}.git"));
     let resumed = context.ci_engine.resume_pipeline(ResumePipelineParams {
         db,
         repo_root: &context.repo_root,
-        repo_path: &repo_path,
         repo_id: pipeline.repo_id,
         pipeline_id: pipeline.id,
         docker_enabled: context.docker_enabled,
@@ -3868,37 +3867,11 @@ enum RunnerWork {
     TakeBack,
 }
 
-/// How often a runner that starts asks for a repository that is being renamed. Each time
-/// waits a little by itself.
-const LOOKS_FOR_A_REPOSITORY: usize = 30;
-
-/// The git directory of `repo_id` for as long as its pipeline runs. The path the pipeline
-/// was triggered with can lead to another repository by now, or nowhere.
-async fn directory_to_run_from(
-    db: &sea_orm::DatabaseConnection,
-    repo_root: &std::path::Path,
-    repo_id: i64,
-) -> Result<rg_core::platform::held_directory::HeldDirectory> {
-    let mut looks = 1;
-    loop {
-        let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repo_id).await;
-        match held {
-            Err(error)
-                if error.is::<rg_core::error::TryAgain>() && looks < LOOKS_FOR_A_REPOSITORY =>
-            {
-                looks += 1;
-            }
-            answer => return answer,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_internal_runner(
     work: RunnerWork,
     db: &sea_orm::DatabaseConnection,
     repo_root: &std::path::Path,
-    repo_path: &std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -3911,7 +3884,6 @@ fn spawn_internal_runner(
     let db_clone = db.clone();
     let engine = engine.clone();
     let repo_root_owned = repo_root.to_path_buf();
-    let repo_path_owned = repo_path.to_path_buf();
     let jwt_secret_owned = jwt_secret.map(str::to_string);
     let encryption_key_owned = encryption_key.map(str::to_string);
     let oidc_token_url =
@@ -3935,24 +3907,9 @@ fn spawn_internal_runner(
     rg_core::task_tracker::ci_tracker().spawn(rg_core::ci::embedded_runners::holding(
         lease,
         async move {
-            let directory =
-                match directory_to_run_from(&db_clone, &repo_root_owned, repo_id).await {
-                    Ok(directory) => Some(std::sync::Arc::new(directory)),
-                    Err(error) => {
-                        // The job says what is wrong with the path it gets.
-                        tracing::warn!(
-                            pipeline_id,
-                            repo_id,
-                            error = %format!("{error:#}"),
-                            "the repository of a pipeline was not found by its id"
-                        );
-                        None
-                    }
-                };
-            let mut runner = build_internal_runner(
+            let runner = build_internal_runner(
                 db_clone,
                 &repo_root_owned,
-                &repo_path_owned,
                 repo_id,
                 pipeline_id,
                 docker_enabled,
@@ -3962,9 +3919,6 @@ fn spawn_internal_runner(
                 oidc_token_url,
                 &engine,
             );
-            if let Some(directory) = directory {
-                runner.set_directory(directory);
-            }
             let ended = match work {
                 RunnerWork::Everything => runner.run().await,
                 RunnerWork::TakeBack => runner.take_back().await,
@@ -3980,7 +3934,6 @@ fn spawn_internal_runner(
 fn build_internal_runner(
     db: sea_orm::DatabaseConnection,
     repo_root: &std::path::Path,
-    repo_path: &std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -3990,23 +3943,13 @@ fn build_internal_runner(
     oidc_token_url: Option<String>,
     engine: &CiEngine,
 ) -> PipelineRunner {
-    let mut runner = if docker_enabled {
-        PipelineRunner::new_with_job_timeout(
-            db,
-            repo_root,
-            repo_path,
-            pipeline_id,
-            engine.job_timeout_secs,
-        )
-    } else {
-        PipelineRunner::new_local_only_with_job_timeout(
-            db,
-            repo_root,
-            repo_path,
-            pipeline_id,
-            engine.job_timeout_secs,
-        )
-    };
+    let mut runner = PipelineRunner::with_job_timeout(
+        db,
+        repo_root,
+        pipeline_id,
+        docker_enabled,
+        engine.job_timeout_secs,
+    );
     runner.set_repo_id(repo_id);
     runner.set_allow_host_runner(allow_host_runner);
     runner.set_runner_labels(engine.runner_labels().to_vec());
@@ -7250,7 +7193,6 @@ mod notification_wiring_tests {
             RunnerWork::Everything,
             &db,
             std::path::Path::new("/nonexistent"),
-            std::path::Path::new("/nonexistent/owner/repo.git"),
             1,
             pipeline_id,
             false,
@@ -7284,7 +7226,6 @@ mod notification_wiring_tests {
             let runner = build_internal_runner(
                 db.clone(),
                 std::path::Path::new("/srv/repos"),
-                std::path::Path::new("/srv/repos/o/r.git"),
                 1,
                 2,
                 docker_enabled,
@@ -7321,7 +7262,6 @@ mod notification_wiring_tests {
             let runner = build_internal_runner(
                 db.clone(),
                 std::path::Path::new("/srv/repos"),
-                std::path::Path::new("/srv/repos/o/r.git"),
                 1,
                 2,
                 true,
@@ -8756,6 +8696,41 @@ mod matrix_tests {
         }
     }
 
+    /// The repository of a pipeline cannot be opened, and where it was when the pipeline
+    /// was triggered there is another one with the same commit. The pipeline fails and
+    /// says why, and nothing of it runs from there.
+    #[tokio::test]
+    async fn a_pipeline_without_its_repository_does_not_run_from_another() {
+        let config = b"stages: [build]\ncompile:\n  stage: build\n  script:\n    - echo ran\n";
+        let (temp, sha, db, user, repo) = concurrency_fixture(config, "unopened.db").await;
+        let storage = tempfile::tempdir().unwrap();
+        let namespace = storage.path().join(&user.username);
+        std::fs::create_dir_all(&namespace).unwrap();
+        std::fs::write(namespace.join(format!("{}.git", repo.name)), "").unwrap();
+
+        let trigger = TriggerPipelineParams {
+            repo_root: storage.path(),
+            external_runners: false,
+            allow_host_runner: true,
+            ..concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push")
+        };
+        let pipeline_id = trigger_pipeline(trigger, &CiNotifications::default()).await;
+        let pipeline_id = pipeline_id.expect("the pipeline is recorded");
+        for _ in 0..600 {
+            if !rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert_eq!(pipeline_status(&db, pipeline_id).await, "failed");
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id);
+        let log = jobs.await.unwrap().remove(0).log.unwrap_or_default();
+        assert!(log.contains("could not open the repository"), "{log}");
+        assert!(!log.contains("ran"), "{log}");
+        assert!(!temp.path().join(".git/worktrees").exists());
+    }
+
     /// The repository of a pipeline is renamed before its runner starts, and once more
     /// while a job runs. The job has the commit to work on, and afterwards nothing of its
     /// workspace is left in the repository.
@@ -8792,7 +8767,6 @@ mod matrix_tests {
             RunnerWork::Everything,
             &db,
             storage.path(),
-            &at(&repo.name),
             repo.id,
             pipeline_id,
             false,
@@ -24885,6 +24859,48 @@ mod composite_action_tests {
             &[("action.yml", "another's")],
         );
         assert_eq!(of(found.directory.path()), tree);
+    }
+
+    /// An action is deleted, or made private, while its directory is waited for. It is
+    /// not there then, or as private as it is by now.
+    #[tokio::test]
+    async fn an_action_withdrawn_meanwhile_is_withdrawn() {
+        use rg_core::operation_lock::{self, Subject};
+        use sea_orm::ActiveModelTrait as _;
+
+        for deleted in [true, false] {
+            let fixture = fixture(CALLER).await;
+            let (db, root) = (&fixture.db, fixture.temp.path());
+            let (action, _) =
+                rg_core::repo::service::find_repo_and_namespace_by_owner_name(db, "tools", "greet")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let lock = operation_lock::take(root, Subject::Repository(action.id));
+            let lock = lock.await.unwrap();
+            let at = |name: &str| root.join(format!("tools/{name}.git"));
+            std::fs::rename(at("greet"), at("away")).unwrap();
+
+            let withdrawn = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let mut row: rg_db::entities::repository::ActiveModel = action.into();
+                if deleted {
+                    row.deleted_at = Set(Some(chrono::Utc::now()));
+                } else {
+                    row.is_private = Set(true);
+                    std::fs::rename(at("away"), at("greet")).unwrap();
+                }
+                row.update(db).await.unwrap();
+                drop(lock);
+            };
+            let looked = instance_action_repository(db, root, "tools", "greet");
+            let (found, ()) = tokio::join!(looked, withdrawn);
+            let found = found.expect("an action that is gone is no failure");
+            assert_eq!(
+                found.map(|action| action.is_private),
+                (!deleted).then_some(true)
+            );
+        }
     }
 
     /// An action the instance does not hold comes from the upstream when the

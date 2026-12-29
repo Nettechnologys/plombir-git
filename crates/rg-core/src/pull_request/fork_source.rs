@@ -11,6 +11,8 @@ use rg_db::entities::{pull_request, repository};
 use rg_db::ops::{pull_request_ops, repo_ops, user_ops};
 use sea_orm::DatabaseConnection;
 
+use crate::platform::held_directory::HeldDirectory;
+
 pub(crate) const UNAVAILABLE: &str =
     "head repository is no longer available to the pull request author";
 
@@ -60,25 +62,24 @@ pub(crate) async fn resolve(db: &DatabaseConnection, pr: &pull_request::Model) -
     Ok(Source::Available(Box::new(repository)))
 }
 
-/// Refuse what was read from the directory of `fork`, if that was found by a name the
-/// fork has lost since. The name can be another repository's by then, and the directory
-/// that one's. The row loses the name first, so one that is still what it was says
-/// whose directory has been read.
-///
-/// Asked once everything is read, of a failure too, and before any of it is kept.
-pub(super) async fn still_in_place(
+/// Open the directory of `fork`, which the caller has found readable. Everything of a
+/// fork is read through what is open here, until the last of it is read: its name can be
+/// another repository's by then, and a private one's.
+pub(super) async fn open(
     db: &DatabaseConnection,
-    fork: Option<&repository::Model>,
-) -> Result<()> {
-    if let Some(fork) = fork {
-        if !repo_ops::is_where_it_was(db, fork).await? {
-            return Err(crate::error::try_again(
-                "the head repository was renamed, transferred or deleted while it was read; \
-                 try again",
-            ));
+    repo_root: &Path,
+    fork: &repository::Model,
+) -> Result<HeldDirectory> {
+    let held = crate::repo::reading::hold_directory_of_for_request(db, repo_root, fork.id).await;
+    held.map_err(|error| {
+        // It was there a moment ago. Whoever asks again is told what a pull request
+        // without its fork is.
+        if error.is::<crate::error::NotFound>() {
+            crate::error::try_again("the head repository was deleted right now; try again")
+        } else {
+            error
         }
-    }
-    Ok(())
+    })
 }
 
 pub(crate) async fn is_live(db: &DatabaseConnection, pr: &pull_request::Model) -> Result<bool> {

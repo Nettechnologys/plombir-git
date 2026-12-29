@@ -149,6 +149,24 @@ pub async fn hold_directory_of(
     repo_root: &Path,
     repo_id: i64,
 ) -> Result<HeldDirectory> {
+    follow_directory_of(None, db, repo_root, repo_id).await
+}
+
+/// [`hold_directory_of`], for a request.
+pub async fn hold_directory_of_for_request(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+) -> Result<HeldDirectory> {
+    follow_directory_of(Some(&PLACES_TO_WAIT), db, repo_root, repo_id).await
+}
+
+async fn follow_directory_of(
+    places: Option<&Semaphore>,
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+) -> Result<HeldDirectory> {
     let address = || super::service::current_address(db, repo_id);
     let mut now = address().await?;
     let mut at_rest = None;
@@ -170,7 +188,18 @@ pub async fn hold_directory_of(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && at_rest.is_none() => {
-                at_rest = Some(settled(repo_root, repo_id).await?);
+                at_rest = Some(match places {
+                    Some(places) => settled_for_request(places, repo_root, repo_id).await?,
+                    None => settled(repo_root, repo_id).await?,
+                });
+                now = address().await?;
+            }
+            // Nobody moves it, and it is not there: a rename or a deletion was cut off by
+            // the end of its server, and is undone or finished later.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let missing = unusable(&directory, &error);
+                tracing::warn!(repo_id, "a repository is not where its row says: {missing}");
+                return Err(is_moving());
             }
             Err(error) => return Err(unusable(&directory, &error)),
         }
@@ -207,11 +236,10 @@ mod tests {
             assert_eq!(whose(&held).unwrap(), name);
         }
 
-        // Nobody moves it, and it is not there: the storage is at fault.
-        std::fs::remove_dir_all(at("gone")).unwrap();
+        // Nobody moves it, and it is not there, as after a rename that was cut off.
+        std::fs::rename(at("gone"), at("moved")).unwrap();
         let missing = hold_directory_of(db, root, app.id).await.unwrap_err();
-        assert!(!missing.is::<crate::error::NotFound>(), "{missing:#}");
-        assert!(!missing.is::<crate::error::TryAgain>(), "{missing:#}");
+        assert!(missing.is::<crate::error::TryAgain>(), "{missing:#}");
     }
 
     /// The directory is at its new address, and the row still says the old one.
@@ -306,6 +334,16 @@ mod tests {
 
         let begun = std::time::Instant::now();
         let refused = ask().await.map(drop).unwrap_err();
+        assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        // Nor does one that knows the repository by its id.
+        let repos = TwoRepositories::new().await;
+        let (db, at, app) = (&repos.db, repos.root.path(), repos.app.id);
+        let _moving = operation_lock::take(at, Subject::Repository(app))
+            .await
+            .unwrap();
+        std::fs::rename(repos.at("app"), repos.at("gone")).unwrap();
+        let by_id = follow_directory_of(Some(&places), db, at, app).await;
+        let refused = by_id.map(drop).unwrap_err();
         assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
         assert!(begun.elapsed() < PATIENCE, "it waited");
 

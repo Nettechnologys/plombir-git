@@ -52,9 +52,9 @@ use rg_db::entities::repository::Model as Repository;
 use rg_db::ops::pull_request_ops::{self, CommitRole, NamedCommit};
 use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
-use tokio::runtime::Handle;
 
 use crate::blocking::change_repository;
+use crate::platform::held_directory::HeldDirectory;
 use crate::repo::objects;
 
 use super::scratch_ref::ScratchRef;
@@ -330,39 +330,31 @@ impl ImportedCommits {
     }
 }
 
-/// Bring `branch` of `fork`, which is at `fork_path`, into the repository and hold
-/// `sha` of it, or whatever the branch points at. Nothing is held of a directory that
-/// was another repository's by the time it was read.
+/// Bring `branch` of `fork` into the repository and hold `sha` of it, or whatever the
+/// branch points at.
 ///
 /// Whether the pull request may read the fork is the caller's to have asked
 /// ([`super::fork_source`]). `private-fork-source-contract-check` names the
 /// callers and checks that they did.
 pub(super) async fn bring_from_fork(
-    db: &DatabaseConnection,
     repo_path: &Path,
-    fork: &Repository,
-    fork_path: &Path,
+    fork: Arc<HeldDirectory>,
     branch: &str,
     sha: Option<&str>,
 ) -> Result<PendingCommit> {
-    let (into, from, fetch_ref, sha) = (
+    let (into, fetch_ref, sha) = (
         repo_path.to_path_buf(),
-        fork_path.to_path_buf(),
         format!("refs/heads/{branch}"),
         sha.map(str::to_string),
     );
-    let (db, fork, runtime) = (db.clone(), fork.clone(), Handle::current());
     change_repository("fetching a fork's head", move || {
         let scratch = ScratchRef::new(&into);
         let git = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let fetched = run_fork_fetch(git, &from, &fetch_ref, scratch.name(), &into)
+        run_fork_fetch(git, fork.path(), &fetch_ref, scratch.name(), &into)
             .and_then(|output| output.ensure_success())
-            .context("failed to fetch pull request head branch");
-        // Asked on this thread, which the scratch ref does not leave.
-        runtime.block_on(super::fork_source::still_in_place(&db, Some(&fork)))?;
-        fetched?;
+            .context("failed to fetch pull request head branch")?;
         let tip = resolve_ref_sha(&into, scratch.name())?;
         PendingCommit::local_blocking(into, sha.unwrap_or(tip))
     })
@@ -501,16 +493,8 @@ pub(crate) async fn follow_with(
                 if held.contains(&(head, sha.to_string())) {
                     return Ok(());
                 }
-                let fork_path = path_of(db, repo_root, &fork).await?;
-                let pending = bring_from_fork(
-                    db,
-                    &base_path,
-                    &fork,
-                    &fork_path,
-                    &pr.head_branch,
-                    Some(sha),
-                )
-                .await?;
+                let fork = Arc::new(super::fork_source::open(db, repo_root, &fork).await?);
+                let pending = bring_from_fork(&base_path, fork, &pr.head_branch, Some(sha)).await?;
                 let replaced = replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await;
                 pending.discard().await;
                 replaced
@@ -802,16 +786,19 @@ async fn pushed_since(
     pr: &PullRequest,
     sha: &str,
 ) -> Result<bool> {
-    let source_path = match super::fork_source::resolve(db, pr).await? {
+    let fork = match super::fork_source::resolve(db, pr).await? {
         super::fork_source::Source::Unavailable => return Ok(false),
-        super::fork_source::Source::SameRepository => repo_path.to_path_buf(),
-        super::fork_source::Source::Available(fork) => path_of(db, repo_root, &fork).await?,
+        super::fork_source::Source::SameRepository => None,
+        super::fork_source::Source::Available(fork) => {
+            Some(super::fork_source::open(db, repo_root, &fork).await?)
+        }
     };
-    let Some(tip) = branch_tip(&source_path, &pr.head_branch).await? else {
+    let source = fork.as_ref().map_or(repo_path, |fork| fork.path());
+    let Some(tip) = branch_tip(source, &pr.head_branch).await? else {
         return Ok(false);
     };
-    let there = kept_refs::present(&source_path, vec![sha.to_string()]).await?;
-    if !there.contains(sha) || !kept_refs::is_ancestor(&source_path, sha, &tip).await? {
+    let there = kept_refs::present(source, vec![sha.to_string()]).await?;
+    if !there.contains(sha) || !kept_refs::is_ancestor(source, sha, &tip).await? {
         return Ok(false);
     }
     follow_with(db, repo_root, pr, &tip).await?;
@@ -1053,12 +1040,17 @@ pub(crate) async fn lagging_heads(
 ) -> Result<Vec<LaggingHead>> {
     let mut lagging = Vec::new();
     for pr in pull_request_ops::list_open_in_repo(db, repository.id).await? {
-        let Some(source) = readable_source(db, repo_root, repository, &pr).await? else {
-            continue;
-        };
         // One unreadable repository must not hide the others' pull requests.
-        let tip = match branch_tip(&source.path, &pr.head_branch).await {
+        let read = async {
+            let Some(source) = readable_source(db, repo_root, repository, &pr).await? else {
+                return Ok(None);
+            };
+            let tip = branch_tip(source.path(), &pr.head_branch).await?;
+            Ok(tip.map(|tip| (source.repo_id, tip)))
+        };
+        let tip = match read.await {
             Ok(tip) => tip,
+            Err(error) if rg_db::is_database_error(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     pr_id = pr.id,
@@ -1068,12 +1060,14 @@ pub(crate) async fn lagging_heads(
                 continue;
             }
         };
-        let Some(tip) = tip.filter(|tip| pr.head_sha.as_deref() != Some(tip.as_str())) else {
+        let Some((source_id, tip)) =
+            tip.filter(|(_, tip)| pr.head_sha.as_deref() != Some(tip.as_str()))
+        else {
             continue;
         };
         lagging.push(LaggingHead {
             pr_id: pr.id,
-            source_id: source.repo_id,
+            source_id,
             branch: pr.head_branch,
             recorded: pr.head_sha,
             tip,
@@ -1085,7 +1079,22 @@ pub(crate) async fn lagging_heads(
 /// The repository a pull request is opened from.
 struct HeadSource {
     repo_id: i64,
-    path: PathBuf,
+    at: SourceAt,
+}
+
+enum SourceAt {
+    /// The pull request's own repository.
+    Here(PathBuf),
+    Fork(HeldDirectory),
+}
+
+impl HeadSource {
+    fn path(&self) -> &Path {
+        match &self.at {
+            SourceAt::Here(path) => path,
+            SourceAt::Fork(held) => held.path(),
+        }
+    }
 }
 
 /// `None` when `pr`, one of `repository`, may not read its source any more.
@@ -1095,17 +1104,17 @@ async fn readable_source(
     repository: &Repository,
     pr: &PullRequest,
 ) -> Result<Option<HeadSource>> {
-    let fork = match super::fork_source::resolve(db, pr).await? {
-        super::fork_source::Source::Unavailable => return Ok(None),
-        super::fork_source::Source::SameRepository => None,
-        super::fork_source::Source::Available(fork) => Some(fork),
-    };
-    let source = fork.as_deref().unwrap_or(repository);
-    let owner = repository_namespace(db, source).await?;
-    Ok(Some(HeadSource {
-        repo_id: source.id,
-        path: repo_root.join(format!("{owner}/{}.git", source.name)),
-    }))
+    Ok(match super::fork_source::resolve(db, pr).await? {
+        super::fork_source::Source::Unavailable => None,
+        super::fork_source::Source::SameRepository => Some(HeadSource {
+            repo_id: repository.id,
+            at: SourceAt::Here(path_of(db, repo_root, repository).await?),
+        }),
+        super::fork_source::Source::Available(fork) => Some(HeadSource {
+            repo_id: fork.id,
+            at: SourceAt::Fork(super::fork_source::open(db, repo_root, &fork).await?),
+        }),
+    })
 }
 
 /// How often a pull request that others move as well is looked at again.
@@ -1135,7 +1144,7 @@ pub(super) async fn follow_opened(
         let Some(source) = readable_source(db, repo_root, &repository, &pr).await? else {
             return Ok(None);
         };
-        let Some(tip) = branch_tip(&source.path, &pr.head_branch)
+        let Some(tip) = branch_tip(source.path(), &pr.head_branch)
             .await?
             .filter(|tip| pr.head_sha.as_deref() != Some(tip.as_str()))
         else {
@@ -1184,12 +1193,12 @@ async fn head_still_in_a_fork(
     else {
         return Ok(false);
     };
-    let fork_path = path_of(db, repo_root, &fork).await?;
-    let Some(tip) = branch_tip(&fork_path, &pr.head_branch).await? else {
+    let held = super::fork_source::open(db, repo_root, &fork).await?;
+    let Some(tip) = branch_tip(held.path(), &pr.head_branch).await? else {
         return Ok(false);
     };
-    let in_fork = kept_refs::present(&fork_path, vec![sha.to_string()]).await?;
-    if !in_fork.contains(sha) || !kept_refs::is_ancestor(&fork_path, sha, &tip).await? {
+    let in_fork = kept_refs::present(held.path(), vec![sha.to_string()]).await?;
+    if !in_fork.contains(sha) || !kept_refs::is_ancestor(held.path(), sha, &tip).await? {
         return Ok(false);
     }
     follow_with(db, repo_root, &pr, sha).await?;
@@ -1234,40 +1243,66 @@ mod tests {
         !git(bare, &["for-each-ref", &contains, &refs_of(PR)]).is_empty()
     }
 
-    /// A fork loses its name to another repository before it is read. What was read then
-    /// is not the fork's, and no ref of the pull request's repository gets it.
+    /// The name of a fork is a private repository's just while the fork is read, and the
+    /// fork has it again by the time that is over. Not an object of the other one gets
+    /// into the pull request's repository.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_head_is_not_brought_from_whoever_has_the_name_of_the_fork() {
         use crate::test_support::{AwaitedHead, TwoRepositories};
 
         let repos = TwoRepositories::new().await;
-        for name in ["app", "other"] {
-            let bare = repos.at(name);
-            git(
-                repos.root.path(),
-                &["init", "--bare", "-q", bare.to_str().unwrap()],
-            );
-            let sha = commit(&bare, None, name);
-            git(&bare, &["update-ref", "refs/heads/feature", &sha]);
-        }
-        let base = bare_repository(repos.root.path());
-        let head = AwaitedHead::of(&base);
-        let bringing = {
-            let (db, base) = (repos.db.clone(), base.clone());
-            let (fork, fork_path) = (repos.app.clone(), repos.at("app"));
-            tokio::spawn(async move {
-                let brought = bring_from_fork(&db, &base, &fork, &fork_path, "feature", None);
-                brought.await.map(drop)
-            })
+        let (db, root) = (repos.db.clone(), repos.root.path().to_path_buf());
+        let base = rg_db::entities::repository::ActiveModel {
+            id: NotSet,
+            name: Set("base".to_string()),
+            ..repos.app.clone().into()
         };
-        let pipe = head.opened(&base).await;
-        repos.swap().await;
-        head.give(pipe, &base).await;
+        let base = rg_db::ops::repo_ops::create(&db, base).await.unwrap();
+        let mut tips = Vec::new();
+        for name in ["app", "other", "base"] {
+            let bare = repos.at(name);
+            git(&root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+            let sha = commit(&bare, None, name);
+            git(&bare, &["update-ref", "refs/heads/feature-1", &sha]);
+            tips.push(sha);
+        }
+        let (forks, others) = (tips[0].clone(), tips[1].clone());
+        let author = repos.app.owner_id;
+        let pr = merged_row(&db, base.id, author, 1, [&tips[2]; 3]).await;
+        let mut pr: rg_db::entities::pull_request::ActiveModel =
+            pull_request_ops::find_by_id(&db, pr)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        pr.state = Set("open".to_string());
+        pr.head_repo_id = Set(Some(repos.app.id));
+        let pr = pr.update(&db).await.unwrap();
+        let base = repos.at("base");
 
-        let refused = bringing.await.unwrap().unwrap_err();
-        assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
-        assert_eq!(git(&base, &["for-each-ref"]), "");
+        let (of_base, of_other) = (AwaitedHead::of(&base), AwaitedHead::of(&repos.at("other")));
+        let (pr_id, sha) = (pr.id, forks.clone());
+        let mut following =
+            tokio::spawn(async move { follow_with(&db, &root, &pr, &sha).await.map(drop) });
+        let pipe = of_base.opened(&base).await;
+        repos.swap().await;
+        of_base.give(pipe, &base).await;
+        let in_its_place = repos.at("app");
+        tokio::select! {
+            pipe = of_other.opened(&in_its_place) => {
+                repos.swap_back().await;
+                of_other.give(pipe, &repos.at("other")).await;
+                following.await.unwrap().ok();
+            }
+            followed = &mut following => followed.unwrap().unwrap(),
+        }
+
+        let brought = kept_refs::present(&base, vec![others, forks.clone()])
+            .await
+            .unwrap();
+        assert_eq!(brought, HashSet::from([forks.clone()]));
+        assert_eq!(held_head_blocking(&base, pr_id).unwrap(), Some(forks));
     }
 
     /// The refs of a pull request are those of the repository it was in, whatever has
