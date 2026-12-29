@@ -3946,6 +3946,41 @@ mod tests {
     /// work existed. Both decisions are explicit here: neither kind of ref may
     /// leave schedulable jobs behind (card_c7a79e67b001).
     #[tokio::test(flavor = "current_thread")]
+    async fn cache_scope_uses_the_pipeline_ref_for_schedule_and_dispatch() {
+        let (db, _sandbox, target) = deletion_target("cache-events").await;
+        let repo = rg_db::ops::repo_ops::find_by_id(&db, target.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let main = format!("refs/heads/{}", repo.default_branch);
+        for (event, reference) in [
+            ("schedule", main.as_str()),
+            ("workflow_dispatch", "refs/heads/topic"),
+            ("workflow_dispatch", "refs/tags/v1"),
+        ] {
+            let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+                &db,
+                target.repo_id,
+                &"1".repeat(40),
+                reference,
+                event,
+                None,
+            )
+            .await
+            .unwrap();
+            let scope = crate::ci_cache::scope_of_pipeline(&db, pipeline.id)
+                .await
+                .unwrap();
+            let expected = if reference == main {
+                vec![reference]
+            } else {
+                vec![reference, main.as_str()]
+            };
+            assert_eq!(scope.read_scopes(), expected, "{event}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn cache_deletion_invalidates_only_that_ref_and_late_reads_cannot_revive_it() {
         use crate::ci_cache::{self, CacheScope};
         use rg_db::ops::ci_retention_ops::{self as cache, CacheKeyMeta};
