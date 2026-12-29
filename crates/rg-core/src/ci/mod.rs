@@ -427,6 +427,7 @@ pub async fn needed_jobs(
 
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
+pub use rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB;
 pub use rg_process::ci_steps::{
     is_a_mark, reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob,
     ARTIFACTS_PROTOCOL, BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER,
@@ -434,6 +435,7 @@ pub use rg_process::ci_steps::{
     RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL,
     TEXT_OUTPUTS_PROTOCOL,
 };
+pub use rg_process::kept_files::check_actions_artifact_name;
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer
 /// — see [`rg_process::ci_steps::HELD_JOBS_PROTOCOL`].

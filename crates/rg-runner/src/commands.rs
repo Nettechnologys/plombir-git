@@ -21,8 +21,8 @@ use crate::config::{
     resolve_runner, save_config, ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
-    artifact_of, job_container_name, job_variables, pack_artifact, resolved_artifacts,
-    resolved_cache, run_job_docker, run_job_local,
+    job_container_name, job_variables, pack_artifact, resolved_artifacts, resolved_cache,
+    run_job_docker, run_job_local,
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{

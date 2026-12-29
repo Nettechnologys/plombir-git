@@ -3735,6 +3735,7 @@ impl PipelineRunner {
         &self,
         wanted: &rg_process::artifact_files::Wanted,
     ) -> Result<Vec<String>> {
+        use rg_core::blob_storage::BlobStorage as _;
         let rows = rg_db::ops::artifact_ops::list_by_pipeline(&self.db, self.pipeline_id).await?;
         let listed: Vec<rg_process::artifact_files::ListedArtifact> = rows
             .into_iter()

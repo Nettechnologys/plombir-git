@@ -490,11 +490,11 @@ pub async fn upload_artifact(
         Err(e) => return e.into_response(),
     };
     match rg_db::ops::artifact_ops::count_by_job(&state.db, job_id).await {
-        Ok(count) if count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 => {
+        Ok(count) if count >= rg_core::ci::MAX_ARTIFACTS_PER_JOB as u64 => {
             upload.discard().await;
             return AppError::bad_request(format!(
                 "job has reached the limit of {} artifacts",
-                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
+                rg_core::ci::MAX_ARTIFACTS_PER_JOB
             ))
             .into_response();
         }
@@ -998,7 +998,7 @@ async fn persist_artifact_upload(
         .await
         .map_err(unreadable)?;
     let size = file.metadata().await.map_err(unreadable)?.len() as i64;
-    if let Err(reason) = rg_process::kept_files::check_actions_artifact_name(&request.name) {
+    if let Err(reason) = rg_core::ci::check_actions_artifact_name(&request.name) {
         return Err(AppError::bad_request(reason));
     }
     let name = request.name;
