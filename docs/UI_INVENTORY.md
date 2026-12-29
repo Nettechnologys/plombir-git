@@ -1023,8 +1023,8 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.lfs_locks.force_unlock | :130 | `POST /api/v1/repos/{owner}/{name}/lfs/locks/{id}/unlock` | `Foreign:api/lfs_locks.rs` | rust+web |
-| i18n:settings.lfs_locks.more | :143 | `GET /api/v1/repos/{owner}/{name}/lfs/locks` | `Foreign:api/lfs_locks.rs` | rust+web+smoke |
+| i18n:settings.lfs_locks.force_unlock | :131 | `POST /api/v1/repos/{owner}/{name}/lfs/locks/{id}/unlock` | `Foreign:api/lfs_locks.rs` | rust+web |
+| i18n:settings.lfs_locks.more | :145 | `GET /api/v1/repos/{owner}/{name}/lfs/locks` | `Foreign:api/lfs_locks.rs` | rust+web+smoke |
 
 ### `/[owner]/[repo]/settings/lfs-storage`
 
@@ -1034,11 +1034,11 @@ succeed and which must be denied.
 | i18n:settings.lfs_storage.remove_selected | :214 | `POST /api/v1/repos/{owner}/{name}/lfs/orphans/prune` | `RepoAdmin` | web |
 | i18n:settings.lfs_storage.remove_selected | :214 | `GET /api/v1/repos/{owner}/{name}/lfs/usage` | `RepoAdmin` | web |
 | i18n:settings.lfs_storage.remove_selected | :214 | `GET /api/v1/repos/{owner}/{name}/lfs/objects` | `RepoAdmin` | rust+web |
-| i18n:settings.lfs_storage.remove | :251 | `POST /api/v1/repos/{owner}/{name}/lfs/orphans/prune` | `RepoAdmin` | web+browser |
-| i18n:settings.lfs_storage.remove | :251 | `GET /api/v1/repos/{owner}/{name}/lfs/usage` | `RepoAdmin` | web+browser |
-| i18n:settings.lfs_storage.remove | :251 | `GET /api/v1/repos/{owner}/{name}/lfs/objects` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.lfs_storage.more | :263 | `GET /api/v1/repos/{owner}/{name}/lfs/usage` | `RepoAdmin` | web |
-| i18n:settings.lfs_storage.more | :263 | `GET /api/v1/repos/{owner}/{name}/lfs/objects` | `RepoAdmin` | rust+web |
+| i18n:settings.lfs_storage.remove | :252 | `POST /api/v1/repos/{owner}/{name}/lfs/orphans/prune` | `RepoAdmin` | web+browser |
+| i18n:settings.lfs_storage.remove | :252 | `GET /api/v1/repos/{owner}/{name}/lfs/usage` | `RepoAdmin` | web+browser |
+| i18n:settings.lfs_storage.remove | :252 | `GET /api/v1/repos/{owner}/{name}/lfs/objects` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.lfs_storage.more | :265 | `GET /api/v1/repos/{owner}/{name}/lfs/usage` | `RepoAdmin` | web |
+| i18n:settings.lfs_storage.more | :265 | `GET /api/v1/repos/{owner}/{name}/lfs/objects` | `RepoAdmin` | rust+web |
 
 ### `/[owner]/[repo]/settings/mirror`
 
@@ -1451,7 +1451,7 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:agent_runs.cancelling | :157 | `POST /api/v1/users/bots/{bot}/agent-runs/{id}/cancel` | `User` | rust+web+browser |
+| i18n:agent_runs.cancelling | :158 | `POST /api/v1/users/bots/{bot}/agent-runs/{id}/cancel` | `User` | rust+web+browser |
 | _(page load)_ | — | `GET /api/v1/users/bots/{bot}/agent-runs` | `User` | rust+web+browser |
 
 ### `/settings/notifications`

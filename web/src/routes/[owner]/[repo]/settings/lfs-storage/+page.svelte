@@ -229,36 +229,38 @@
     {:else if objects.length === 0}
       <div class="empty-state">{t('settings.lfs_storage.empty')}</div>
     {:else}
-      <table class="object-table">
-        <thead>
-          <tr>
-            <th>{t('settings.lfs_storage.oid')}</th>
-            <th>{t('settings.lfs_storage.size')}</th>
-            <th>{t('settings.lfs_storage.created_at')}</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each objects as object (object.oid)}
+      <div class="table-wrap">
+        <table class="object-table">
+          <thead>
             <tr>
-              <td>
-                <code title={object.oid}>{object.oid.slice(0, 12)}</code>
-                {#if !object.uploaded}<span class="pending">{t('settings.lfs_storage.not_uploaded')}</span>{/if}
-              </td>
-              <td>{formatSize(object.size)}</td>
-              <td>{formatDateTime(object.created_at)}</td>
-              <td class="actions">
-                <button
-                  class="btn btn-danger btn-sm"
-                  type="button"
-                  disabled={removing}
-                  onclick={() => remove([object.oid])}
-                >{t('settings.lfs_storage.remove')}</button>
-              </td>
+              <th>{t('settings.lfs_storage.oid')}</th>
+              <th>{t('settings.lfs_storage.size')}</th>
+              <th>{t('settings.lfs_storage.created_at')}</th>
+              <th></th>
             </tr>
-          {/each}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {#each objects as object (object.oid)}
+              <tr>
+                <td>
+                  <code title={object.oid}>{object.oid.slice(0, 12)}</code>
+                  {#if !object.uploaded}<span class="pending">{t('settings.lfs_storage.not_uploaded')}</span>{/if}
+                </td>
+                <td>{formatSize(object.size)}</td>
+                <td>{formatDateTime(object.created_at)}</td>
+                <td class="actions">
+                  <button
+                    class="btn btn-danger btn-sm"
+                    type="button"
+                    disabled={removing}
+                    onclick={() => remove([object.oid])}
+                  >{t('settings.lfs_storage.remove')}</button>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
       {#if nextCursor}
         <button class="btn more" type="button" disabled={loadingMore} aria-busy={loadingMore} onclick={loadMore}>
           {t('settings.lfs_storage.more')}
@@ -281,6 +283,7 @@
   .orphans { margin-top: 16px; }
   .orphan-list { list-style: none; padding: 0; display: grid; gap: 6px; margin-bottom: 12px; }
   .orphan-list label { display: flex; gap: 12px; align-items: center; }
+  .table-wrap { overflow-x: auto; }
   .object-table { width: 100%; border-collapse: collapse; }
   .object-table th, .object-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); text-align: left; }
   code { font-family: var(--font-mono); }
