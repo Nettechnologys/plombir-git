@@ -2539,6 +2539,34 @@ mod tests {
     /// Whoever answers an artifact with `413`, and at which step, the job fails for
     /// it and its log has the answer. Another answer is not one about the size.
     #[tokio::test]
+    async fn cache_post_job_conflict_stops_later_saves() {
+        let server = spawn_fake_server("409 Conflict", "job is no longer active").await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("job-7");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("lock"), b"bytes").unwrap();
+        let client = reqwest::Client::new();
+        let http = super::HttpCaches {
+            client: &client,
+            server: &server.url,
+            runner_id: 4,
+            job: 7.into(),
+            token: "token",
+            workspace: &workspace,
+            packing: Default::default(),
+        };
+        let pending = vec![
+            ("first".into(), vec!["lock".into()]),
+            ("last".into(), vec!["lock".into()]),
+        ];
+        let errors = http.save_pending(&pending).await;
+        assert_eq!(server.requests(), 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "last");
+        assert!(errors[0].1.is::<super::Canceled>(), "{}", errors[0].1);
+    }
+
+    #[tokio::test]
     async fn an_artifact_answered_with_413_is_told_from_another_failure() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("artifact.tar");
@@ -3076,34 +3104,6 @@ mod archive_upload_tests {
     /// gives the route's transport ceiling nothing to refuse in advance: an
     /// over-ceiling upload would then have to travel in full before the server
     /// could say no.
-    #[tokio::test]
-    async fn cache_post_job_conflict_stops_later_saves() {
-        let server = spawn_fake_server("409 Conflict", "job is no longer active").await;
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("job-7");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("lock"), b"bytes").unwrap();
-        let client = reqwest::Client::new();
-        let http = HttpCaches {
-            client: &client,
-            server: &server.url,
-            runner_id: 4,
-            job: 7.into(),
-            token: "token",
-            workspace: &workspace,
-            packing: of_size(None),
-        };
-        let pending = vec![
-            ("first".into(), vec!["lock".into()]),
-            ("last".into(), vec!["lock".into()]),
-        ];
-        let errors = http.save_pending(&pending).await;
-        assert_eq!(server.requests(), 1);
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].0, "last");
-        assert!(errors[0].1.is::<Canceled>(), "{}", errors[0].1);
-    }
-
     #[tokio::test]
     async fn a_saved_cache_is_streamed_with_its_length_declared() {
         let server = spawn_recording_server().await;
