@@ -166,6 +166,32 @@ async fn a_native_file_for_both_events_has_two_pipelines_at_a_commit() {
     );
 }
 
+/// W27N-N1: with no job in the file the pull request had no pipeline, and nothing told
+/// why. Now both events have a failed one that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_file_without_a_job_fails_the_pull_request_too() {
+    use rg_db::ops::pipeline_ops;
+
+    let yaml = "on: [push, pull_request]\ncheck:\n  script: [echo checked]\n";
+    let native = Native::with("native-no-job", yaml).await;
+    let empty = "on: [push, pull_request]\nstages: [test]\n";
+    let head = native.commit("feature", ".plombir-git-ci.yml", empty).await;
+    let (db, repo_id) = (&native.fixture.db, native.fixture.repo_id);
+    let of_repo = pipeline_ops::list_pipelines_by_repo_paginated(db, repo_id, 0, 100).await;
+    let (pipelines, _) = of_repo.unwrap();
+    let mut told = Vec::new();
+    for pipeline in pipelines.iter().filter(|run| run.commit_sha == head) {
+        assert_eq!(pipeline.status, "failed", "{}", pipeline.trigger_type);
+        let jobs = pipeline_ops::list_jobs_by_pipeline(db, pipeline.id).await;
+        let logs = jobs.unwrap().into_iter().filter_map(|job| job.log);
+        let log = logs.collect::<String>();
+        assert!(log.contains("declares no jobs"), "{log}");
+        told.push(pipeline.trigger_type.as_str());
+    }
+    told.sort_unstable();
+    assert_eq!(told, ["pull_request", "push"]);
+}
+
 /// Without the key a pull request starts nothing, as ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_native_file_without_events_runs_for_a_push_alone() {
