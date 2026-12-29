@@ -357,14 +357,14 @@ async fn immediate_artifact_cleanup_restores_bytes_on_metadata_failure() {
     expire(&app, id).await;
     let fault = fail_db_writes(&app.db, "artifacts", DbWrite::Delete).await;
     let storage = rg_core::blob_storage::LocalBlobStorage::new(&app.repo_root);
-    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, job_id).await;
+    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, &app.repo_root, job_id).await;
     fault.clear().await;
     assert_eq!(std::fs::read(&live).unwrap(), b"bytes of early.txt");
     assert!(rg_db::ops::artifact_ops::get_by_id(&app.db, id)
         .await
         .unwrap()
         .is_some());
-    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, job_id).await;
+    rg_core::artifact::purge_expired_job_artifacts(&app.db, &storage, &app.repo_root, job_id).await;
     assert!(!live.exists());
     assert!(rg_db::ops::artifact_ops::get_by_id(&app.db, id)
         .await

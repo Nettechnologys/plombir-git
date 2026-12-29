@@ -10,10 +10,7 @@ use axum::{
 use rg_core::deletion_recovery::{row_deletion, RowDeletion};
 use rg_core::operation_lock::{self, OperationLock, Subject};
 use rg_core::package_registry::oci::PublicationLease;
-use rg_db::entities::{
-    artifact::Entity as ArtifactRow, ci_cache_entry, oci_repository,
-    repository::Entity as Repository,
-};
+use rg_db::entities::{ci_cache_entry, oci_repository, repository::Entity as Repository};
 use rg_db::ops::ci_retention_ops::MAX_RETENTION_DAYS;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -415,64 +412,15 @@ async fn delete_expired_artifact(
     artifact: &rg_db::entities::artifact::Model,
     summary: &mut CleanupResponse,
 ) {
-    // An expired artifact is deleted the same reversible way the routed
-    // DELETE deletes one: bytes out of the live namespace first, metadata
-    // second, tombstone last. A sweep is where the unreversible order hurts
-    // most — nobody is watching the response, so a metadata failure after a
-    // successful unlink would leave a row advertising bytes this loop
-    // destroyed, and the next pass would report the same artifact again.
-    let staging = match crate::api::artifacts::ArtifactDeletionStaging::prepare(
-        state,
-        artifact.id,
-        &artifact.file_path,
-    )
-    .await
+    match rg_core::artifact::delete(&state.db, &*state.blob_storage, &state.repo_root, artifact)
+        .await
     {
-        Ok(staging) => staging,
+        Ok(true) => summary.artifacts_deleted += 1,
+        Ok(false) => {}
         Err(error) => {
             summary.failures += 1;
-            tracing::error!(
-                artifact_id = artifact.id,
-                error = %format!("{error:#}"),
-                "refused to clean expired artifact"
-            );
-            return;
+            tracing::error!(artifact_id = artifact.id, error = %format!("{error:#}"), "could not retire expired artifact");
         }
-    };
-
-    let answer = rg_db::ops::artifact_ops::delete_by_id(&state.db, artifact.id).await;
-    let deleted = match row_deletion::<ArtifactRow>(&state.db, artifact.id, answer).await {
-        RowDeletion::Deleted(deleted) => deleted,
-        // Said by `row_deletion`; the bytes wait where they are.
-        RowDeletion::Undecided(_) => {
-            summary.failures += 1;
-            return;
-        }
-        RowDeletion::Refused(error) => {
-            staging.restore(state).await;
-            summary.failures += 1;
-            tracing::error!(
-                artifact_id = artifact.id,
-                error = %format!("{error:#}"),
-                "expired artifact kept: deleting its metadata failed, so its bytes were put back"
-            );
-            return;
-        }
-    };
-
-    // Retirement is what makes the artifact deleted. Counting it before the
-    // tombstone is gone would report a cleanup that freed no space.
-    if let Err(error) = staging.retire(state).await {
-        summary.failures += 1;
-        tracing::error!(
-            artifact_id = artifact.id,
-            error = %format!("{error:#}"),
-            "expired artifact metadata is deleted, but its staged bytes remain"
-        );
-        return;
-    }
-    if deleted {
-        summary.artifacts_deleted += 1;
     }
 }
 

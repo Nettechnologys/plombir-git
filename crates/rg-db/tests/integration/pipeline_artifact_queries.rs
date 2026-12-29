@@ -306,8 +306,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     let live1 = artifact_ops::create_artifact_if_job_running(
         &db,
         job_a1,
-        Some(current_attempt),
-        false,
+        current_attempt,
         "live-1",
         "artifacts/p1/live1.tar",
         12,
@@ -320,8 +319,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     let live2 = artifact_ops::create_artifact_if_job_running(
         &db,
         job_a1,
-        Some(current_attempt),
-        false,
+        current_attempt,
         "live-2",
         "artifacts/p1/live2.tar",
         12,
@@ -337,8 +335,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     assert!(artifact_ops::create_artifact_if_job_running(
         &db,
         job_a1,
-        Some(current_attempt - 1),
-        false,
+        current_attempt - 1,
         "stale-attempt",
         "artifacts/p1/stale.tar",
         12,
@@ -370,8 +367,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         artifact_ops::create_artifact_if_job_running(
             &db_racer,
             job_a1,
-            Some(current_attempt),
-            false,
+            current_attempt,
             "raced-after-requeue",
             "artifacts/p1/raced.tar",
             12,

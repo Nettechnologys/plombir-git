@@ -901,11 +901,14 @@ impl PipelineRunner {
             return;
         }
         match pipeline_ops::hand_back_active_job(&self.db_write, job.id).await {
-            Ok(HandBack::Queued) => tracing::info!(
-                job_id = job.id,
-                pipeline_id = self.pipeline_id,
-                "server is stopping — interrupted CI job handed back as pending"
-            ),
+            Ok(HandBack::Queued) => {
+                self.purge_expired_artifacts(job.id).await;
+                tracing::info!(
+                    job_id = job.id,
+                    pipeline_id = self.pipeline_id,
+                    "server is stopping — interrupted CI job handed back as pending"
+                );
+            }
             Ok(HandBack::Ended(ended)) => {
                 tracing::info!(
                     job_id = job.id,
@@ -1311,6 +1314,7 @@ impl PipelineRunner {
                 match handed_back {
                     // How this attempt ended. The job is to have another one.
                     HandBack::Queued => {
+                        self.purge_expired_artifacts(job.id).await;
                         rg_core::metrics_hook::record_ci_job_finished("timeout", None);
                     }
                     HandBack::Ended(ended) => self.announce_ended_job(&ended).await,
@@ -2467,8 +2471,7 @@ impl PipelineRunner {
         // Round 3 M4: retire any expired artifacts from an earlier interrupted
         // attempt of this job immediately so `[limits].repo_quota_mb` is freed
         // before steps start; failures only warn and never block startup.
-        let purge_storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        rg_core::artifact::purge_expired_job_artifacts(&self.db, &purge_storage, job_id).await;
+        self.purge_expired_artifacts(job_id).await;
         // Each of them on the heap: they are large, and the futures around them
         // would each hold one on the stack of the thread that polls them.
         let run = async {
@@ -2823,8 +2826,7 @@ impl PipelineRunner {
                 "failed to reset the job's steps; the job page may show the previous run's"
             );
         }
-        let purge_storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        rg_core::artifact::purge_expired_job_artifacts(&self.db, &purge_storage, job_id).await;
+        self.purge_expired_artifacts(job_id).await;
         let container_name = self.job_container_name(job_id);
         let image = image.map(|image| rg_process::ci_steps::StepsImage {
             program: self.docker_program.as_os_str(),
@@ -3451,6 +3453,17 @@ impl PipelineRunner {
         &self.storage_root
     }
 
+    async fn purge_expired_artifacts(&self, job_id: i64) {
+        let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
+        rg_core::artifact::purge_expired_job_artifacts(
+            &self.db_write,
+            &storage,
+            self.storage_root(),
+            job_id,
+        )
+        .await;
+    }
+
     /// Restore `key` from this pipeline's ref, or else from the default
     /// branch — never from another branch (card_b7a25458b98b). Whether either
     /// had one.
@@ -3746,8 +3759,7 @@ impl PipelineRunner {
             &storage,
             self.repo_id,
             job_id,
-            Some(attempt),
-            false,
+            attempt,
             request.name,
             &packed.0,
             size,
@@ -3936,8 +3948,7 @@ impl PipelineRunner {
                     &storage,
                     self.repo_id,
                     job_id,
-                    Some(attempt),
-                    false,
+                    attempt,
                     name,
                     archive,
                     size,

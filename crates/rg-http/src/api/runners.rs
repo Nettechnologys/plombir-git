@@ -711,6 +711,7 @@ pub async fn deregister(
                     rg_core::artifact::purge_expired_job_artifacts(
                         &state.db,
                         &*state.blob_storage,
+                        &state.repo_root,
                         job.id,
                     )
                     .await;
@@ -759,8 +760,13 @@ pub(crate) async fn after_hand_back(
     if queued {
         // Round 3 M4: immediately retire expired artifacts from the interrupted
         // attempt so repository quota is freed before the next attempt starts.
-        rg_core::artifact::purge_expired_job_artifacts(&state.db, &*state.blob_storage, job_id)
-            .await;
+        rg_core::artifact::purge_expired_job_artifacts(
+            &state.db,
+            &*state.blob_storage,
+            &state.repo_root,
+            job_id,
+        )
+        .await;
     } else if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
         settle_ended_jobs(state, vec![*ended]).await;
     }
@@ -3008,8 +3014,13 @@ pub async fn start_job(
         Ok(true) => {
             // Round 3 M4: retire any expired artifacts from an earlier attempt
             // right away so repository quota is freed before steps run.
-            rg_core::artifact::purge_expired_job_artifacts(&state.db, &*state.blob_storage, job_id)
-                .await;
+            rg_core::artifact::purge_expired_job_artifacts(
+                &state.db,
+                &*state.blob_storage,
+                &state.repo_root,
+                job_id,
+            )
+            .await;
         }
         // The job settled while this runner was picking it up — a cancellation,
         // or the watchdog — or the runner itself was removed or stopped. Saying

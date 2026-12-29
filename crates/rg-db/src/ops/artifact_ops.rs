@@ -52,8 +52,7 @@ pub async fn create_artifact(
 pub async fn create_artifact_if_job_running(
     db: &DatabaseConnection,
     job_id: i64,
-    expected_attempt: Option<i64>,
-    allow_assigned: bool,
+    expected_attempt: i64,
     name: &str,
     file_path: &str,
     size: i64,
@@ -64,17 +63,10 @@ pub async fn create_artifact_if_job_running(
 
     let now = Utc::now();
     let transaction = db.begin().await.context("db: begin create artifact")?;
-    let mut lock_query =
-        pipeline_job::Entity::update_many().filter(pipeline_job::Column::Id.eq(job_id));
-    lock_query = if allow_assigned {
-        lock_query.filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
-    } else {
-        lock_query.filter(pipeline_job::Column::Status.eq("running"))
-    };
-    if let Some(attempt) = expected_attempt {
-        lock_query = lock_query.filter(pipeline_job::Column::Attempt.eq(attempt));
-    }
-    let locked = lock_query
+    let locked = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Status.eq("running"))
+        .filter(pipeline_job::Column::Attempt.eq(expected_attempt))
         .col_expr(
             pipeline_job::Column::UpdatedAt,
             sea_query::Expr::value(now.naive_utc()),
