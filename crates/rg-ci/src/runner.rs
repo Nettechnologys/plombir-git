@@ -3085,6 +3085,9 @@ impl PipelineRunner {
                 exit_code
             );
         }
+        if let Some(notice) = rg_process::docker_job::missing_shell_notice(exit_code, &log) {
+            log = format!("{}\n[plombir-git-runner] {notice}\n", log.trim_end());
+        }
         if !prepared.pull_log.is_empty() {
             log = format!("{}\n{log}", prepared.pull_log.trim_end());
         }
@@ -4772,6 +4775,63 @@ mod tests {
             "",
             "the job's network outlived it"
         );
+    }
+
+    /// card_600f3ff95612, the embedded runner's half on a live daemon: the script runs in
+    /// an image with an `ENTRYPOINT` of its own, and one without a shell is named as such.
+    /// `rg-runner/tests/image_entrypoint_live.rs` is the external runner's.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon that builds images and the alpine:3.20 image"]
+    async fn the_embedded_runner_runs_the_script_and_not_the_entrypoint_of_the_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        runner.docker_enabled = true;
+        let cases = [
+            (
+                "own",
+                "FROM alpine:3.20\nENTRYPOINT [\"/bin/echo\", \"the entrypoint\"]\n",
+                (0, "ran\n"),
+            ),
+            (
+                "bare",
+                "FROM scratch\nCOPY Dockerfile /file\n",
+                (
+                    127,
+                    "[plombir-git-runner] The job did not start: its image has no `sh`",
+                ),
+            ),
+        ];
+        for (number, (name, dockerfile, (code, said))) in cases.into_iter().enumerate() {
+            let context = tempfile::tempdir().unwrap();
+            std::fs::write(context.path().join("Dockerfile"), dockerfile).unwrap();
+            let image = format!("plombir-entrypoint-embedded:{name}-{}", std::process::id());
+            let built = std::process::Command::new("docker")
+                .args(["build", "-q", "-t", &image])
+                .arg(context.path())
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&built.stderr);
+            assert!(built.status.success(), "{error}");
+            let outcome = runner
+                .run_job_docker(
+                    9_100_000 + number as i64,
+                    "echo ran",
+                    &image,
+                    &[],
+                    &[],
+                    rg_process::live_log::LiveOutput::channel().0,
+                    None,
+                    Default::default(),
+                )
+                .await;
+            let _removed = std::process::Command::new("docker")
+                .args(["rmi", &image])
+                .output();
+            let (exit_code, log) = outcome.unwrap();
+            assert_eq!(exit_code, code, "{name}: {log}");
+            assert!(log.contains(said), "{name}: {log}");
+            assert!(!log.contains("the entrypoint"), "{name}: {log}");
+        }
     }
 
     /// Turn the pipeline `runner` carries into an agent run's: a bot of the
