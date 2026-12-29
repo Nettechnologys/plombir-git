@@ -819,12 +819,17 @@ pub async fn update_issue(
                     // answer to an agent's question starts a run while the issue is open
                     // and the agent's, and a run may be ending with one: both hold the
                     // repository and then the issue, and so does what ends either.
-                    if planned_run.is_some() || unassigned.is_some() || state.is_some() {
+                    let hold_issue =
+                        planned_run.is_some() || unassigned.is_some() || state.is_some();
+                    if hold_issue {
                         rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
                             .await?;
+                    }
+                    // Deletion holds the milestone before clearing it from its issues.
+                    hold_milestone(&txn, milestone_id.flatten()).await?;
+                    if hold_issue {
                         issue_ops::lock_issue(&txn, issue_id).await?;
                     }
-                    hold_milestone(&txn, milestone_id.flatten()).await?;
                     // Not by what was read above: the merge of a pull request may
                     // have closed it since, and one close is told of once.
                     let state_changed = match state {
@@ -997,6 +1002,38 @@ pub async fn add_comment(
     author_id: i64,
     body: String,
 ) -> Result<Comment> {
+    Ok(
+        write_comment(db, repo_id, issue_number, author_id, body, false)
+            .await?
+            .0,
+    )
+}
+
+/// A mention can answer only the question open at the time the comment is written.
+/// Take the issue as publication does. Never hold it while notifying or reading Git.
+pub async fn add_comment_with_agent(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    issue_number: i64,
+    author_id: i64,
+    body: String,
+    launcher: &crate::agent::run::AgentRunLauncher<'_>,
+) -> Result<Comment> {
+    let (comment, before) = write_comment(db, repo_id, issue_number, author_id, body, true).await?;
+    if let Some(before) = before {
+        crate::agent::question::after_issue_comment(db, launcher, &comment, before).await;
+    }
+    Ok(comment)
+}
+
+async fn write_comment(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    issue_number: i64,
+    author_id: i64,
+    body: String,
+    may_answer: bool,
+) -> Result<(Comment, Option<crate::agent::question::BeforeComment>)> {
     let pools = db.owned();
     let db = pools.read();
     if body.trim().is_empty() {
@@ -1008,9 +1045,34 @@ pub async fn add_comment(
 
     let issue = get_issue(db, repo_id, issue_number).await?;
 
-    let comment = issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?;
+    let (comment, before) = if may_answer && body.contains('@') && issue.assignee_id.is_some() {
+        let write = pools.write();
+        rg_db::contention::retry_transaction("write a possible answer to an agent", || {
+            let body = &body;
+            async move {
+                let txn = write.begin().await?;
+                // This transaction needs no repository lock. An SQLite snapshot
+                // overtaken before the insert is retried in its entirety.
+                let current = issue_ops::lock_issue(&txn, issue.id)
+                    .await?
+                    .ok_or_else(|| crate::error::not_found("issue"))?;
+                let before = crate::agent::question::before_comment(&txn, &current, body).await?;
+                let comment =
+                    issue_comment_ops::create(&txn, comment_row(issue.id, author_id, body.clone()))
+                        .await?;
+                txn.commit().await?;
+                Ok((comment, before))
+            }
+        })
+        .await?
+    } else {
+        (
+            issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?,
+            None,
+        )
+    };
     announce_comment(&pools, &issue, &comment, None).await;
-    Ok(comment)
+    Ok((comment, before))
 }
 
 /// The row of a comment written now.

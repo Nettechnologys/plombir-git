@@ -96,6 +96,12 @@ impl MigrationTrait for Migration {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         for column in [AgentRuns::AnswerCommentId, AgentRuns::AnswersQuestionId] {
+            if !manager
+                .has_column(&AgentRuns::Table.to_string(), &column.to_string())
+                .await?
+            {
+                continue;
+            }
             manager
                 .alter_table(
                     Table::alter()

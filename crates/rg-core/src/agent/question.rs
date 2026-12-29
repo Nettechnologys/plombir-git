@@ -31,9 +31,7 @@ use anyhow::{Context, Result};
 use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
 use rg_db::entities::{agent_run, agent_run_question, issue, issue_comment};
-use rg_db::ops::{
-    administration_ops, agent_profile_ops, agent_run_ops, agent_run_question_ops, issue_ops,
-};
+use rg_db::ops::{administration_ops, agent_run_ops, agent_run_question_ops, issue_ops};
 
 use super::iteration::{mentions, said_out_loud};
 use super::profile;
@@ -178,18 +176,16 @@ pub(super) async fn end_asking(
             .await
             .context("db: begin ending an agent run with a question")?;
         administration_ops::lock_repository(&txn, run.repository_id).await?;
-        let Some(issue) = issue_ops::lock_issue(&txn, issue_id)
-            .await?
-            .filter(|issue| issue.state == "open")
-        else {
-            return Ok(Asking::NowhereToAsk);
-        };
+        let issue = issue_ops::lock_issue(&txn, issue_id).await?;
         let asks = agent_run_ops::lock_run(&txn, run.id)
             .await?
             .is_some_and(|run| run.active == Some(true) && run.result_pull_request_id.is_none());
         if !asks {
             return Ok(Asking::Overtaken);
         }
+        let Some(issue) = issue.filter(|issue| issue.state == "open") else {
+            return Ok(Asking::NowhereToAsk);
+        };
         let Some(question) = agent_run_question_ops::of_attempt(&txn, attempt_id).await? else {
             return Ok(Asking::Overtaken);
         };
@@ -257,6 +253,8 @@ pub(super) enum Standing {
 
 #[derive(Debug)]
 pub(super) struct Waiting {
+    /// A failed or cancelled continuation reopens the same question in a new run.
+    last_run_id: i64,
     pub(super) question: agent_run_question::Model,
     /// The number of the run an answer starts.
     iteration: i64,
@@ -276,8 +274,8 @@ enum LeftOpen {
 
 fn left_open(last: &agent_run::Model) -> LeftOpen {
     match (last.status.as_str(), last.answers_question_id) {
-        // Its pull request is its result, however it came to have one.
-        (ASKED, _) if last.result_pull_request_id.is_some() => LeftOpen::Nothing,
+        // A pull request remains the result even after cancellation or failure.
+        _ if last.result_pull_request_id.is_some() => LeftOpen::Nothing,
         (ASKED, _) => LeftOpen::ItsQuestion,
         ("failed" | "timed_out" | "cancelled", Some(question)) => LeftOpen::Question(question),
         _ => LeftOpen::Nothing,
@@ -296,9 +294,11 @@ pub(super) async fn standing(
     issue: &issue::Model,
     bot_id: i64,
 ) -> Result<Standing> {
-    let mut runs = agent_run_ops::runs_of_issue(db, issue.id).await?;
-    runs.retain(|run| run.bot_id == bot_id && run.pull_request_id.is_none());
-    let Some(last) = runs.first() else {
+    let runs = agent_run_ops::runs_of_issue(db, issue.id).await?;
+    let Some(last) = runs
+        .iter()
+        .find(|run| run.bot_id == bot_id && run.pull_request_id.is_none())
+    else {
         return Ok(Standing::Nothing);
     };
     if last.active == Some(true) {
@@ -318,6 +318,7 @@ pub(super) async fn standing(
         return Ok(Standing::Withdrawn);
     }
     Ok(Standing::Waiting(Box::new(Waiting {
+        last_run_id: last.id,
         iteration: last.iteration + 1,
         answers: runs
             .iter()
@@ -373,7 +374,7 @@ async fn goes_on_from(
 }
 
 /// The comments on issue `issue_id` that hold the questions the agent run of the
-/// request goes on from, and still say what was asked.
+/// request goes on from. The list query checks the published words before paging.
 pub(crate) async fn comments_of_this_run(
     db: &sea_orm::DatabaseConnection,
     issue_id: i64,
@@ -391,7 +392,7 @@ pub(crate) async fn comments_of_this_run(
     };
     let mut comments = Vec::new();
     for question in goes_on_from(db, &run).await? {
-        comments.extend(comment_of(db, &question).await?.map(|comment| comment.id));
+        comments.extend(question.comment_id);
     }
     Ok(comments)
 }
@@ -476,14 +477,39 @@ pub async fn asked_by(
 
 // ── Answering ──────────────────────────────────────────────────────────────
 
+/// What an issue mention could answer, read under the issue lock before insertion.
+pub(crate) struct BeforeComment {
+    bot_id: i64,
+    standing: Standing,
+}
+
+pub(crate) async fn before_comment(
+    txn: &sea_orm::DatabaseTransaction,
+    issue: &issue::Model,
+    body: &str,
+) -> Result<Option<BeforeComment>> {
+    let Some(bot_id) = issue.assignee_id.filter(|_| issue.state == "open") else {
+        return Ok(None);
+    };
+    if !rg_db::ops::user_ops::find_by_id(txn, bot_id)
+        .await?
+        .is_some_and(|bot| bot.is_bot() && mentions(&bot.username, body))
+    {
+        return Ok(None);
+    }
+    let standing = standing(txn, issue, bot_id).await?;
+    Ok(Some(BeforeComment { bot_id, standing }))
+}
+
 /// Start the run `comment` asks for, if it answers a question of the bot its issue is
 /// assigned to (see the module docs). Called once the comment committed; never fails it.
-pub async fn after_issue_comment(
+pub(crate) async fn after_issue_comment(
     db: &impl crate::db::DbPools,
     launcher: &AgentRunLauncher<'_>,
     comment: &issue_comment::Model,
+    before: BeforeComment,
 ) -> AssignmentOutcome {
-    match try_after_issue_comment(db, launcher, comment).await {
+    match try_after_issue_comment(db, launcher, comment, before).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::error!(
@@ -525,7 +551,8 @@ fn answer_limit(limit: i64) -> Refusal {
 
 /// What came of the attempt to write the run of an answer.
 enum Reserved {
-    Decided(Reservation),
+    Refused(Refusal),
+    Decided(Reservation, Box<run::PlannedRun>),
     /// The issue was closed or taken from the bot meanwhile, or given to it anew.
     NotAsked,
 }
@@ -534,6 +561,7 @@ async fn try_after_issue_comment(
     db: &impl crate::db::DbPools,
     launcher: &AgentRunLauncher<'_>,
     comment: &issue_comment::Model,
+    before: BeforeComment,
 ) -> Result<AssignmentOutcome> {
     let pools = db.owned();
     let read = pools.read();
@@ -551,7 +579,10 @@ async fn try_after_issue_comment(
         return Ok(AssignmentOutcome::NotAnAgent);
     };
     let bot_id = bot.id;
-    let standing = standing(read, &issue, bot_id).await?;
+    if before.bot_id != bot_id {
+        return Ok(AssignmentOutcome::NotAnAgent);
+    }
+    let standing = before.standing;
     if matches!(standing, Standing::Nothing) {
         return Ok(AssignmentOutcome::NotAnAgent);
     }
@@ -644,6 +675,7 @@ async fn try_after_issue_comment(
 
     let trigger_key = format!("issue_answer:{}:{bot_id}", comment.id);
     let question_id = waiting.question.id;
+    let last_run_id = waiting.last_run_id;
     let write = pools.write();
     let reserved = rg_db::contention::retry_transaction("record an answered agent run", || {
         let (planned, trigger_key) = (&planned, &trigger_key);
@@ -656,6 +688,7 @@ async fn try_after_issue_comment(
                 .context("db: begin recording an answered agent run")?;
             // Whoever closes the issue or takes it from the bot holds the same two, in
             // this order. So does another answer.
+            rg_db::ops::agent_profile_ops::hold_for_launch(&txn, planned.speaker.bot.id).await?;
             administration_ops::lock_repository(&txn, issue.repo_id).await?;
             let Some(issue) = issue_ops::lock_issue(&txn, issue.id)
                 .await?
@@ -665,14 +698,16 @@ async fn try_after_issue_comment(
             };
             let mut planned = planned.clone();
             match self::standing(&txn, &issue, bot_id).await? {
-                Standing::Waiting(waiting) if waiting.question.id == question_id => {
+                Standing::Waiting(waiting)
+                    if waiting.question.id == question_id && waiting.last_run_id == last_run_id =>
+                {
                     // Another answer may have been used up since, and the limit lowered.
-                    let Some(profile) = agent_profile_ops::find_by_bot(&txn, bot_id).await? else {
-                        return Ok(Reserved::Decided(Reservation::Refused(run::no_profile())));
+                    let limit = match run::refresh_plan(&txn, launcher, &mut planned).await? {
+                        Ok(limit) => limit,
+                        Err(reason) => return Ok(Reserved::Refused(reason)),
                     };
-                    let limit = profile.max_iterations;
                     if waiting.answers >= limit {
-                        return Ok(Reserved::Decided(Reservation::Refused(answer_limit(limit))));
+                        return Ok(Reserved::Refused(answer_limit(limit)));
                     }
                     if let RunTarget::Answer { iteration, .. } = &mut planned.target {
                         *iteration = waiting.iteration;
@@ -681,10 +716,10 @@ async fn try_after_issue_comment(
                 // This very answer, whose commit went through and did not say so.
                 Standing::AtWork { answer } if answer == Some(comment.id) => {}
                 Standing::AtWork { .. } => {
-                    return Ok(Reserved::Decided(Reservation::Refused(at_work())));
+                    return Ok(Reserved::Refused(at_work()));
                 }
                 Standing::Withdrawn => {
-                    return Ok(Reserved::Decided(Reservation::Refused(withdrawn())));
+                    return Ok(Reserved::Refused(withdrawn()));
                 }
                 _ => return Ok(Reserved::NotAsked),
             }
@@ -692,14 +727,16 @@ async fn try_after_issue_comment(
             txn.commit()
                 .await
                 .context("db: commit an answered agent run")?;
-            Ok(Reserved::Decided(reserved))
+            Ok(Reserved::Decided(reserved, Box::new(planned)))
         }
     })
     .await?;
     match reserved {
         Reserved::NotAsked => Ok(AssignmentOutcome::NotAnAgent),
-        Reserved::Decided(Reservation::Refused(refusal)) => refused(refusal).await,
-        Reserved::Decided(Reservation::Run { run_id, attempt_id }) => {
+        Reserved::Refused(refusal) | Reserved::Decided(Reservation::Refused(refusal), _) => {
+            refused(refusal).await
+        }
+        Reserved::Decided(Reservation::Run { run_id, attempt_id }, planned) => {
             Ok(run::enqueue(&pools, launcher, &planned, place, run_id, attempt_id).await)
         }
     }

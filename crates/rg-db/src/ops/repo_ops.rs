@@ -113,7 +113,7 @@ pub async fn list_live_after(
 }
 
 /// Find a non-deleted repository by ID.
-pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>> {
+pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<Repo>> {
     RepoEntity::find_by_id(id)
         .filter(repository::Column::DeletedAt.is_null())
         .one(db)

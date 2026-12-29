@@ -59,7 +59,7 @@ pub async fn authors_of_issue(db: &DatabaseConnection, issue_id: i64) -> Result<
 pub struct Shown {
     /// The accounts whose comments it sees.
     pub authors: Vec<i64>,
-    /// Comments it sees whoever wrote them.
+    /// Comments holding earlier questions, only while their published text matches.
     pub comments: Vec<i64>,
 }
 
@@ -80,6 +80,22 @@ pub async fn list_page_by_issue(
 ) -> Result<Vec<Comment>> {
     let mut query = CommentEntity::find().filter(issue_comment::Column::IssueId.eq(issue_id));
     if let Some(only) = only {
+        use crate::entities::agent_run_question as question;
+        // Test the version in the very SELECT that returns the body. Filtering
+        // a page in memory would let a withdrawn question shorten the page.
+        let posted = question::Column::Posted.into_expr();
+        let body = issue_comment::Column::Body.into_expr();
+        let same = if db.get_database_backend() == DbBackend::MySql {
+            sea_query::Expr::expr(crate::exact::bytes(posted)).eq(crate::exact::bytes(body))
+        } else {
+            sea_query::Expr::expr(posted).eq(body)
+        };
+        let questions = question::Entity::find()
+            .select_only()
+            .column(question::Column::CommentId)
+            .filter(question::Column::CommentId.is_in(only.comments.iter().copied()))
+            .filter(same)
+            .into_query();
         query = query.filter(
             Condition::any()
                 .add(
@@ -87,7 +103,7 @@ pub async fn list_page_by_issue(
                         .add(issue_comment::Column::AuthorId.is_in(only.authors.iter().copied()))
                         .add(issue_comment::Column::OriginalAuthor.is_null()),
                 )
-                .add(issue_comment::Column::Id.is_in(only.comments.iter().copied())),
+                .add(issue_comment::Column::Id.in_subquery(questions)),
         );
     }
     query = query

@@ -891,6 +891,17 @@ pub async fn can_write_repo(
         return Ok(cached);
     }
 
+    let result = can_write_repo_uncached(db, repo, actor_id).await?;
+    set_perm_cache(db, repo.id, actor_id, true, result);
+    Ok(result)
+}
+
+/// Check the grants in the caller's transaction even if a request has cached them.
+pub(crate) async fn can_write_repo_uncached(
+    db: &impl sea_orm::ConnectionTrait,
+    repo: &rg_db::entities::repository::Model,
+    actor_id: Option<i64>,
+) -> Result<bool> {
     let result = match actor_id {
         Some(id) => {
             if owns_personally(repo, id) {
@@ -921,7 +932,6 @@ pub async fn can_write_repo(
         None => false,
     };
 
-    set_perm_cache(db, repo.id, actor_id, true, result);
     Ok(result)
 }
 

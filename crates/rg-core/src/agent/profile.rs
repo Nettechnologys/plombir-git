@@ -193,7 +193,7 @@ fn split_tags(stored: Option<&str>) -> Vec<String> {
 }
 
 /// The profile of `bot`, if it has one.
-pub async fn get(db: &DatabaseConnection, bot: &User) -> Result<Option<SavedProfile>> {
+pub async fn get(db: &impl sea_orm::ConnectionTrait, bot: &User) -> Result<Option<SavedProfile>> {
     let Some(profile) = agent_profile_ops::find_by_bot(db, bot.id).await? else {
         return Ok(None);
     };

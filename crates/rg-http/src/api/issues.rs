@@ -962,18 +962,17 @@ pub async fn add_comment(
     }: RepoAuthRead,
     Json(req): Json<CreateCommentRequest>,
 ) -> impl IntoResponse {
-    match rg_core::issue::add_comment(&state.db_pools(), repo_model.id, number, user_id, req.body)
-        .await
+    match rg_core::issue::add_comment_with_agent(
+        &state.db_pools(),
+        repo_model.id,
+        number,
+        user_id,
+        req.body,
+        &state.agent_run_launcher(),
+    )
+    .await
     {
         Ok(comment) => {
-            // It may answer a question of the bot the issue is assigned to. Whatever
-            // comes of that, the comment stands.
-            rg_core::agent::question::after_issue_comment(
-                &state.db_pools(),
-                &state.agent_run_launcher(),
-                &comment,
-            )
-            .await;
             match comment_response(
                 &state,
                 &owner,

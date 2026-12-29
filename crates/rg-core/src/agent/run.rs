@@ -1144,12 +1144,58 @@ pub(super) fn no_profile() -> Refusal {
     )
 }
 
+/// Recheck after the repository is held, without reading Git under the lock.
+/// Both the quota debit and the job sent to CI must use this profile.
+pub(super) async fn refresh_plan(
+    txn: &sea_orm::DatabaseTransaction,
+    launcher: &AgentRunLauncher<'_>,
+    planned: &mut PlannedRun,
+) -> Result<std::result::Result<i64, Refusal>> {
+    let Some(repository) = rg_db::ops::repo_ops::find_by_id(txn, planned.repository_id).await?
+    else {
+        return Ok(Err(Refusal::new(
+            "repository_not_allowed",
+            "The repository is gone.",
+        )));
+    };
+    let Some(bot) = rg_db::ops::user_ops::find_by_id(txn, planned.speaker.bot.id)
+        .await?
+        .filter(|bot| bot.is_bot() && bot.username == planned.speaker.bot.username)
+    else {
+        return Ok(Err(Refusal::new(
+            "bot_disabled",
+            "The bot has changed or is gone.",
+        )));
+    };
+    let saved = profile::get(txn, &bot).await?;
+    match check_launch(
+        txn,
+        launcher,
+        &repository,
+        &bot,
+        saved.as_ref(),
+        Some(planned.actor_id),
+    )
+    .await?
+    {
+        Err(refusal) => Ok(Err(refusal)),
+        Ok((job, limit)) => {
+            planned.job = job;
+            planned.runs_per_day = limit;
+            Ok(Ok(saved
+                .context("a checked agent has a profile")?
+                .profile
+                .max_iterations))
+        }
+    }
+}
+
 /// Every check of D6, in the order a person would want to hear about them.
 ///
 /// `Ok(Err(..))` is a refusal; `Err(..)` is a check that could not run, which
 /// starts nothing and is logged by the caller.
 pub(super) async fn check_launch(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     launcher: &AgentRunLauncher<'_>,
     repository: &rg_db::entities::repository::Model,
     bot: &user::Model,
@@ -1178,7 +1224,7 @@ pub(super) async fn check_launch(
         )));
     };
     // 3. With write access.
-    if !crate::repo::service::can_write_repo(db, repository, Some(actor.id)).await? {
+    if !crate::repo::service::can_write_repo_uncached(db, repository, Some(actor.id)).await? {
         return Ok(Err(Refusal::new(
             "assigner_cannot_write",
             format!(
@@ -1221,7 +1267,7 @@ pub(super) async fn check_launch(
         )));
     }
     // 6. The bot may write here itself.
-    if !crate::repo::service::can_write_repo(db, repository, Some(bot.id)).await? {
+    if !crate::repo::service::can_write_repo_uncached(db, repository, Some(bot.id)).await? {
         return Ok(Err(Refusal::new(
             "bot_cannot_write",
             "I need write access to this repository to push a branch; add me as a collaborator with write access.",
@@ -1515,7 +1561,10 @@ pub const UNASSIGNED_MESSAGE: &str =
 
 /// Why the profile of `bot` no longer allows a run in `repository_id`, if it
 /// does not.
-fn withdrawn_by_profile(saved: Option<&SavedProfile>, repository_id: i64) -> Option<&'static str> {
+pub(super) fn withdrawn_by_profile(
+    saved: Option<&SavedProfile>,
+    repository_id: i64,
+) -> Option<&'static str> {
     match saved {
         None => Some("the bot's agent profile was deleted"),
         Some(saved) if !saved.profile.enabled => Some("the bot's agent profile was switched off"),
@@ -1547,7 +1596,7 @@ impl BotStanding {
 }
 
 pub(super) async fn bot_standing(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     bot: &user::Model,
 ) -> Result<BotStanding> {
     if !bot.is_usable() {
@@ -1970,13 +2019,6 @@ async fn settle(
                 // Most likely it has recorded a pull request meanwhile. If it is still to
                 // ask, `recover` comes back to it.
                 super::question::Asking::Overtaken => {
-                    let now = agent_run::Entity::find_by_id(run.id)
-                        .one(read)
-                        .await
-                        .context("db: read an agent run again")?;
-                    let Some(run) = now.filter(|run| run.active == Some(true)) else {
-                        return Ok(false);
-                    };
                     match outcome_of(read, repo_root, &run, attempt.id, &pipeline).await? {
                         Some(Outcome::Asked) | None => return Ok(false),
                         Some(outcome) => outcome,
@@ -2109,20 +2151,36 @@ async fn outcome_of(
             ),
         }));
     }
-    let opened = match run.result_pull_request_id {
-        Some(pr_id) => rg_db::ops::pull_request_ops::find_by_id(db, pr_id)
+    // Reading the pipeline and revoking the token may have taken long
+    // enough for a PR to replace the question. Read the pair under the
+    // same lock its writer takes, before the first consistent read on MySQL.
+    let txn = db
+        .begin()
+        .await
+        .context("db: begin reading an agent result")?;
+    let Some(current) = rg_db::ops::agent_run_ops::lock_run(&txn, run.id)
+        .await?
+        .filter(|current| current.active == Some(true))
+    else {
+        return Ok(None);
+    };
+    let opened = match current.result_pull_request_id {
+        Some(pr_id) => pull_request::Entity::find_by_id(pr_id)
+            .one(&txn)
             .await?
-            .filter(|pr| is_the_runs_pull_request(run, pr))
+            .filter(|pr| is_the_runs_pull_request(&current, pr))
             .map(|pr| pr.number),
+        None if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
+            .await?
+            .is_some() =>
+        {
+            return Ok(Some(Outcome::Asked));
+        }
         None => None,
     };
-    if run.result_pull_request_id.is_none()
-        && rg_db::ops::agent_run_question_ops::of_attempt(db, attempt_id)
-            .await?
-            .is_some()
-    {
-        return Ok(Some(Outcome::Asked));
-    }
+    txn.rollback()
+        .await
+        .context("db: release the agent result")?;
     Ok(Some(match opened {
         Some(number) => Outcome::Succeeded {
             message: format!("I opened #{number} for this."),

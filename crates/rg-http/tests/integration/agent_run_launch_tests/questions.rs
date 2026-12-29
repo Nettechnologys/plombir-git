@@ -701,15 +701,16 @@ async fn only_a_person_who_can_write_answers() {
             .into();
     account.is_active = Set(false);
     account.update(&f.db).await.unwrap();
-    f.comment_as(gone, "@alice-agent the new one", false).await;
-    let comment = rg_db::entities::issue_comment::Entity::find()
-        .filter(rg_db::entities::issue_comment::Column::AuthorId.eq(gone))
-        .one(&f.db)
-        .await
-        .unwrap()
-        .unwrap();
-    let launcher = f.state.agent_run_launcher();
-    rg_core::agent::question::after_issue_comment(&f.state.db_pools(), &launcher, &comment).await;
+    rg_core::issue::add_comment_with_agent(
+        &f.state.db_pools(),
+        f.repo_id,
+        1,
+        gone,
+        "@alice-agent the new one".to_string(),
+        &f.state.agent_run_launcher(),
+    )
+    .await
+    .unwrap();
     assert_eq!(f.refusals().await.len(), 3);
     assert_eq!(f.runs_here().await.len(), 1);
 

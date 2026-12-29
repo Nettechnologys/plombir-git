@@ -194,6 +194,9 @@ pub async fn job_credentials(
     let Some(saved) = super::profile::get(db, &bot).await? else {
         return refuse("the bot has no agent profile any more");
     };
+    if let Some(reason) = super::run::withdrawn_by_profile(Some(&saved), run.repository_id) {
+        return refuse(reason);
+    }
     let preset = Preset::parse(&saved.profile.preset)?;
     let key = crate::auth::encryption::derive_key(encryption_key);
     let model_key = saved

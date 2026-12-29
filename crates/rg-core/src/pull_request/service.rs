@@ -563,10 +563,8 @@ async fn end_transaction<T>(txn: DatabaseTransaction, done: Result<T>, what: &st
 /// Record that agent run `run_id` opened `pr`, or take `pr` back.
 ///
 /// Fail-closed: a pull request of an agent that the run does not name would
-/// pass the CI gate as anyone's. If the link cannot be written — another pull
-/// request of the same run won the race, the run has asked a question instead, or
-/// the write failed — the pull request is deleted again before anything (its `pull_request` pipeline, its
-/// webhook) has seen it, and the caller gets the error.
+/// pass the CI gate as anyone's. Take back a refused pull request before
+/// its pipeline or webhook sees it. An undecided link keeps the row and its head.
 async fn link_to_agent_run(
     db: &DatabaseConnection,
     run_id: i64,
@@ -587,6 +585,18 @@ async fn finish_link(
         Ok(false) => crate::error::conflict(
             "this agent run already has its pull request, or has ended with a question",
         ),
+        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
+            // A broken connection says nothing about the link. Wait for the
+            // writer before deciding whether it is safe to remove this PR.
+            match rg_db::read_decided::<rg_db::entities::agent_run::Entity>(db,run_id).await {
+                Ok(Some(run)) if run.result_pull_request_id == Some(pr.id) => return Ok(()),
+                Ok(_) => error.context("the agent run did not record its pull request"),
+                Err(check) => return Err(UnlinkedPullRequest {
+                    error: check.context("could not decide the agent run link; keeping the pull request and its head"),
+                    row_is_gone:false,
+                }),
+            }
+        }
         Err(error) => error.context("record the pull request an agent run opened"),
     };
     use rg_db::ops::pull_request_ops::PrDeletion;

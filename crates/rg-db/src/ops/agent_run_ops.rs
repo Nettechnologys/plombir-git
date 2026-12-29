@@ -132,11 +132,19 @@ pub async fn record_opened_pull_request(
             .exec(&txn)
             .await
             .context("db: record the pull request an agent run opened")?;
+        if updated.rows_affected == 0 {
+            // A retry of the same link is a success, even if the run has since ended.
+            let recorded = lock_run(&txn, run_id)
+                .await?
+                .is_some_and(|run| run.result_pull_request_id == Some(pr_id));
+            txn.rollback()
+                .await
+                .context("db: release the existing link")?;
+            return Ok(recorded);
+        }
         super::agent_run_question_ops::forget_unasked(&txn, run_id).await?;
-        txn.commit()
-            .await
-            .context("db: commit what an agent run opened")?;
-        Ok(updated.rows_affected == 1)
+        crate::commit_transaction(txn, "db: commit what an agent run opened").await?;
+        Ok(true)
     })
     .await
 }

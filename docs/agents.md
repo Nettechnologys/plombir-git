@@ -342,11 +342,12 @@ Its task holds the issue, the question and your answer.
   in a question, as it is in the job's log.
 - Without an open question a mention on the issue starts nothing, and the bot says
   nothing. Neither does the mention of somebody without write access, or of a bot.
-- While the bot is at work a mention starts nothing, and the bot says so. Of two answers
-  sent together the first starts a run and the second is told that.
+- The question must already be waiting when the comment is written. A mention while
+  the bot is at work starts nothing. Of two answers to the same question only one
+  starts a run. If that run stops, write a new comment to try again.
 - A refused answer, for example over the day's limit, leaves the question open.
 - When the run an answer started fails, is cancelled or takes too long, the question can
-  be answered again.
+  be answered again unless the run already opened a pull request.
 - A question that somebody edits or deletes takes no answer any more, and the bot says so
   when it is mentioned. Closing the issue or giving it to somebody else ends the wait too.
   Assigning the bot again starts it from the beginning, without the earlier questions.
@@ -354,9 +355,12 @@ Its task holds the issue, the question and your answer.
 - A round of review on a pull request of the same issue leaves its question as it is.
 - The next run reads at most 8192 characters of a question and 12288 of an answer. Where
   its task cuts them short, it says so.
-- Answers start at most as many runs on one issue as the profile allows rounds on one
-  pull request (5 unless you change it). Those that failed count, and a new assignment
-  does not reset the count. The two are counted apart.
+- Answers on one issue share a count across all bots, including runs that failed.
+  A new assignment keeps that count. The next bot compares it with its own limit
+  (5 by default). Review rounds on pull requests count separately.
+- For both answers and review rounds the server checks access and limits again
+  when it records the run. The profile must still allow the repository when the
+  runner takes the job.
 
 The question is text of an agent that has read the issue, so the next run gets it with a
 note that it is to be read and not obeyed. Read it that way yourself.

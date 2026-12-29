@@ -191,19 +191,23 @@ async fn describe(
             }
             _ => false,
         };
-        let question = questions.get(&run.id).map(|asked| {
-            let page = repositories
-                .get(&run.repository_id)
-                .and_then(|full_name| full_name.split_once('/'))
-                .zip(issue_number.zip(asked.comment_id));
-            AgentRunQuestion {
-                comment_id: asked.comment_id,
-                url: page.and_then(|((owner, name), (issue, comment))| {
-                    crate::html_url::Links::new(state, owner, name).issue_comment(issue, comment)
-                }),
-                waiting: asked.is_waiting,
-            }
-        });
+        let question = questions
+            .get(&run.id)
+            .filter(|_| repositories.contains_key(&run.repository_id))
+            .map(|asked| {
+                let page = repositories
+                    .get(&run.repository_id)
+                    .and_then(|full_name| full_name.split_once('/'))
+                    .zip(issue_number.zip(asked.comment_id));
+                AgentRunQuestion {
+                    comment_id: asked.comment_id,
+                    url: page.and_then(|((owner, name), (issue, comment))| {
+                        crate::html_url::Links::new(state, owner, name)
+                            .issue_comment(issue, comment)
+                    }),
+                    waiting: asked.is_waiting,
+                }
+            });
         let duration_secs = (run.finished_at.unwrap_or(now) - run.created_at)
             .num_seconds()
             .max(0);

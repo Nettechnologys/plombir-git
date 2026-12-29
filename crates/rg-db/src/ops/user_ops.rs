@@ -535,7 +535,7 @@ pub async fn find_by_ldap_provider_and_uid(
 }
 
 /// Find a user by id.
-pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<User>> {
+pub async fn find_by_id(db: &impl ConnectionTrait, id: i64) -> Result<Option<User>> {
     UserEntity::find_by_id(id)
         .one(db)
         .await
@@ -2101,7 +2101,7 @@ pub async fn finalize_standing_credential_owner(
 /// nothing on its own, so it stops the moment its owner does.
 ///
 /// `Ok(true)` for a human account, which has no owner to consult.
-pub async fn bot_owner_is_usable(db: &DatabaseConnection, account: &User) -> Result<bool> {
+pub async fn bot_owner_is_usable(db: &impl ConnectionTrait, account: &User) -> Result<bool> {
     let Some(owner_id) = account.bot_owner_id else {
         return Ok(true);
     };
