@@ -8872,6 +8872,7 @@ mod number_allocation_tests {
         let first = insert_with_repo_number_gated(
             &db,
             repo_id,
+            user_id,
             pr_model(repo_id, user_id, "first"),
             None,
             gate(same_read.clone()),
@@ -8879,6 +8880,7 @@ mod number_allocation_tests {
         let second = insert_with_repo_number_gated(
             &db,
             repo_id,
+            user_id,
             pr_model(repo_id, user_id, "second"),
             None,
             gate(same_read.clone()),
@@ -8945,6 +8947,7 @@ mod number_allocation_tests {
         let pr = insert_with_repo_number_gated(
             &db,
             repo_id,
+            user_id,
             pr_model(repo_id, user_id, "mine"),
             None,
             |attempt| {
@@ -11354,7 +11357,7 @@ mod pr_labels_round1_tests {
             (&work, vec!["push", "-q", "origin", "feature2"]),
         ] {
             let out = git.run(&args, Some(cwd)).expect("git command");
-            assert!(out.success, "git {args:?}: {}", out.stderr_str());
+            assert!(out.success(), "git {args:?}: {}", out.stderr_str());
         }
     }
 
@@ -11407,7 +11410,6 @@ mod pr_labels_round1_tests {
                     user_id: Set(writer.id),
                     permission: Set("write".to_string()),
                     created_at: Set(now),
-                    updated_at: Set(now),
                 },
             )
             .await

@@ -511,7 +511,7 @@ mod update_delete_tests {
     #[tokio::test]
     async fn delete_label_rolls_back_issue_and_pr_links_when_parent_delete_fails() {
         use rg_db::entities::{issue, pull_request};
-        use sea_orm::ConnectionTrait as _;
+        use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _};
 
         let (_dir, db, repo_id, label_id) = fixture().await;
         let owner = rg_db::ops::user_ops::find_by_username(&db, "label-race-owner")
@@ -520,28 +520,26 @@ mod update_delete_tests {
             .unwrap();
         let now = Utc::now();
 
-        let issue = rg_db::ops::issue_ops::create(
-            &db,
-            issue::ActiveModel {
-                id: NotSet,
-                repo_id: Set(repo_id),
-                number: Set(1),
-                title: Set("Labeled issue".to_string()),
-                body: Set(None),
-                state: Set("open".to_string()),
-                author_id: Set(owner.id),
-                assignee_id: Set(None),
-                milestone_id: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-                closed_at: Set(None),
-                deleted_at: Set(None),
-                original_author: Set(None),
-                original_author_id: Set(None),
-                original_service: Set(None),
-                closed_by_pull_id: NotSet,
-            },
-        )
+        let issue = issue::ActiveModel {
+            id: NotSet,
+            repo_id: Set(repo_id),
+            number: Set(1),
+            title: Set("Labeled issue".to_string()),
+            body: Set(None),
+            state: Set("open".to_string()),
+            author_id: Set(owner.id),
+            assignee_id: Set(None),
+            milestone_id: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            closed_at: Set(None),
+            deleted_at: Set(None),
+            original_author: Set(None),
+            original_author_id: Set(None),
+            original_service: Set(None),
+            closed_by_pull_id: NotSet,
+        }
+        .insert(&db)
         .await
         .expect("create issue");
         let pr = rg_db::ops::pull_request_ops::create(
