@@ -25639,6 +25639,24 @@ runs:
             "artifact must not be uploaded after an inner failure"
         );
 
+        // 1c. Built-in upload inside a composite action under `continue-on-error: true`
+        // AND `if: always()` cannot honour running after a job failure and is refused
+        // with a clear reason.
+        let refused_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        if: always()\n        uses: ./.github/actions/up\n        continue-on-error: true\n",
+            ),
+        ])
+        .await;
+        let refused_err = trigger(&refused_fix, policy.clone()).await.unwrap_err();
+        let refused_msg = format!("{refused_err:#}");
+        assert!(
+            refused_msg.contains("upload-artifact") || refused_msg.contains("always()"),
+            "expected clear refusal for built-in action under continue-on-error + if: always(), got: {refused_msg}"
+        );
+
         // 2. Caller `if: failure()` inside a matrix job.
         let recovery = "\
 runs:
