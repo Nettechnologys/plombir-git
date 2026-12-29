@@ -5501,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "rg-ci"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5525,7 +5525,7 @@ dependencies = [
 
 [[package]]
 name = "rg-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5559,7 +5559,7 @@ dependencies = [
 
 [[package]]
 name = "rg-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -5618,7 +5618,7 @@ dependencies = [
 
 [[package]]
 name = "rg-db"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5640,7 +5640,7 @@ dependencies = [
 
 [[package]]
 name = "rg-db-migration"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5661,7 +5661,7 @@ dependencies = [
 
 [[package]]
 name = "rg-git"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "gix",
@@ -5676,7 +5676,7 @@ dependencies = [
 
 [[package]]
 name = "rg-http"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -5735,7 +5735,7 @@ dependencies = [
 
 [[package]]
 name = "rg-mcp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
@@ -5751,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "rg-process"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5774,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "rg-runner"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5800,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "rg-ssh"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "chrono",
