@@ -599,7 +599,7 @@ async fn lock_repo_and_require_write(
     actor_id: i64,
     reason: &'static str,
 ) -> Result<()> {
-    use sea_orm::{ColumnTrait as _, QueryFilter as _};
+    use sea_orm::{ColumnTrait as _, QueryFilter as _, QuerySelect as _};
 
     if let Some(org_id) = locked_org_id {
         rg_db::ops::org_ops::lock_org(txn, org_id).await?;
@@ -609,6 +609,7 @@ async fn lock_repo_and_require_write(
 
     let repo = repo_entity::Entity::find_by_id(repo_id)
         .filter(repo_entity::Column::DeletedAt.is_null())
+        .lock_exclusive()
         .one(txn)
         .await
         .context("db: read repository inside write transaction")?;
