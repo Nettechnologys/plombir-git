@@ -5594,10 +5594,9 @@ impl GiteaWorkflow {
             // as if the steps before it succeeded. The steps themselves carry
             // their `if:` to the runner, which reads it between steps.
             // One that asks for the matrix is another in each variant.
-            let mut unreadable = false;
-            let statically_runs = step.condition.as_deref().is_none_or(|condition| {
+            let prediction = step.condition.as_deref().map_or(Ok(true), |condition| {
                 if step.uses.is_none() && reads_the_matrix(condition) {
-                    return true;
+                    return Ok(true);
                 }
                 let variables = names_in_condition(condition)
                     .into_iter()
@@ -5618,11 +5617,10 @@ impl GiteaWorkflow {
                     &context,
                     crate::condition::StepStatus::default(),
                 )
-                .unwrap_or_else(|_| {
-                    unreadable = true;
-                    false
-                })
             });
+            // An indeterminate action stays in the runtime plan even when we
+            // cannot give an older runner a precomputed answer.
+            let statically_runs = matches!(prediction, Ok(true));
             // A built-in action that the runner decides, or fills in, or each
             // variant.
             let is_p11_artifact = step.uses.as_deref().is_some_and(|uses| {
@@ -5634,7 +5632,7 @@ impl GiteaWorkflow {
                     || (use_protocol_12_caches && is_cache_combined(uses))
             });
             let runner_condition = step.uses.is_some()
-                && (unreadable
+                && (prediction.is_err()
                     || env.waits_for_the_steps(step, &steps)
                     || step.condition.as_deref().is_some_and(|expr| {
                         rg_process::ci_condition::calls_hash_files(expr)

@@ -1870,16 +1870,11 @@ async fn upload_cache_archive(
         .about(job, token)
         .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
         .header(reqwest::header::CONTENT_LENGTH, len);
+    request = request
+        .header("x-cache-key", urlencoding::encode(key).as_ref())
+        .header("x-plombir-git-cache-key-encoded", "1");
     if let Some(version) = version {
-        let encoded = urlencoding::encode(key);
-        request = request
-            .header("x-cache-key", encoded.as_ref())
-            .header("x-plombir-git-cache-key-encoded", "1")
-            .header("x-plombir-git-cache-version", version);
-    } else {
-        request = request
-            .header("x-cache-key", urlencoding::encode(key).as_ref())
-            .header("x-plombir-git-cache-key-encoded", "1");
+        request = request.header("x-plombir-git-cache-version", version);
     }
     let response = request.body(archive_body(archive).await?).send().await?;
     if response.status() == reqwest::StatusCode::CONFLICT {

@@ -2087,6 +2087,29 @@ async fn create_variant_jobs(
         ..
     } = *rows;
     let number_of_variants = variants.len();
+    // A literal matrix key is copied into every job. Check that growth
+    // before applying the per-key limit, without charging the rows twice.
+    if let (Some(first), Some(cache)) = (
+        variants.first(),
+        job_config.cache.as_ref().filter(|c| {
+            job_config.steps.is_some() && number_of_variants > 1 && !c.key.contains('$')
+        }),
+    ) {
+        if !first
+            .budget
+            .has_room(cache.key.len().saturating_mul(number_of_variants))
+        {
+            first
+                .budget
+                .check()
+                .map_err(rg_core::error::invalid_request)?;
+        }
+        rg_process::kept_files::check_actions_cache_key(&cache.key).map_err(|error| {
+            rg_core::error::invalid_request(format!(
+                "job '{job_name}': actions/cache input 'key': {error}"
+            ))
+        })?;
+    }
     for (variant_index, variant) in variants.into_iter().enumerate() {
         let of_no_variant;
         let written_for_all = if variant.refused.is_some() {
@@ -5022,21 +5045,17 @@ fn with_actions_of_variant(
         })?;
         let context = job_condition_context(rows, &env, &variant.in_conditions());
         let status = condition::StepStatus::default();
-        let holds = condition::evaluate_step_condition(&action.condition, &context, status)
-            .or_else(|error| {
-                // What a step will leave is read as empty here, and may be no
-                // JSON for that alone. The runner asks again.
-                match action.at_run_time {
-                    Some(_) => Ok(false),
-                    None => Err(error),
-                }
-            })
-            .map_err(|error| {
-                rg_core::error::invalid_request(format!(
-                    "job '{}': the if: of a built-in action, `{}`, cannot be read: {error:#}",
-                    variant.name, action.condition
-                ))
-            })?;
+        let prediction = condition::evaluate_step_condition(&action.condition, &context, status);
+        // Only a compatibility projection. The runner still owns this action.
+        if prediction.is_err() && action.at_run_time.is_some() {
+            continue;
+        }
+        let holds = prediction.map_err(|error| {
+            rg_core::error::invalid_request(format!(
+                "job '{}': the if: of a built-in action, `{}`, cannot be read: {error:#}",
+                variant.name, action.condition
+            ))
+        })?;
         if holds {
             take_action(&mut before, action);
             if action.cache_action.is_some() && action.place.after == 0 {
