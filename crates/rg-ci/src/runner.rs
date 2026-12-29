@@ -3610,14 +3610,14 @@ impl PipelineRunner {
                         encryption_key,
                     )?;
                     rg_core::agent::job::store_token_with_mask(
-                        &self.db,
+                        &self.db_write,
                         job_id,
                         &sealed_mask,
                         &credentials.token,
                     )
                     .await?;
                 } else {
-                    rg_core::agent::job::store_token(&self.db, &credentials.token).await?;
+                    rg_core::agent::job::store_token(&self.db_write, &credentials.token).await?;
                 }
                 Ok(Some(credentials))
             }

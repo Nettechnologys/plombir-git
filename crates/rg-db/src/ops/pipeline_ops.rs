@@ -1546,6 +1546,7 @@ pub async fn update_job_result(
     }
     if is_finished_pipeline_work(status) {
         active.live_log_next = Set(LIVE_LOG_IS_OVER);
+        active.mask_secrets_encrypted = Set(None);
     }
     // Not `active.update`, which answers with the row, its log included.
     let updated = pipeline_job::Entity::update_many()
@@ -3897,20 +3898,29 @@ pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) ->
 
 /// Store the sealed secret mask snapshot of `job_id`, for a runner that starts
 /// the job locally without going through [`assign_job_with_mask_snapshot`].
+///
+/// Only writes while the job is still `running` and fails unless exactly one
+/// row was updated, so a late hand-out after a cancellation cannot restore a
+/// cleared snapshot.
 pub async fn set_job_mask_snapshot(
     db: &impl ConnectionTrait,
     job_id: i64,
     encrypted_snapshot: &str,
 ) -> Result<()> {
-    pipeline_job::Entity::update_many()
+    let updated = pipeline_job::Entity::update_many()
         .col_expr(
             pipeline_job::Column::MaskSecretsEncrypted,
             Expr::value(Some(encrypted_snapshot.to_string())),
         )
         .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Status.eq("running"))
         .exec(db)
         .await
         .context("db: store sealed job mask snapshot")?;
+    anyhow::ensure!(
+        updated.rows_affected == 1,
+        "cannot store sealed mask snapshot for job {job_id}: job is not running"
+    );
     Ok(())
 }
 
@@ -4433,6 +4443,10 @@ async fn settle_pipeline_chain_in_transaction(
             pipeline_job::Column::LiveLogNext,
             Expr::value(LIVE_LOG_IS_OVER),
         )
+        .col_expr(
+            pipeline_job::Column::MaskSecretsEncrypted,
+            Expr::value(Option::<String>::None),
+        )
         .filter(pipeline_job::Column::Id.is_in(active_jobs.iter().copied()))
         .exec(db)
         .await
@@ -4575,10 +4589,15 @@ pub async fn settle_job_if_active(
         update = update.col_expr(pipeline_job::Column::FinishedAt, Expr::value(finished_at));
     }
     if is_finished_pipeline_work(status) {
-        update = update.col_expr(
-            pipeline_job::Column::LiveLogNext,
-            Expr::value(LIVE_LOG_IS_OVER),
-        );
+        update = update
+            .col_expr(
+                pipeline_job::Column::LiveLogNext,
+                Expr::value(LIVE_LOG_IS_OVER),
+            )
+            .col_expr(
+                pipeline_job::Column::MaskSecretsEncrypted,
+                Expr::value(Option::<String>::None),
+            );
     }
     let settled = update
         .exec(db)
@@ -4950,15 +4969,6 @@ async fn settle_and_roll_up(
         return Ok(FinishRunnerJobTransition::default());
     }
     crate::ops::pipeline_matrix_ops::cancel_fail_fast_siblings(tx, job, status).await?;
-    pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job.id))
-        .col_expr(
-            pipeline_job::Column::MaskSecretsEncrypted,
-            Expr::value(Option::<String>::None),
-        )
-        .exec(tx)
-        .await
-        .context("db: clear finished runner job log mask")?;
 
     let mut transition = FinishRunnerJobTransition {
         job_settled: true,

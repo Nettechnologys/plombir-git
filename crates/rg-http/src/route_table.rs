@@ -474,7 +474,7 @@ impl RouteTable {
         // before touching the database or request body (card_048494b497e6).
         let method_router = match (
             &self.mask_state,
-            crate::agent_mask::masked_fields(method, &full_path),
+            crate::agent_mask::middleware_fields(method, &full_path),
         ) {
             (Some(state), Some(fields)) => {
                 let state = state.clone();
