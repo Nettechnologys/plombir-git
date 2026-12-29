@@ -422,7 +422,7 @@ impl Fixture {
         .await
         .unwrap();
 
-        let (_runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
             &self.db,
             None,
             self.repo_id,
@@ -436,12 +436,15 @@ impl Fixture {
         .unwrap();
         let resp = self
             .http
-            .post(format!("{}/api/v1/runners/poll", self.base))
+            .get(format!(
+                "{}/api/v1/runners/{}/jobs/poll?timeout=30",
+                self.base, runner.id
+            ))
             .bearer_auth(&runner_token)
-            .json(&serde_json::json!({
-                "capabilities": ["docker"],
-                "runner_version": env!("CARGO_PKG_VERSION"),
-            }))
+            .header(
+                rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                rg_core::ci::EGRESS_PROTOCOL.to_string(),
+            )
             .send()
             .await
             .unwrap();
