@@ -2575,6 +2575,136 @@ mod tests {
 
     /// Of two entries for one directory the later one holds.
     #[test]
+    fn artifact_entries_must_match_the_declared_root_exactly() {
+        use crate::artifact_files::{read_root, write_root, UnpackBudget};
+        for name in [
+            "other/file",
+            "A/B/C/file",
+            "A/B/C/closed",
+            "a/b/C/link",
+            "a/bc/file",
+            "A/B",
+        ] {
+            let bytes = hostile(|builder| {
+                write_root(builder, &["a/b/c".into()], |_| false).unwrap();
+                directory_entry(builder, "a/b/c", 0o755);
+                file_entry(builder, "a/b/c/keep", b"data");
+                match name {
+                    "A/B/C/closed" | "A/B" => directory_entry(builder, name, 0o555),
+                    "a/b/C/link" => link_entry(
+                        builder,
+                        tar::EntryType::Symlink,
+                        name,
+                        Path::new("../../.."),
+                    ),
+                    _ => file_entry(builder, name, b"ignored"),
+                }
+            });
+            let root = read_root(bytes.as_slice()).unwrap();
+            assert_eq!(root, Path::new("a/b/c"));
+            for portable in [false, true] {
+                let dst = tempfile::tempdir().unwrap();
+                let result = unpack_part_for_test(
+                    portable,
+                    &bytes,
+                    &root,
+                    dst.path(),
+                    &mut UnpackBudget::for_step(None),
+                );
+                let error = result.expect_err(name);
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains(name), "{error}");
+                assert!(!dst.path().join("keep").exists());
+            }
+        }
+    }
+
+    fn unpack_part_for_test(
+        portable: bool,
+        bytes: &[u8],
+        root: &Path,
+        workspace: &Path,
+        budget: &mut crate::artifact_files::UnpackBudget,
+    ) -> io::Result<()> {
+        let stop = &Stop::default();
+        if portable {
+            unpack_artifact_part_portable(bytes, root, workspace, Path::new(""), budget, stop)
+        } else {
+            unpack_artifact_part(bytes, root, workspace, Path::new(""), budget, stop)
+        }
+    }
+
+    #[test]
+    fn directory_replacement_never_removes_a_link_through_a_parent_link() {
+        for mode in [0o755, 0o555] {
+            let bytes = hostile(|builder| {
+                link_entry(
+                    builder,
+                    tar::EntryType::Symlink,
+                    "a/b/up",
+                    Path::new("../.."),
+                );
+                link_entry(builder, tar::EntryType::Symlink, "x", Path::new("target"));
+                directory_entry(builder, "a/b/up/x", mode);
+            });
+            for artifact in [false, true] {
+                let dst = tempfile::tempdir().unwrap();
+                let destination = dst.path().canonicalize().unwrap();
+                let result = if artifact {
+                    unpack_tar_artifact(
+                        bytes.as_slice(),
+                        &destination,
+                        Path::new(""),
+                        MOST_CLOSED,
+                        &mut crate::artifact_files::UnpackBudget::for_step(None),
+                        &Stop::default(),
+                        None,
+                    )
+                    .map(|_| ())
+                } else {
+                    unpack_tar(bytes.as_slice(), &destination, MOST_CLOSED)
+                };
+                assert_eq!(
+                    std::fs::read_link(destination.join("x")).unwrap(),
+                    Path::new("target")
+                );
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+    }
+
+    #[test]
+    fn directory_replacement_still_replaces_the_leaf_link() {
+        let bytes = hostile(|builder| {
+            link_entry(builder, tar::EntryType::Symlink, "a/x", Path::new("target"));
+            directory_entry(builder, "a/x", 0o755);
+            file_entry(builder, "a/x/file", b"ok");
+        });
+        for artifact in [false, true] {
+            let dst = tempfile::tempdir().unwrap();
+            if artifact {
+                unpack_artifact_part(
+                    bytes.as_slice(),
+                    Path::new(""),
+                    dst.path(),
+                    Path::new(""),
+                    &mut crate::artifact_files::UnpackBudget::for_step(None),
+                    &Stop::default(),
+                )
+                .unwrap();
+            } else {
+                unpack_into(bytes.as_slice(), dst.path()).unwrap();
+            }
+            assert_eq!(std::fs::read(dst.path().join("a/x/file")).unwrap(), b"ok");
+            assert!(!dst.path().join("a/target").exists());
+        }
+    }
+
+    #[test]
     fn a_directory_named_again_is_as_it_was_said_last() {
         use std::os::unix::fs::PermissionsExt as _;
         for (modes, last) in [
@@ -2778,13 +2908,24 @@ mod cache_tests {
         link: Option<&Path>,
         child: bool,
     ) -> io::Result<()> {
+        let links = link.map(|target| ("alias", target));
+        restore_links(portable, workspace, links.as_slice(), child)
+    }
+
+    #[cfg(unix)]
+    fn restore_links(
+        portable: bool,
+        workspace: &Path,
+        links: &[(&str, &Path)],
+        child: bool,
+    ) -> io::Result<()> {
         let mut archive = tar::Builder::new(Vec::new());
-        if let Some(target) = link {
+        for &(name, target) in links {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_mode(0o777);
             h.set_size(0);
-            archive.append_link(&mut h, "alias", target).unwrap();
+            archive.append_link(&mut h, name, target).unwrap();
         }
         if child {
             let mut h = tar::Header::new_gnu();
@@ -2839,24 +2980,29 @@ mod cache_tests {
 
     #[cfg(unix)]
     #[test]
-    fn cache_refuses_links_to_root_git() {
+    fn cache_keeps_links_but_does_not_overlay_git_through_them() {
         for portable in [false, true] {
             let workspace = tempfile::tempdir().unwrap();
-            let git = workspace.path().join(".git");
+            let workspace = workspace.path().canonicalize().unwrap();
+            let git = workspace.join(".git");
             std::fs::create_dir(&git).unwrap();
-            std::os::unix::fs::symlink(".git", workspace.path().join("inner")).unwrap();
-            for target in [
-                Path::new(".git"),
-                Path::new("dir/../.git/config"),
-                Path::new("/workspace/.git/config"),
-                Path::new("inner/config"),
-                git.as_path(),
+            std::fs::write(git.join("config"), b"original").unwrap();
+            for links in [
+                &[("inner", Path::new(".git")), ("alias", Path::new("inner"))][..],
+                &[("alias", Path::new("inner")), ("inner", Path::new(".git"))],
+                &[("alias", git.as_path())],
+                &[("alias", Path::new("/workspace/.git"))],
             ] {
-                assert!(
-                    restore(portable, workspace.path(), Some(target), false).is_err(),
-                    "{target:?}, portable={portable}"
-                );
-                assert!(workspace.path().join("alias").symlink_metadata().is_err());
+                restore_links(portable, &workspace, links, false).unwrap();
+                for &(name, target) in links {
+                    assert_eq!(std::fs::read_link(workspace.join(name)).unwrap(), target);
+                }
+                let result = restore(portable, &workspace, None, true);
+                assert_eq!(std::fs::read(git.join("config")).unwrap(), b"original");
+                assert!(result.is_err(), "portable={portable}: {links:?}");
+                for &(name, _) in links {
+                    std::fs::remove_file(workspace.join(name)).unwrap();
+                }
             }
         }
     }
