@@ -1108,11 +1108,16 @@ would read a `${NAME}` in the output as a variable of the job. One below protoco
 `<`, a filter such as `needs.*.result`, an index, `format`, `join`, `fromJSON` or
 `case` — or that spells the `id` of a step or of a needed job in another case than
 it is declared in. One below protocol 11 is not handed a job that uses
-`actions/download-artifact`, multiple `actions/upload-artifact` steps,
-`if-no-files-found: error|ignore`, `retention-days`, `overwrite: true`,
-`include-hidden-files: false`, `if: always()` / `failure()` on an upload, an
-artifact name outside the legacy ASCII set, or reads `steps.<id>.outputs.artifact-id`;
-a job with one ordinary `actions/upload-artifact` still runs on older runners.
+`actions/download-artifact`, multiple `actions/upload-artifact` steps, an
+`actions/upload-artifact` followed by later steps, any `actions/upload-artifact`
+in a workflow that also uses `actions/download-artifact`,
+`if-no-files-found: error|ignore`, `retention-days` (other than `0`),
+`overwrite: true`, `include-hidden-files: false`, `if: always()` / `failure()`
+on an upload, a runtime-evaluated or non-legacy artifact name, or reads
+`steps.<id>.outputs.artifact-id` (including in `environment.url`); a job whose
+only `actions/upload-artifact` is a simple trailing step in a workflow with no
+downloads still runs on older runners (which pack workspace-relative paths
+without a global PAX root header).
 The log of a job that waits for a newer runner says so. Every
 other job of steps goes to runners of protocols 7, 8 and 9 as it did before the
 server was upgraded, and runs there as it did. That is not always what the workflow
@@ -1575,12 +1580,15 @@ include-hidden-files
 compression-level
 ```
 
-- `path` takes one path or [pattern](ci.md#paths-and-patterns) per line, `!`, `~`
-  and a leading `${{ github.workspace }}` / `${{ github.workspace }}/...` prefix
-  included. The stored `tar` archive keeps workspace-relative paths for human
-  downloads and records the common upload directory in a global PAX `comment`
-  header so `actions/download-artifact` unpacks from that common root (avoiding
-  `dist/dist`).
+- `path` is required and takes one path or [pattern](ci.md#paths-and-patterns)
+  per line, `!`, `~` and a leading `${{ github.workspace }}` /
+  `${{ github.workspace }}/...` prefix included. The stored `tar` archive keeps
+  workspace-relative paths for human downloads and records the common upload
+  directory in a global PAX `comment` header so `actions/download-artifact`
+  unpacks from that common root (avoiding `dist/dist`). Archives saved before
+  this upgrade (or by a protocol-10 runner without that PAX header) have no
+  recorded root, so `actions/download-artifact` unpacks them preserving their
+  full workspace-relative paths.
 - `name` defaults to `artifact` and follows GitHub's artifact naming rules: 1–255
   bytes, no leading or trailing whitespace, not `.` or `..`, and none of
   `" : < > | * ? \ /`, CR, LF or control characters (spaces such as `SARIF file`
@@ -1588,13 +1596,18 @@ compression-level
   `inputs.NAME`, `github.event.inputs.NAME` and `env.NAME`.
 - `if-no-files-found` takes `warn` (default: logs a warning and succeeds),
   `error` (fails the step) or `ignore` (succeeds without a warning).
-- `retention-days` takes a whole number from `1` to `90`; the effective expiry
-  is the minimum of `retention-days` and the repository's configured artifact
-  retention policy.
-- `overwrite` takes `true` or `false` (default `false`). Artifacts are kept
-  append-only and downloads pick the latest upload; when `overwrite` is `false`
-  and another job in the same pipeline already uploaded the same name, a warning
-  naming that job is logged (re-uploads by the same job do not warn).
+- `retention-days` takes a whole number from `0` to `90` (`0` means use the
+  repository's default retention policy, as on GitHub; `1`–`90` clamps expiry to
+  the minimum of `retention-days` and the repository's configured artifact
+  retention policy).
+- `overwrite` takes `true` or `false` (default `false`). **Difference from
+  GitHub:** Plombir Git keeps uploaded artifacts append-only and downloads pick
+  the latest non-expired upload. When `overwrite` is `false` and another job in
+  the same pipeline already uploaded the same name, Plombir Git logs a warning
+  naming that job instead of failing (re-uploads by the same job do not warn);
+  `overwrite: true` suppresses the warning without deleting the earlier row, so
+  if a newer upload has a shorter `retention-days` and expires first, an older
+  still-live upload with the same name becomes visible again.
 - `include-hidden-files` takes `true` or `false`. **Difference from GitHub:**
   Plombir Git defaults to `true` (keeping existing behavior where hidden files
   are included), whereas GitHub defaults to `false`; set `include-hidden-files:

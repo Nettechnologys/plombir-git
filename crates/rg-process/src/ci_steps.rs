@@ -5396,7 +5396,7 @@ mod tests {
         }
 
         impl BuiltInArtifacts for BarrierArtifacts {
-            fn upload<'a>(&'a self, _request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded> {
+            fn publish<'a>(&'a self, _request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded> {
                 let entered = self.entered.clone();
                 let release = self.release.clone();
                 let answer = self.upload_result.clone();

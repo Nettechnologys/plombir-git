@@ -15847,6 +15847,52 @@ mod artifact_publication_tests {
         );
     }
 
+    /// M6 companion: native `.plombir-git-ci.yml` jobs keep their non-fatal
+    /// warning policy when artifact storage fails, unlike Actions jobs.
+    #[tokio::test]
+    async fn native_ci_artifact_storage_failure_keeps_job_successful() {
+        let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
+        // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
+        let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
+        let git_repo = rg_git::repository::GitRepository::open(&repo_path).unwrap();
+        let sha = git_repo
+            .commit_files(
+                "refs/heads/main",
+                "Use native CI config",
+                "Tester",
+                "tester@example.com",
+                &[(".plombir-git-ci.yml", native_cfg)],
+                &[".github/workflows/ci.yml"],
+            )
+            .unwrap();
+        let pipeline_id = trigger_graph(&db, temp.path(), &repo_path, repo.id, &sha, user.id).await;
+        let job = only_job(&db, pipeline_id).await;
+        assert!(job.steps.is_none(), "native job must not have steps");
+
+        std::fs::create_dir_all(temp.path().join("_deleted")).unwrap();
+        std::fs::write(temp.path().join("_deleted/journal"), b"not a directory").unwrap();
+
+        let mut runner =
+            PipelineRunner::new_local_only(db.clone(), temp.path(), &repo_path, pipeline_id);
+        runner.set_repo_id(repo.id);
+        runner.set_allow_host_runner(true);
+        runner.run().await.unwrap();
+
+        let settled = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.status, "success",
+            "M6: native CI storage error must remain non-fatal: {:?}",
+            settled.log
+        );
+        assert!(settled
+            .log
+            .unwrap_or_default()
+            .contains("was not published"));
+    }
+
     /// A job that fails publishes nothing, and a declaration whose paths the
     /// build never produced says so in the log instead of publishing an empty
     /// archive.
