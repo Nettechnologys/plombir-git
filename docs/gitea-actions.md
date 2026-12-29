@@ -1497,9 +1497,12 @@ when the calling step sets `continue-on-error: true` (a failing earlier step
 inside the composite action skips later built-in cache/artifact steps, and a
 runtime failure of any of these cache or artifact actions stops later
 normal steps of the action and marks the action's `outcome` as `failure`
-without failing the outer job). If the calling or inner `if:` asks a built-in
-action to run after a job failure (`always()`, `failure()`, `!cancelled()`),
-the workflow is refused by name.
+without failing the outer job).
+
+After a job failure, `actions/cache/restore`, `actions/cache/save` and the
+two artifact actions can still run when their conditions allow it. If the
+calling or inner `if:` asks `actions/checkout` or combined `actions/cache`
+to run after a job failure, the workflow is refused by name.
 
 A job with a built-in action that inherits `continue-on-error: true` requires
 runner protocol 13. Older runners pass over that job and receive HTTP 426
