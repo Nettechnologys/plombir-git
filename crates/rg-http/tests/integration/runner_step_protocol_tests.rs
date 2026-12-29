@@ -7170,7 +7170,6 @@ async fn composite_and_js_continue_on_error_steps_respect_runner_protocol() {
     tokio::time::timeout(std::time::Duration::from_secs(20), agent)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
 
     assert_eq!(finished_job.status, "success", "{:?}", finished_job.log);
