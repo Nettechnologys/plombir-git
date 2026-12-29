@@ -10013,6 +10013,31 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     };
 
     // Main uploads a non-ASCII key.
+    let mut read_only = p12_ctx.clone();
+    read_only["actions"][0]["does"]["cache_restore"]["save_on_success"] = false.into();
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &read_only.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        put_versioned(p12_job, "readonly", b"ignored".to_vec())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    read_only["actions"][0]["does"]["cache_restore"]["save_on_success"] = true.into();
+    read_only["actions"][0]["does"]["cache_restore"]["paths"] = serde_json::json!(["elsewhere"]);
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &read_only.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        put_versioned(p12_job, "wrong-version", b"ignored".to_vec())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &p12_ctx.to_string())
+        .await
+        .unwrap();
     let up_main = put_versioned(p12_job, "Linux-ключ-1", b"main-bytes".to_vec()).await;
     assert_eq!(up_main.status(), StatusCode::NO_CONTENT);
 
@@ -10085,6 +10110,34 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     }
 
     // 2b. Renamed default branch (`main` -> `trunk`) switches fallback scope immediately.
+    let preferred = post_restore(pr_job, "other", vec!["Linux-ключ-1", "Linux-ключ-9"]).await;
+    assert_eq!(preferred.bytes().await.unwrap().as_ref(), b"main-bytes");
+    let (one, two) = tokio::join!(
+        put_versioned(mg_job, "race", b"one".to_vec()),
+        put_versioned(mg_job, "race", b"two".to_vec())
+    );
+    assert_eq!(one.status(), StatusCode::NO_CONTENT);
+    assert_eq!(two.status(), StatusCode::NO_CONTENT);
+    let winner = post_restore(mg_job, "race", vec![])
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    assert!(matches!(winner.as_ref(), b"one" | b"two"));
+    assert_eq!(
+        put_versioned(mg_job, "race", b"new".to_vec())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post_restore(mg_job, "race", vec![])
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        winner
+    );
     let repo_row = rg_db::entities::repository::Entity::find_by_id(repo_id)
         .one(&db)
         .await
@@ -10121,10 +10174,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     let (entry_count, total_bytes) = rg_db::ops::ci_retention_ops::repo_cache_usage(&db, repo_id)
         .await
         .unwrap();
-    assert_eq!(entry_count, 3);
+    assert_eq!(entry_count, 4);
     assert_eq!(
         total_bytes,
-        (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len()) as i64
+        (b"main-bytes".len() + b"fork-poison".len() + b"trunk-bytes".len() + winner.len()) as i64
     );
 
     // 4. Canceled / settled job upload is refused with 409 and never becomes visible.
@@ -10139,6 +10192,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        post_restore(tag_job, &long_utf8_key, vec![]).await.status(),
+        StatusCode::CONFLICT
+    );
     let canceled_up = put_versioned(tag_job, "Linux-canceled-1", b"half-data".to_vec()).await;
     assert_eq!(canceled_up.status(), StatusCode::CONFLICT);
     let canceled_check = post_restore(p12_job, "Linux-canceled-1", vec!["Linux-canceled-"]).await;
@@ -10709,5 +10766,157 @@ jobs:
                 && hidden_log.contains("include-hidden-files: true"),
             "{runner}: M2: hidden-only upload must tell the user about hidden files:\n{hidden_log}"
         );
+    }
+}
+
+#[tokio::test]
+async fn cache_round_trip_between_legacy_and_versioned_actions() {
+    let workflow = r#"on: push
+jobs:
+  prime:
+    runs-on: ubuntu-latest
+    steps:
+      - run: mkdir out && echo simple > out/value
+      - uses: actions/cache@v4
+        with: {path: out, key: simple}
+  move:
+    needs: prime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with: {path: out, key: simple, fail-on-cache-miss: true}
+      - run: test "$(cat out/value)" = simple && echo versioned > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: second}
+  read:
+    needs: move
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: second}
+      - run: test "$(cat out/value)" = versioned
+  unicode:
+    needs: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: ключ}
+      - run: mkdir out && echo utf8 > out/value
+  verify:
+    needs: unicode
+    runs-on: ubuntu-latest
+    steps:
+      - id: c
+        uses: actions/cache@v4
+        with: {path: out, key: ключ}
+      - run: test "$(cat out/value)" = utf8 && test '${{ steps.c.outputs.cache-hit }}' = true
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+    }
+}
+
+#[tokio::test]
+async fn cache_runtime_conditions_outputs_and_dispatch_inputs_on_both_runners() {
+    let workflow = r#"on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        type: string
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo lock > Cargo.lock
+      - uses: actions/cache@v4
+        if: hashFiles('Cargo.lock') != '' && runner.os != ''
+        with: {path: out, key: test}
+      - run: mkdir out && echo data > out/value
+      - uses: actions/cache/save@v4
+        with:
+          path: out
+          key: ${{ format('{0}-{1}', runner.os, inputs.flavor) }}
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: out
+          key: ${{ format('{0}-{1}', runner.os, github.event.inputs.flavor) }}
+          fail-on-cache-miss: true
+      - run: test '${{ steps.restore.outputs.cache-hit }}' = true
+  read:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        if: runner.os == 'Linux'
+        with: {path: out, key: test}
+      - run: test "$(cat out/value)" = data
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('out/value') != ''
+        with: {name: result, path: out}
+"#;
+    for runner in RUNNERS {
+        let ran = run_started_by(runner, workflow, Started::Dispatch(&[("flavor", "debug")])).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        assert!(
+            ran.artifacts().await.contains("result"),
+            "{runner}: {}",
+            ran.log("read")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_first_save_wins_and_post_job_does_not_replace_it() {
+    let workflow = r#"on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {path: out, key: frozen}
+      - run: mkdir out && echo first > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: frozen}
+      - run: echo second > out/value
+      - uses: actions/cache/save@v4
+        with: {path: out, key: frozen}
+  read:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with: {path: out, key: frozen, fail-on-cache-miss: true}
+      - run: test "$(cat out/value)" = first
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        assert!(ran.log("build").contains("already"), "{}", ran.log("build"));
+    }
+}
+
+#[tokio::test]
+async fn cache_protocol_checks_step_text_and_action_conditions_before_claim() {
+    use sea_orm::Set;
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "runtime-cache").await;
+    for (n,(field,ctx)) in [
+        (serde_json::json!({"run":"echo ${RUNNER_OS}"}),serde_json::json!({})),
+        (serde_json::json!({"env":{"HERE":"${RUNNER_OS}"}}),serde_json::json!({})),
+        (serde_json::json!({"working_directory":"${RUNNER_OS}"}),serde_json::json!({})),
+        (serde_json::json!({}),serde_json::json!({"actions":[{"uses":"actions/checkout@v4","condition":"hashFiles('x') != ''"}]})),
+    ].into_iter().enumerate(){
+        let id=job(&db,seeded.stage_id,&format!("field{n}"),&["echo hi"]).await;
+        change(&db,id,|row|{
+            row.steps=Set(Some(serde_json::json!([field]).to_string()));
+            row.job_context=Set(Some(ctx.to_string()));
+        }).await;
+        let old=poll(&base,&seeded,Some("11")).await;
+        assert_eq!(old.status(),StatusCode::UPGRADE_REQUIRED,"field {n}");
+        assert!(old.text().await.unwrap().contains("protocol 12"));
+        change(&db,id,|row|row.status=Set("success".into())).await;
     }
 }
