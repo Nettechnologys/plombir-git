@@ -739,7 +739,7 @@ jobs:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
 
-      - name: Prove the cache keys are moved again after a stop on PostgreSQL
+      - name: Prove the migration of the caches can run again on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib cache_migration_replays_and_rejects_conflicting_columns -- --ignored --nocapture
@@ -986,7 +986,7 @@ jobs:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
 
-      - name: Prove the cache keys are moved again after a stop on MySQL
+      - name: Prove the migration of the caches can run again on MySQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib cache_migration_replays_and_rejects_conflicting_columns -- --ignored --nocapture
