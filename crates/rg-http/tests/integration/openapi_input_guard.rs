@@ -174,7 +174,14 @@ async fn handler_inputs_reach_the_published_openapi_document() {
         (
             "get",
             "/repos/{owner}/{name}/pulls",
-            &["milestone_id", "page", "per_page", "state"][..],
+            &[
+                "label",
+                "labels",
+                "milestone_id",
+                "page",
+                "per_page",
+                "state",
+            ][..],
         ),
         (
             "get",

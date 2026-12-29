@@ -111,7 +111,7 @@ pub struct ListQuery {
 /// So the repeated key wins outright when it is present, rather than being
 /// merged into the legacy list: a client that knows the unambiguous spelling is
 /// not asking for the ambiguous one at the same time.
-fn label_filter(raw_query: &[(String, String)], legacy: Option<&str>) -> Vec<String> {
+pub(super) fn label_filter(raw_query: &[(String, String)], legacy: Option<&str>) -> Vec<String> {
     let structural: Vec<String> = raw_query
         .iter()
         .filter(|(key, _)| key == "label")

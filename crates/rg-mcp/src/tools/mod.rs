@@ -240,9 +240,29 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "head":  { "type": "string", "description": "Head branch. 'owner:branch' for a fork, or 'branch' for same-repo." },
                     "base":  { "type": "string", "description": "Base branch to merge into" },
                     "draft": { "type": "boolean", "description": "Open as draft" },
-                    "milestone_id": { "type": "number", "description": "Milestone id. Needs write access to the repository." }
+                    "milestone_id": { "type": "number", "description": "Milestone id. Needs write access to the repository." },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Label names to attach to the pull request. Needs write access to the base repository." }
                 },
                 "required": ["owner", "repo", "title", "head", "base"]
+            }
+        },
+        {
+            "name": "update_pr",
+            "description": "Update an existing pull request (title, body, state, draft, milestone_id, labels).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner":  { "type": "string", "description": "Repository owner" },
+                    "repo":   { "type": "string", "description": "Repository name" },
+                    "number": { "type": "number", "description": "Pull request number" },
+                    "title":  { "type": "string", "description": "New title" },
+                    "body":   { "type": "string", "description": "New body (Markdown)" },
+                    "state":  { "type": "string", "enum": ["open", "closed"], "description": "New state" },
+                    "draft":  { "type": "boolean", "description": "Mark as draft or ready for review" },
+                    "milestone_id": { "type": ["number", "null"], "description": "Milestone id, or null to clear. Needs write access to the repository." },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Replace the label set ([] clears all). Needs write access to the base repository." }
+                },
+                "required": ["owner", "repo", "number"]
             }
         },
         {
@@ -724,6 +744,15 @@ const TOOL_DISPATCH: &[(&str, ToolHandler, &[ApiRoute], ToolEffect)] = &[
         tool_create_pr,
         &[route("POST", "/api/v1/repos/{owner}/{name}/pulls")],
         ToolEffect::Additive,
+    ),
+    (
+        "update_pr",
+        tool_update_pr,
+        &[route(
+            "PATCH",
+            "/api/v1/repos/{owner}/{name}/pulls/{number}",
+        )],
+        ToolEffect::DestructiveIdempotent,
     ),
     (
         "merge_pr",
@@ -1357,10 +1386,32 @@ fn tool_create_pr(state: &AppState, args: &Value) -> String {
     let api_path = repo.api("/pulls");
     let body = body_from(
         args,
-        &["title", "body", "head", "base", "draft", "milestone_id"],
+        &[
+            "title",
+            "body",
+            "head",
+            "base",
+            "draft",
+            "milestone_id",
+            "labels",
+        ],
     );
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
+}
+
+fn tool_update_pr(state: &AppState, args: &Value) -> String {
+    let (repo, number) = match owner_repo_i64(args, "number") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let api_path = repo.api(&format!("/pulls/{number}"));
+    let body = body_from(
+        args,
+        &["title", "body", "state", "draft", "milestone_id", "labels"],
+    );
+    let client = crate::client::ApiClient::new(state);
+    run(async move { client.patch_raw(&api_path, &body).await })
 }
 
 fn tool_merge_pr(state: &AppState, args: &Value) -> String {
@@ -2102,7 +2153,8 @@ mod tests {
             | "get_pr_diff"
             | "list_reviews"
             | "list_review_comments"
-            | "update_issue" => serde_json::json!({ "number": 1 }),
+            | "update_issue"
+            | "update_pr" => serde_json::json!({ "number": 1 }),
             _ => serde_json::json!({}),
         };
         for (key, value) in extra.as_object().expect("an object") {

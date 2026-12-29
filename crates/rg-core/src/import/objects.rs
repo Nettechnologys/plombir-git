@@ -30,7 +30,8 @@ use rg_db::entities::{
 use rg_db::ops::imported_assignment_ops::{self, AssignedObject, SourcePerson};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
 use rg_db::ops::{
-    administration_ops, issue_label_ops, milestone_ops, pr_review_ops, review_comment_ops,
+    administration_ops, issue_label_ops, milestone_ops, pr_label_ops, pr_review_ops,
+    review_comment_ops,
 };
 
 use super::service::OriginalAuthor;
@@ -81,6 +82,7 @@ pub(super) struct NewIssue {
 pub(super) struct NewPullRequest {
     pub(super) number: i64,
     pub(super) row: pull_request::ActiveModel,
+    pub(super) label_ids: Vec<i64>,
     pub(super) people: People,
     /// The conversation, the verdicts, and the reviews that only carry comments
     /// on lines, in the order they are to be shown. `pr_id` is filled in as
@@ -271,6 +273,7 @@ async fn write_pull_request_rows(
     let saved =
         crate::pull_request::service::insert_with_source_number(txn, new.number, row).await?;
     let parts = async {
+        pr_label_ops::set_labels(txn, saved.id, new.label_ids.clone()).await?;
         record_people(txn, AssignedObject::PullRequest(saved.id), &new.people).await?;
         let mut reviews = Vec::with_capacity(new.reviews.len());
         for review in &new.reviews {

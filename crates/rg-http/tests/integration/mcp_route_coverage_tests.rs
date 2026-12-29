@@ -169,6 +169,7 @@ fn tool_probes() -> Vec<(&'static str, serde_json::Value)> {
             "create_pr",
             with(serde_json::json!({ "title": "probe", "head": "probe", "base": "main" })),
         ),
+        ("update_pr", with(serde_json::json!({ "number": 1 }))),
         (
             "merge_pr",
             with(serde_json::json!({

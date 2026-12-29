@@ -2468,6 +2468,7 @@ mod tests {
     fn the_run_tools_hold_nothing_that_merges_approves_or_edits_issues() {
         for refused in [
             "merge_pr",
+            "update_pr",
             "create_review",
             "update_issue",
             "set_issue_labels",

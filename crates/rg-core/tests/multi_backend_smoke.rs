@@ -9990,6 +9990,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
                 false,
                 None,
                 None,
+                None,
             )
             .await
             .map(|pr| pr.number)
@@ -10058,6 +10059,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
         "main".to_string(),
         None,
         false,
+        None,
         None,
         None,
     )
@@ -10154,6 +10156,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 false,
                 milestone,
                 None,
+                None,
             )
             .await
         })
@@ -10171,6 +10174,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
                 None,
                 Some(Some(milestone)),
+                None,
                 owner,
                 None,
             )

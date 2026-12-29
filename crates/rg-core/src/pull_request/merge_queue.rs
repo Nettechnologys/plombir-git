@@ -6529,6 +6529,7 @@ mod fork_merge_group_approval_tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();

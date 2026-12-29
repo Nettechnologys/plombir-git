@@ -24,7 +24,7 @@ use rg_git::tree_walk::{changed_entries, for_each_changed_file, is_submodule_cha
 use rg_db::entities::pull_request::{self, Model as PullRequest};
 use rg_db::entities::repository as repo_entity;
 use rg_db::ops::merge_completion_ops::{self, Completed};
-use rg_db::ops::pull_request_ops;
+use rg_db::ops::{pr_label_ops, pull_request_ops};
 
 use super::diff_limits::{
     json_len, DiffCompleteness, DiffLimits, DiffTruncation, PatchReader, DIFF_LIMITS,
@@ -34,6 +34,48 @@ use super::replay::{replay_commits, Replayed};
 use super::scratch_ref::ScratchRef;
 
 // ── PR CRUD ─────────────────────────────────────────────────────────────
+
+/// Public pull request view: the row itself plus canonical label names read
+/// from `pr_labels` → `labels`.
+///
+/// `labels` keeps the JSON-string wire shape shared with [`crate::issue::IssueWithLabels`]
+/// and pre-`pr_labels` pull request responses so existing API consumers do not
+/// break while the retired `pull_requests.labels` column is no longer read or
+/// written.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestWithLabels {
+    #[serde(flatten)]
+    pub pr: PullRequest,
+    pub labels: Option<String>,
+}
+
+fn serialize_pr_label_names(names: Vec<String>) -> Result<Option<String>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(&names)
+        .map(Some)
+        .context("serialize canonical pull request label names")
+}
+
+/// Attach canonical label names from `pr_labels` to a batch of pull requests
+/// in a single query.
+pub async fn prs_with_labels(
+    db: &DatabaseConnection,
+    prs: Vec<PullRequest>,
+) -> Result<Vec<PullRequestWithLabels>> {
+    let pr_ids: Vec<i64> = prs.iter().map(|pr| pr.id).collect();
+    let mut names_by_pr = pr_label_ops::get_label_names_by_pr_ids(db, &pr_ids).await?;
+    prs.into_iter()
+        .map(|pr| {
+            let names = names_by_pr.remove(&pr.id).unwrap_or_default();
+            Ok(PullRequestWithLabels {
+                pr,
+                labels: serialize_pr_label_names(names)?,
+            })
+        })
+        .collect()
+}
 
 /// Create a new pull request.
 ///
@@ -55,6 +97,7 @@ pub async fn create_pr(
     head_repo_id: Option<i64>,
     is_draft: bool,
     milestone_id: Option<i64>,
+    labels: Option<Vec<String>>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
     let pools = db.owned();
@@ -94,6 +137,12 @@ pub async fn create_pr(
         )?;
         rg_git::refname::validate_branch_name(branch)
             .map_err(|_| crate::error::invalid_request(format!("invalid {label} branch name")))?;
+    }
+
+    // Validate requested labels before touching git refs: an unknown or
+    // foreign label is refused with 404 without creating a PR or holding refs.
+    if let Some(ref names) = labels {
+        crate::label::service::resolve_label_ids_not_found(db, repo_id, names).await?;
     }
 
     // A pull request an agent run opens is that run's for good (ADR-0001 D4):
@@ -206,7 +255,7 @@ pub async fn create_pr(
         auto_merge_enabled_by_id: Set(None),
         auto_merge_enabled_at: Set(None),
         author_id: Set(author_id),
-        reviewer_id: Set(None),
+        reviewer_id: sea_orm::NotSet,
         head_branch: Set(head_branch),
         base_branch: Set(base_branch),
         head_sha: Set(Some(head.sha.clone())),
@@ -219,7 +268,7 @@ pub async fn create_pr(
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
         milestone_id: Set(milestone_id),
-        labels: Set(None),
+        labels: sea_orm::NotSet,
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
         closed_at: Set(None),
@@ -238,7 +287,7 @@ pub async fn create_pr(
             return Err(error);
         }
     };
-    let inserted = insert_with_repo_number(db, repo_id, model).await;
+    let inserted = insert_with_repo_number_with_labels(db, repo_id, model, labels.as_deref()).await;
     drop(base);
     let pr = match inserted {
         Ok(pr) => pr,
@@ -394,12 +443,24 @@ pub(crate) fn pr_subject(pr: &PullRequest) -> crate::notification::thread::Subje
 /// to `plombir_git_prs_merged_total` while the opened half is not. A PR created
 /// through `create_pr` is always born open, so the two producers cannot both
 /// count the same merge.
+#[cfg(test)]
 pub(crate) async fn insert_with_repo_number(
     db: &DatabaseConnection,
     repo_id: i64,
     model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
-    let pr = insert_with_repo_number_gated(db, repo_id, model, |_| std::future::ready(())).await?;
+    insert_with_repo_number_with_labels(db, repo_id, model, None).await
+}
+
+async fn insert_with_repo_number_with_labels(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    model: pull_request::ActiveModel,
+    label_names: Option<&[String]>,
+) -> Result<PullRequest> {
+    let pr =
+        insert_with_repo_number_gated(db, repo_id, model, label_names, |_| std::future::ready(()))
+            .await?;
     count_opened(&pr);
     Ok(pr)
 }
@@ -455,6 +516,7 @@ async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
     model: pull_request::ActiveModel,
+    label_names: Option<&[String]>,
     after_allocate: F,
 ) -> Result<PullRequest>
 where
@@ -469,17 +531,19 @@ where
         // The read is classified with the write: a backend that refuses the
         // lookup because someone else is mid-write has said "ask again", not
         // "this create is impossible".
-        let numbered = match model.milestone_id.try_as_ref().copied().flatten() {
-            None => {
-                insert_with_next_number(db, repo_id, model.clone(), || after_allocate(attempt))
-                    .await
-            }
-            Some(milestone) => {
-                insert_into_milestone(db, repo_id, milestone, model.clone(), || {
-                    after_allocate(attempt)
-                })
-                .await
-            }
+        let milestone = model.milestone_id.try_as_ref().copied().flatten();
+        let numbered = if milestone.is_some() || label_names.is_some() {
+            insert_with_milestone_and_labels(
+                db,
+                repo_id,
+                milestone,
+                label_names,
+                model.clone(),
+                || after_allocate(attempt),
+            )
+            .await
+        } else {
+            insert_with_next_number(db, repo_id, model.clone(), || after_allocate(attempt)).await
         };
 
         match numbered {
@@ -516,12 +580,14 @@ where
     pull_request_ops::create(db, model).await
 }
 
-/// The same attempt for a pull request that is created in a milestone, which
-/// is there until the row that names it is committed.
-async fn insert_into_milestone<Fut>(
+/// The same attempt for a pull request created with a milestone and/or labels:
+/// holding the milestone, inserting the row, and writing `pr_labels` commit
+/// together or roll back together.
+async fn insert_with_milestone_and_labels<Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
-    milestone: i64,
+    milestone: Option<i64>,
+    label_names: Option<&[String]>,
     model: pull_request::ActiveModel,
     after_allocate: impl FnOnce() -> Fut,
 ) -> Result<PullRequest>
@@ -533,8 +599,14 @@ where
         .await
         .context("db: begin pull request create transaction")?;
     let written = async {
-        hold_milestone(&txn, Some(milestone)).await?;
-        insert_with_next_number(&txn, repo_id, model, after_allocate).await
+        hold_milestone(&txn, milestone).await?;
+        let pr = insert_with_next_number(&txn, repo_id, model, after_allocate).await?;
+        if let Some(names) = label_names {
+            let label_ids =
+                crate::label::service::resolve_label_ids_not_found(&txn, repo_id, names).await?;
+            pr_label_ops::set_labels(&txn, pr.id, label_ids).await?;
+        }
+        Ok(pr)
     }
     .await;
     end_transaction(txn, written, "pull request create").await
@@ -835,6 +907,52 @@ pub async fn list_prs_paginated(
     pull_request_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
+/// Paginated list of pull requests filtered by labels (AND across all names),
+/// matching [`crate::issue::service::list_issues_filtered_by_labels`].
+pub async fn list_prs_filtered_by_labels(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    state: Option<&str>,
+    milestone_id: Option<i64>,
+    label_names: &[String],
+    offset: u64,
+    limit: u64,
+) -> Result<(Vec<PullRequest>, i64)> {
+    let required_label_ids =
+        crate::label::service::resolve_label_ids(db, repo_id, label_names).await?;
+
+    if required_label_ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let (matching_pr_ids, total) = pr_label_ops::find_prs_with_all_labels(
+        db,
+        repo_id,
+        &required_label_ids,
+        state,
+        milestone_id,
+        offset,
+        limit,
+    )
+    .await?;
+
+    if matching_pr_ids.is_empty() {
+        return Ok((Vec::new(), total));
+    }
+
+    let mut by_id: HashMap<i64, PullRequest> = pull_request_ops::find_by_ids(db, &matching_pr_ids)
+        .await?
+        .into_iter()
+        .map(|pr| (pr.id, pr))
+        .collect();
+    let ordered = matching_pr_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect();
+
+    Ok((ordered, total))
+}
+
 /// Get a single PR.
 ///
 /// One that is not there is reported as [`NotFound`], so a caller can tell it
@@ -879,11 +997,12 @@ async fn hold_base(
     Ok(lock)
 }
 
-/// Update PR metadata (title, body, state, milestone).
+/// Update PR metadata (title, body, state, draft, milestone, labels).
 ///
 /// `milestone_id` is `None` to leave the milestone as it is and `Some(None)` to
-/// take the pull request out of it. That a milestone is one of this repository
-/// is for the caller to have checked.
+/// take the pull request out of it. `labels` is `None` to leave labels alone
+/// and `Some(vec![])` to clear all labels. Unknown or foreign label names are
+/// refused with `NotFound` (`404`) before modifying the pull request.
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
@@ -898,6 +1017,7 @@ pub async fn update_pr(
     state: Option<String>,
     is_draft: Option<bool>,
     milestone_id: Option<Option<i64>>,
+    labels: Option<Vec<String>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
@@ -914,6 +1034,9 @@ pub async fn update_pr(
     let pools = db.owned();
     let db = pools.read();
     let pr = get_pr(db, repo_id, number).await?;
+    if let Some(ref names) = labels {
+        crate::label::service::resolve_label_ids_not_found(db, repo_id, names).await?;
+    }
     // Only what was asked for: everything else may have changed since.
     let mut changes = pull_request::ActiveModel {
         updated_at: Set(Utc::now()),
@@ -984,23 +1107,44 @@ pub async fn update_pr(
     // What is allowed was judged by the state read above, so it is written only
     // while that is still the state.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let written = match milestone_id.flatten() {
-        None => pull_request_ops::change(db, pr.id, judged_by, changes).await?,
-        Some(milestone) => {
-            rg_db::contention::retry_transaction("put a pull request into a milestone", || {
-                let changes = changes.clone();
-                async move {
-                    let txn = db.begin().await.context("db: begin transaction")?;
-                    let written = async {
-                        hold_milestone(&txn, Some(milestone)).await?;
-                        pull_request_ops::change(&txn, pr.id, judged_by, changes).await
+    let milestone_to_hold = milestone_id.flatten();
+    let (written, added_label_ids) = if milestone_to_hold.is_some() || labels.is_some() {
+        let label_names = labels.clone();
+        rg_db::contention::retry_transaction("update pull request metadata", || {
+            let changes = changes.clone();
+            let label_names = label_names.clone();
+            async move {
+                let txn = db.begin().await.context("db: begin transaction")?;
+                let written = async {
+                    hold_milestone(&txn, milestone_to_hold).await?;
+                    let changed = pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
+                    if !changed {
+                        return Ok((false, Vec::new()));
                     }
-                    .await;
-                    end_transaction(txn, written, "pull request update").await
+                    let mut added = Vec::new();
+                    if let Some(names) = label_names {
+                        let prior = pr_label_ops::get_label_ids(&txn, pr.id).await?;
+                        let next_ids = crate::label::service::resolve_label_ids_not_found(
+                            &txn, repo_id, &names,
+                        )
+                        .await?;
+                        added = next_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| !prior.contains(id))
+                            .collect();
+                        pr_label_ops::set_labels(&txn, pr.id, next_ids).await?;
+                    }
+                    Ok((true, added))
                 }
-            })
-            .await?
-        }
+                .await;
+                end_transaction(txn, written, "pull request update").await
+            }
+        })
+        .await?
+    } else {
+        let changed = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
+        (changed, Vec::new())
     };
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
@@ -1131,6 +1275,32 @@ pub async fn update_pr(
         );
         if closed {
             super::ci::cancel_pull_request_ci(db, &updated, "pull request left `open`").await;
+        }
+    }
+    if !added_label_ids.is_empty() {
+        let payload = serde_json::json!({
+            "event": "pull_request.labeled",
+            "pull_request": {
+                "id": updated.id,
+                "number": updated.number,
+                "title": updated.title,
+            },
+            "label_ids": added_label_ids,
+        });
+        if let Err(error) = crate::webhook::service::trigger_event(
+            &pools,
+            updated.repo_id,
+            "pull_request.labeled",
+            Some(actor_id),
+            &payload,
+        )
+        .await
+        {
+            tracing::warn!(
+                pr_id = updated.id,
+                error = %format!("{error:#}"),
+                "failed to trigger pull_request.labeled webhook"
+            );
         }
     }
     Ok(updated)
@@ -5543,6 +5713,9 @@ pub async fn try_auto_merge(
     let pools = db.owned();
     let db = pools.read();
     let pr = get_pr(db, repo_id, number).await?;
+    if let Some(ref names) = labels {
+        crate::label::service::resolve_label_ids_not_found(db, repo_id, names).await?;
+    }
     if !pr.auto_merge_enabled {
         return Ok(AutoMergeOutcome {
             status: "disabled".into(),

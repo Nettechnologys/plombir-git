@@ -2,10 +2,10 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use sea_orm::{ActiveValue::Set, DatabaseConnection};
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection};
 
 use rg_db::entities::label::{ActiveModel as LabelActiveModel, Model as Label};
-use rg_db::ops::{issue_label_ops, label_ops};
+use rg_db::ops::{issue_label_ops, label_ops, pr_label_ops};
 
 /// List all labels for a repository.
 pub async fn list_labels(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<Label>> {
@@ -195,8 +195,9 @@ pub async fn delete_label(db: &DatabaseConnection, repo_id: i64, label_id: i64) 
         return Err(crate::error::not_found("label"));
     }
 
-    // Delete all issue_labels referencing this label first
+    // Delete all issue_labels and pr_labels referencing this label first
     issue_label_ops::delete_by_label_id(db, label_id).await?;
+    pr_label_ops::delete_by_label_id(db, label_id).await?;
     // The scope check above is a separate statement, so a concurrent delete can
     // empty the row out from under it; reporting `Ok(())` for zero rows would
     // confirm a deletion this call did not perform.
@@ -243,6 +244,41 @@ pub async fn resolve_label_ids(
         let Some(label) = all_labels.iter().find(|l| &l.name == name) else {
             return Err(crate::error::invalid_request(format!(
                 "unknown label: {}",
+                name.chars().take(64).collect::<String>()
+            )));
+        };
+        if !ids.contains(&label.id) {
+            ids.push(label.id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Resolve label names to the ids of this repository's labels, answering
+/// `NotFound` (`404`) when any name is absent or belongs to another repository.
+///
+/// Generic over [`ConnectionTrait`] so pull-request writes can resolve both
+/// ahead of git ref work and again inside their write transaction. Repeats
+/// collapse while preserving first-seen order.
+pub async fn resolve_label_ids_not_found<C>(
+    db: &C,
+    repo_id: i64,
+    names: &[String],
+) -> Result<Vec<i64>>
+where
+    C: ConnectionTrait,
+{
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let all_labels = label_ops::list_by_repo(db, repo_id).await?;
+
+    let mut ids: Vec<i64> = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(label) = all_labels.iter().find(|l| &l.name == name) else {
+            return Err(crate::error::not_found(format!(
+                "label '{}'",
                 name.chars().take(64).collect::<String>()
             )));
         };
