@@ -13,8 +13,8 @@ use rg_process::packing::{Deadline, OutOfTime};
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
-    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
-    AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
+    report_step, restore_cache, save_cache, save_cache_versioned, send_heartbeat, stage_artifact,
+    upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -1393,6 +1393,13 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         token,
                         receiver.job(),
                     );
+                    let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
+                    // What the job keeps is packed in the same time.
+                    let packing = PackingLimits {
+                        most: job.archive_most(),
+                        deadline: Deadline::of_a_job(timeout_seconds),
+                        liveness_interval,
+                    };
                     // What runs the job is on the heap: it is large, and the
                     // futures around it would each hold it on the stack of the
                     // thread that polls them.
@@ -1431,6 +1438,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job: claimed,
                                 token,
                                 workspace: &workspace,
+                                packing,
                             };
                             let artifacts = crate::api::HttpArtifacts {
                                 client,
@@ -1528,13 +1536,6 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             // On the heap: the whole cycle is one future.
                             Box::pin(run),
                         ));
-                    let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
-                    // What the job keeps is packed in the same time.
-                    let packing = PackingLimits {
-                        most: job.archive_most(),
-                        deadline: Deadline::of_a_job(timeout_seconds),
-                        liveness_interval,
-                    };
                     let bounded = async {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(timeout_seconds),
@@ -1608,8 +1609,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         },
                         None => cache,
                     };
-                    let declares_output =
-                        cache.is_some() || job.artifact_name.is_some() || taken.artifact.is_some();
+                    let declares_output = cache.is_some()
+                        || !taken.caches.is_empty()
+                        || job.artifact_name.is_some()
+                        || taken.artifact.is_some();
                     let owned = match owned {
                         Some((0, _))
                             if declares_output
@@ -1708,6 +1711,32 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 if unsaved.fails_the_job {
                                     end = JobEnd::of(1, end.outputs);
                                     held.ended(&end);
+                                }
+                            }
+                        }
+                        if end.exit_code == 0 && !taken.caches.is_empty() {
+                            let mut seen_saves = std::collections::HashSet::new();
+                            for (key, paths) in taken.caches.iter().rev() {
+                                let version = rg_process::kept_files::cache_paths_version(paths);
+                                if !seen_saves.insert((key.clone(), version.clone())) {
+                                    continue;
+                                }
+                                if let Err(error) = save_cache_versioned(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &version, &workspace, packing,
+                                )
+                                .await
+                                {
+                                    let unsaved = unsaved_cache(job.job_id, key, &error);
+                                    if !log.is_empty() {
+                                        log.push('\n');
+                                    }
+                                    log.push_str(&unsaved.said);
+                                    if unsaved.fails_the_job {
+                                        end = JobEnd::of(1, end.outputs);
+                                        held.ended(&end);
+                                        break;
+                                    }
                                 }
                             }
                         }
