@@ -7048,7 +7048,7 @@ jobs:
         let proto = protocol.to_string();
         async move {
             client
-                .post(format!("{base}/api/v1/runners/{runner_id}/jobs/poll"))
+                .get(format!("{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1"))
                 .bearer_auth(token)
                 .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, proto)
                 .send()
