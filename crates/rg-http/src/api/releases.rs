@@ -433,7 +433,7 @@ pub async fn create_release(
     let repo_id = repo.id;
     match state
         .tracked_ref_operation(async move {
-            let release = rg_core::release::service::publish_release(
+            let changes = rg_core::release::service::publish_release(
                 &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 &repo_path,
                 repo_id,
@@ -454,8 +454,8 @@ pub async fn create_release(
                 },
             )
             .await?;
-            if !release.is_draft {
-                let action = if release.is_prerelease {
+            if changes.published {
+                let action = if changes.release.is_prerelease {
                     rg_core::ci::RELEASE_ACTION_DIRECT_PRERELEASE
                 } else {
                     rg_core::ci::RELEASE_ACTION_DIRECT
@@ -463,11 +463,11 @@ pub async fn create_release(
                 release_ci_state.spawn_release_ci(
                     repo_id,
                     user_id,
-                    release.tag_name.clone(),
+                    changes.release.tag_name.clone(),
                     action,
                 );
             }
-            Ok(release)
+            Ok(*changes.release)
         })
         .await
     {
@@ -603,6 +603,7 @@ pub async fn update_release(
                 }
                 match rg_core::release::service::update_release_guarded(
                     &db_pools,
+                    repo.id,
                     current.id,
                     body.title.as_deref(),
                     body.body.as_deref(),

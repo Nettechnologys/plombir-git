@@ -845,9 +845,10 @@ async fn a_release_whose_commit_was_lost_is_finished_by_its_repetition() {
         publish().await.expect_err("the commit failed");
         instance.mend("releases").await;
 
-        let release = publish()
+        let release = *publish()
             .await
-            .unwrap_or_else(|error| panic!("{change}: the repetition was refused: {error:#}"));
+            .unwrap_or_else(|error| panic!("{change}: the repetition was refused: {error:#}"))
+            .release;
 
         assert!(!release.is_draft, "{change}");
         assert_eq!(
