@@ -95,6 +95,8 @@ const NOT_PROBED: &[(&str, &str)] = &[];
 struct Runner {
     id: i64,
     token: String,
+    job_id: i64,
+    attempt: i64,
 }
 
 struct Fixture {
@@ -104,10 +106,7 @@ struct Fixture {
     mine: Runner,
     /// A second, perfectly legitimate runner — the persona that walks the ids.
     stranger: Runner,
-    /// A job of `mine`, in a private repository of `OWNER`.
-    job_id: i64,
-    other_job: i64,
-    attempt: i64,
+    /// Published in the pipeline of `mine`, outside the other job’s pipeline.
     artifact_id: i64,
     /// The account that owns that repository — the WebSocket baseline.
     owner_token: String,
@@ -122,7 +121,7 @@ async fn seed(
     client: &Client,
     owner_token: &str,
     db: &rg_db::DatabaseConnection,
-) -> (Runner, Runner, i64, i64, i64, i64) {
+) -> (Runner, Runner, i64) {
     let created = client
         .post(format!("{fx_base}/api/v1/repos"))
         .bearer_auth(owner_token)
@@ -171,8 +170,9 @@ async fn seed(
         db: &rg_db::DatabaseConnection,
         repo_id: i64,
         runner_id: i64,
+        token: String,
         sha: &str,
-    ) -> i64 {
+    ) -> Runner {
         let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
             db,
             repo_id,
@@ -208,33 +208,32 @@ async fn seed(
             .await
             .expect("assign the job to its runner");
 
-        job.id
-    }
-    let job_id = assigned(db, repo_id, mine.id, &"1".repeat(40)).await;
-    let artifact =
-        rg_db::ops::artifact_ops::create_artifact(db, job_id, "dist", "dist.tar", 42, None, None)
+        let attempt = rg_db::ops::pipeline_ops::get_job_without_log(db, job.id)
             .await
-            .expect("create the other pipeline's artifact");
-    let other_job = assigned(db, repo_id, stranger.id, &"2".repeat(40)).await;
-    let attempt = rg_db::ops::pipeline_ops::get_job_without_log(db, other_job)
-        .await
-        .unwrap()
-        .unwrap()
-        .attempt;
-    (
+            .unwrap()
+            .unwrap()
+            .attempt;
         Runner {
-            id: mine.id,
-            token: mine_token,
-        },
-        Runner {
-            id: stranger.id,
-            token: stranger_token,
-        },
-        job_id,
-        other_job,
-        attempt,
-        artifact.id,
+            id: runner_id,
+            token,
+            job_id: job.id,
+            attempt,
+        }
+    }
+    let mine = assigned(db, repo_id, mine.id, mine_token, &"1".repeat(40)).await;
+    let artifact = rg_db::ops::artifact_ops::create_artifact(
+        db,
+        mine.job_id,
+        "dist",
+        "dist.tar",
+        42,
+        None,
+        None,
     )
+    .await
+    .expect("create the other pipeline's artifact");
+    let stranger = assigned(db, repo_id, stranger.id, stranger_token, &"2".repeat(40)).await;
+    (mine, stranger, artifact.id)
 }
 
 /// A lock the owner holds in the private repository, and a repository of the
@@ -355,12 +354,12 @@ fn plan<'a>(fact: &'a RouteFact, subject: &str, fx: &Fixture) -> Option<Probe<'a
             // The persona is another registered runner, so the row it must not
             // be able to confirm is the *other* runner's own id.
             "id" => (Driver::RunnerToken, fx.mine.id),
-            "job_id" => (Driver::RunnerToken, fx.job_id),
+            "job_id" => (Driver::RunnerToken, fx.mine.job_id),
             "artifact_id" => (Driver::RunnerToken, fx.artifact_id),
             _ => return None,
         }
     } else if fact.path == "/api/v1/ws/job/{job_id}" && subject == "job_id" {
-        (Driver::WsSession, fx.job_id)
+        (Driver::WsSession, fx.mine.job_id)
     } else if fact.path == "/api/v1/repos/{owner}/{name}/lfs/locks/{id}/unlock" && subject == "id" {
         // The LFS locking protocol: the outsider's session, in a repository of
         // their own, naming the owner's lock in a private repository.
@@ -376,8 +375,8 @@ fn plan<'a>(fact: &'a RouteFact, subject: &str, fx: &Fixture) -> Option<Probe<'a
     let others = |name: &str| -> Option<String> {
         match name {
             "id" => Some(fx.stranger.id.to_string()),
-            "job_id" if subject == "artifact_id" => Some(fx.other_job.to_string()),
-            "job_id" => Some(fx.job_id.to_string()),
+            "job_id" if subject == "artifact_id" => Some(fx.stranger.job_id.to_string()),
+            "job_id" => Some(fx.mine.job_id.to_string()),
             "artifact_id" => Some(fx.artifact_id.to_string()),
             // A step number is per job, not an instance-wide id.
             "number" => Some("1".to_string()),
@@ -436,11 +435,11 @@ async fn drive_http(fx: &Fixture, fact: &RouteFact, url: &str, token: Option<&st
     // new requirement is a failure here and not a silent pair of 400s.
     if url.ends_with("/cache/restore") {
         request = request
-            .header(rg_core::ci::JOB_ATTEMPT_HEADER, fx.attempt)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, fx.stranger.attempt)
             .json(&serde_json::json!({"key": CACHE_KEY, "version": "0".repeat(64)}));
     }
     if fact.method == "GET" && fact.path.contains("/artifacts") {
-        request = request.header(rg_core::ci::JOB_ATTEMPT_HEADER, fx.attempt);
+        request = request.header(rg_core::ci::JOB_ATTEMPT_HEADER, fx.stranger.attempt);
     }
     if url.ends_with("/cache") {
         request = request.header("x-cache-key", CACHE_KEY);
@@ -500,22 +499,39 @@ async fn no_foreign_route_tells_a_real_id_from_an_absent_one() {
     let (outsider_token, _outsider_id) =
         register_full(&base, OUTSIDER, &format!("{OUTSIDER}@example.com")).await;
     let client = Client::builder().build().expect("http client");
-    let (mine, stranger, job_id, other_job, attempt, artifact_id) =
-        seed(&base, &client, &owner_token, &db).await;
+    let (mine, stranger, artifact_id) = seed(&base, &client, &owner_token, &db).await;
     let lock_id = seed_lock(&base, &client, &owner_token, &outsider_token).await;
     let fx = Fixture {
         base,
         client,
         mine,
         stranger,
-        job_id,
-        other_job,
-        attempt,
         artifact_id,
         owner_token,
         outsider_token,
         lock_id,
     };
+
+    // A bad assignment or stale attempt would also return 404 for both ids.
+    for runner in [&fx.mine, &fx.stranger] {
+        let response = fx
+            .client
+            .get(format!(
+                "{}/api/v1/runners/{}/jobs/{}/artifacts",
+                fx.base, runner.id, runner.job_id
+            ))
+            .bearer_auth(&runner.token)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, runner.attempt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let rows: Vec<serde_json::Value> = response.json().await.unwrap();
+        assert_eq!(
+            rows.iter().any(|row| row["id"] == fx.artifact_id),
+            runner.id == fx.mine.id
+        );
+    }
 
     assert!(
         !facts.is_empty(),
@@ -680,7 +696,10 @@ async fn no_foreign_route_tells_a_real_id_from_an_absent_one() {
             .iter()
             .find(|fact| fact.label() == "POST /api/v1/runners/{id}/jobs/{job_id}/start")
             .expect("the runner start route is in the table"),
-        &format!("/api/v1/runners/{}/jobs/{}/start", fx.mine.id, fx.job_id),
+        &format!(
+            "/api/v1/runners/{}/jobs/{}/start",
+            fx.mine.id, fx.mine.job_id
+        ),
         Some(&fx.mine.token),
     )
     .await;
@@ -695,7 +714,7 @@ async fn no_foreign_route_tells_a_real_id_from_an_absent_one() {
 
     match tokio_tungstenite::connect_async(crate::common::ws::handshake_request(
         &fx.base,
-        &format!("/api/v1/ws/job/{}", fx.job_id),
+        &format!("/api/v1/ws/job/{}", fx.mine.job_id),
         Some(&fx.owner_token),
     ))
     .await
