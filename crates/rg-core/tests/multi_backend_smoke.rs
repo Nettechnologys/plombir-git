@@ -10667,6 +10667,16 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     )
     .await
     .unwrap();
+    // The hand-out checks the bot's write grant even on this synthetic run.
+    rg_core::collaborator::service::add_collaborator(
+        &db,
+        repo.id,
+        bot.id,
+        "write".to_string(),
+        Some(owner.id),
+    )
+    .await
+    .unwrap();
     let (runner, _) =
         runner_ops::register_runner(&db, None, repo.id, "locks", "[]", None, None, None)
             .await
