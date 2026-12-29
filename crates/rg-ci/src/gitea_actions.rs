@@ -9992,6 +9992,11 @@ pub struct GiteaStep {
                 UPLOAD_ARTIFACT_INPUTS,
                 "actions/upload-artifact",
             ),
+            (
+                "<!-- inventory: download-artifact-inputs -->",
+                DOWNLOAD_ARTIFACT_INPUTS,
+                "actions/download-artifact",
+            ),
         ] {
             let documented_inputs: BTreeSet<String> =
                 inventory_after(name, content, marker).into_iter().collect();
