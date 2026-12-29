@@ -142,6 +142,7 @@ probed_entities!(
     pipeline_job_turn,
     pipeline_stage,
     pr_event,
+    pr_label,
     pr_review,
     pr_reviewer_request,
     protected_branch,
