@@ -968,7 +968,7 @@ pub async fn get_job_step_log(
 )]
 pub async fn play_job(
     State(state): State<AppState>,
-    Path((owner, name, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
+    Path((_, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
     RepoWrite { repo, actor_id }: RepoWrite,
     grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {

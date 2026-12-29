@@ -515,7 +515,7 @@ pub struct ApprovalResponse {
 #[utoipa::path(post, path = "/repos/{owner}/{name}/pipelines/{pipeline_id}/jobs/{job_id}/approve", tag = "CI/CD", responses((status = 200, body = ApprovalResponse), (status = 403, description = "A human approver with access is required", body = serde_json::Value)))]
 pub async fn approve(
     State(state): State<AppState>,
-    Path((owner, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
+    Path((_, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
     RepoAuthRead { repo, actor_id }: RepoAuthRead,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,

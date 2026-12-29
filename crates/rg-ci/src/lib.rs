@@ -9393,6 +9393,7 @@ mod matrix_tests {
 
     /// The embedded runner waits as well: nothing of the pipeline runs while
     /// the group is busy, and it runs by itself once the group is free.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_embedded_runner_waits_for_its_concurrency_group() {
         let (temp, sha, db, user, repo) = concurrency_fixture(
@@ -9400,6 +9401,10 @@ mod matrix_tests {
             "embedded-queue.db",
         )
         .await;
+        let namespace = temp.path().join(&user.username);
+        std::fs::create_dir(&namespace).unwrap();
+        let address = namespace.join(format!("{}.git", repo.name));
+        std::os::unix::fs::symlink(temp.path(), address).unwrap();
         let ahead = trigger_pipeline(
             concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
             &CiNotifications::default(),
