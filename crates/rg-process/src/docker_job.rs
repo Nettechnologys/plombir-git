@@ -1158,6 +1158,7 @@ mod tests {
 
     const IMAGE_ID: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[cfg(unix)]
     const CONTAINER_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     fn has_pair(args: &[String], flag: &str, value: &str) -> bool {

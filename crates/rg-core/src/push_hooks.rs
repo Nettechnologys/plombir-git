@@ -3871,8 +3871,8 @@ mod tests {
                 .unwrap();
                 let pr = rg_db::ops::pull_request_ops::find_by_id(db, id);
                 let pr = pr.await.unwrap().unwrap();
-                crate::pull_request::trigger_pull_request_ci_best_effort(
-                    db, repo_root, &pr, author, wiring,
+                crate::pull_request::trigger_pull_request_ci_for_action_best_effort(
+                    db, repo_root, &pr, None, author, wiring,
                 )
                 .await;
             }
@@ -3994,7 +3994,7 @@ mod tests {
         for reference in ["refs/heads/main", "refs/heads/feature", "refs/tags/feature"] {
             let scope = CacheScope::for_pipeline(reference, "main");
             let hash = scope.save_versioned_hash(&version, "key");
-            let row = cache::replace_cache_entry_with_meta(
+            let row = cache::replace_cache_entry_for_job(
                 &db,
                 repo,
                 &hash,
@@ -4008,6 +4008,7 @@ mod tests {
                     version_hash: &version,
                     cache_key: "key",
                 }),
+                None,
             )
             .await
             .unwrap();

@@ -81,6 +81,11 @@ const UNEXECUTED = new Map([
     'a one-time developer setup step (CONTRIBUTING.md tells you to run it). It installs the hook that ' +
       'runs the gates; a gate cannot install itself.',
   ],
+  [
+    'action-baseline.sh',
+    'a manual baseline-regeneration helper run by hand in a disposable checkout of 6626b808c to ' +
+      'reproduce the reference JSON snapshots checked by `rg-ci` and `rg-http` action-baseline tests.',
+  ],
 ]);
 
 // The things an outside agent starts on its own. Everything else has to be

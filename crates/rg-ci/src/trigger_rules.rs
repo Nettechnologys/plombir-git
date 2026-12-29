@@ -6,11 +6,20 @@
 
 use crate::gitea_actions::EventFilter;
 
-/// Activity types emitted for `pull_request` — GitHub's own default set.
+/// Default activity types for `on: pull_request` when `types:` is omitted —
+/// GitHub's own default set (`ready_for_review` is opted into via `types:`).
 pub(crate) const PULL_REQUEST_TYPES: [&str; 3] = [
     rg_core::pull_request::ci::PR_ACTION_OPENED,
     rg_core::pull_request::ci::PR_ACTION_SYNCHRONIZE,
     rg_core::pull_request::ci::PR_ACTION_REOPENED,
+];
+
+/// Every activity type accepted under `on.pull_request.types:`.
+pub(crate) const PULL_REQUEST_SUPPORTED_TYPES: [&str; 4] = [
+    rg_core::pull_request::ci::PR_ACTION_OPENED,
+    rg_core::pull_request::ci::PR_ACTION_SYNCHRONIZE,
+    rg_core::pull_request::ci::PR_ACTION_REOPENED,
+    rg_core::pull_request::ci::PR_ACTION_READY_FOR_REVIEW,
 ];
 
 /// Activity types emitted on release publication.
@@ -76,8 +85,8 @@ pub(crate) fn validate_trigger_types(
 /// `"published,created,released"` for a direct non-prerelease publication).
 ///
 /// `action = None` means the caller has no specific activity type (e.g. a
-/// pipeline retry, fork CI approval, or `merge_group` alias) and matches any
-/// valid trigger declaration.
+/// pipeline retry of a pre-W28 run, fork CI approval, or `merge_group` alias)
+/// and matches any valid trigger declaration.
 pub(crate) fn action_matches_filter(
     trigger_name: &str,
     filter: Option<&EventFilter>,
@@ -88,7 +97,7 @@ pub(crate) fn action_matches_filter(
     };
     let mut actions = action.split(',').filter(|a| !a.is_empty());
     let Some(raw) = filter.and_then(|f| f.other.get("types")) else {
-        let defaults = supported_types_for(trigger_name);
+        let defaults = default_types_for(trigger_name);
         return defaults.is_empty() || actions.any(|candidate| defaults.contains(&candidate));
     };
     let Ok(declared) = parse_types_value(trigger_name, raw) else {
@@ -97,7 +106,47 @@ pub(crate) fn action_matches_filter(
     actions.any(|candidate| declared.iter().any(|item| item == candidate))
 }
 
+/// Pick the `github.event.action` value a matched workflow sees for `action`.
+///
+/// When `types:` is declared under `on.<trigger>:`, returns the first declared
+/// type that matched `action` (so `release: { types: [created] }` sees
+/// `"created"` rather than `"published"`). When `types:` is omitted (bare
+/// `on: release` / `on: pull_request`), returns [`primary_action`] (e.g.
+/// `"published"` for `release`, or the single PR action).
+pub(crate) fn matched_event_action(
+    trigger_name: &str,
+    filter: Option<&EventFilter>,
+    action: Option<&str>,
+) -> Option<String> {
+    let raw_action = action?;
+    let candidates: Vec<&str> = raw_action.split(',').filter(|a| !a.is_empty()).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(raw_types) = filter.and_then(|f| f.other.get("types")) {
+        if let Ok(declared) = parse_types_value(trigger_name, raw_types) {
+            if let Some(matched) = declared
+                .into_iter()
+                .find(|item| candidates.iter().any(|candidate| candidate == item))
+            {
+                return Some(matched);
+            }
+        }
+    }
+    rg_process::event_context::primary_action(Some(raw_action)).map(str::to_owned)
+}
+
 fn supported_types_for(trigger_name: &str) -> &'static [&'static str] {
+    if trigger_name == rg_core::pull_request::ci::PULL_REQUEST_EVENT {
+        &PULL_REQUEST_SUPPORTED_TYPES
+    } else if trigger_name == rg_core::ci::RELEASE_EVENT {
+        &RELEASE_TYPES
+    } else {
+        &[]
+    }
+}
+
+fn default_types_for(trigger_name: &str) -> &'static [&'static str] {
     if trigger_name == rg_core::pull_request::ci::PULL_REQUEST_EVENT {
         &PULL_REQUEST_TYPES
     } else if trigger_name == rg_core::ci::RELEASE_EVENT {
@@ -486,5 +535,93 @@ jobs:
             wf.validate_supported_triggers()
                 .unwrap_or_else(|e| panic!("{name} failed trigger validation: {e}"));
         }
+    }
+
+    #[test]
+    fn pull_request_ready_for_review_requires_explicit_types_opt_in() {
+        let bare = GiteaWorkflow::parse(
+            "on: pull_request\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        bare.validate_supported_triggers().unwrap();
+        let empty = crate::gitea_actions::ChangedPaths::unknown();
+        assert!(bare.matches_event_action(
+            "pull_request",
+            Some("opened"),
+            "refs/pull/1/head",
+            "main",
+            &empty
+        ));
+        assert!(
+            !bare.matches_event_action(
+                "pull_request",
+                Some("ready_for_review"),
+                "refs/pull/1/head",
+                "main",
+                &empty
+            ),
+            "bare `on: pull_request` must not trigger on `ready_for_review`"
+        );
+
+        let opted_in = GiteaWorkflow::parse(
+            "on:\n  pull_request:\n    types: [opened, ready_for_review]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        opted_in.validate_supported_triggers().unwrap();
+        assert!(opted_in.matches_event_action(
+            "pull_request",
+            Some("ready_for_review"),
+            "refs/pull/1/head",
+            "main",
+            &empty
+        ));
+        assert!(!opted_in.matches_event_action(
+            "pull_request",
+            Some("synchronize"),
+            "refs/pull/1/head",
+            "main",
+            &empty
+        ));
+    }
+
+    #[test]
+    fn release_matched_event_action_picks_first_matching_declared_type_or_published() {
+        let bare = GiteaWorkflow::parse(
+            "on: release\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        assert_eq!(
+            bare.matched_event_action("release", Some("published,created,released"))
+                .as_deref(),
+            Some("published")
+        );
+
+        let created_only = GiteaWorkflow::parse(
+            "on:\n  release:\n    types: [created]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        assert_eq!(
+            created_only
+                .matched_event_action("release", Some("published,created,released"))
+                .as_deref(),
+            Some("created")
+        );
+
+        let ordered = GiteaWorkflow::parse(
+            "on:\n  release:\n    types: [prereleased, released, published]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ordered
+                .matched_event_action("release", Some("published,created,released"))
+                .as_deref(),
+            Some("released")
+        );
+        assert_eq!(
+            ordered
+                .matched_event_action("release", Some("published,created,prereleased"))
+                .as_deref(),
+            Some("prereleased")
+        );
     }
 }

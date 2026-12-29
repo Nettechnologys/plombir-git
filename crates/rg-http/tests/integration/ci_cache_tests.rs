@@ -665,7 +665,7 @@ async fn a_failed_retry_keeps_the_previous_cache_archive_downloadable() {
         .unwrap();
     assert_eq!(first.status(), 204, "the first upload must succeed");
 
-    // The row exists now, so the retry's `replace_cache_entry` updates it — the
+    // The row exists now, so the retry's `replace_cache_entry_for_job` updates it — the
     // last step before the new archive would become the live one.
     let fault = fail_db_writes(&app.db, "ci_cache_entries", DbWrite::Update).await;
     let retry = client
@@ -1028,7 +1028,7 @@ async fn http_cache_publication_refuses_an_unwritable_journal() {
 
 /// The embedded runner and the external runners' HTTP route are two writers
 /// and two readers of one directory. The embedded runner publishes through
-/// `rg_core::ci_cache::publish_from_spool` under a root it derives itself; the
+/// `rg_core::ci_cache::publish_cache_for_job` under a root it derives itself; the
 /// HTTP route must serve that archive, and both must have written it where
 /// `_ci_cache/<repo_id>/` says, however the root was spelled.
 #[tokio::test]
@@ -1065,7 +1065,7 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
     let mut spool = rg_core::ci_cache::spool_in(&directory).unwrap();
     std::io::Write::write_all(&mut spool, &bytes).unwrap();
     let sha = hex::encode(Sha256::digest(&bytes));
-    let entry = rg_core::ci_cache::publish_from_spool(
+    let (entry, _) = rg_core::ci_cache::publish_cache_for_job(
         &app.db,
         &embedded_root,
         repo_id,
@@ -1074,6 +1074,8 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
         i64::try_from(bytes.len()).unwrap(),
         &sha,
         &rg_core::storage_quota::StorageLimits::default(),
+        None,
+        None,
     )
     .await
     .expect("embedded publication");
@@ -1135,7 +1137,7 @@ async fn saving_one_cache_twice_at_once_leaves_one_archive() {
             let mut spool = rg_core::ci_cache::spool_in(&directory).unwrap();
             std::io::Write::write_all(&mut spool, bytes).unwrap();
             async move {
-                rg_core::ci_cache::publish_from_spool(
+                rg_core::ci_cache::publish_cache_for_job(
                     &db,
                     &root,
                     repo_id,
@@ -1144,8 +1146,11 @@ async fn saving_one_cache_twice_at_once_leaves_one_archive() {
                     bytes.len() as i64,
                     &hex::encode(Sha256::digest(bytes)),
                     &rg_core::storage_quota::StorageLimits::default(),
+                    None,
+                    None,
                 )
                 .await
+                .map(|(entry, _)| entry)
             }
         };
         let archives = || {

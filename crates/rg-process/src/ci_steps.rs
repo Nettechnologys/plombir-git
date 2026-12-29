@@ -130,7 +130,11 @@ pub const ARTIFACTS_PROTOCOL: u32 = 11;
 pub const CACHES_PROTOCOL: u32 = 12;
 
 /// A built-in action under continue-on-error carries a field that older
-/// runners cannot decode. Only jobs with such an action need this protocol.
+/// runners cannot decode, and runners at this protocol also populate
+/// `github.event.*` fields in step/action conditions (from `CI_EVENT_*`) and
+/// write `PollJobResponse.event` to `$GITHUB_EVENT_PATH`. Only jobs with a
+/// continue-on-error built-in action or a runner-evaluated condition reading a
+/// new `github.event.*` field need this protocol.
 pub const BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL: u32 = 13;
 
 /// What this build's runner speaks, and sends with every poll.
@@ -1769,7 +1773,18 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     if let Err(error) =
         Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, &event_bytes))
     {
-        tracing::warn!(%error, "could not write the job's event file");
+        let log = format!(
+            "[plombir-git-runner] could not write the job's event file `{EVENT_FILE}`: {error}\n"
+        );
+        live.say(&log);
+        reporter.job_ended(-1, &BTreeMap::new());
+        return StepsResult {
+            exit_code: -1,
+            log,
+            steps: Vec::new(),
+            outputs: BTreeMap::new(),
+            taken: TakenActions::default(),
+        };
     }
 
     for (index, declared) in run.steps.iter().enumerate() {
@@ -2080,16 +2095,6 @@ impl BuiltInRun {
             .iter()
             .filter(|action| action.after == done);
         for action in here {
-            if matches!(
-                action.does,
-                BuiltIn::Cache { .. } | BuiltIn::CacheSave { .. } | BuiltIn::CacheRestore { .. }
-            ) && !self.notices.iter().any(|n| n.contains("CI cache excludes"))
-            {
-                self.say(
-                    action,
-                    "WARNING: CI cache excludes the workspace .git directory on save and restore.",
-                );
-            }
             let mut outputs = BTreeMap::new();
             let room = Room::new();
             let runtime = RuntimeContext {
@@ -3258,9 +3263,15 @@ fn step_environment(
         env.insert(name, expand_placeholders(&sealed, &visible, &room));
     }
     env.extend(carried_env.iter().cloned());
+    // Step `env:` may not spoof runner-owned `CI_*` / `CI_EVENT_*` variables:
+    // both step conditions (`step_condition_context`) and `github_context_variables`
+    // read runner-owned values from this map.
     env.extend(
         step.env
             .iter()
+            .filter(|(name, _)| {
+                !crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name.as_str())
+            })
             .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible, &room))),
     );
     let base_path = match &run.backend {
@@ -3340,9 +3351,9 @@ struct StepEnvironment {
     refused: Option<String>,
 }
 
-/// The file `$GITHUB_EVENT_PATH` names, in the job's step directory: an
-/// empty event — this engine has no webhook payload to hand an action — so a
-/// toolkit that reads it finds JSON rather than a missing file.
+/// The file `$GITHUB_EVENT_PATH` names, in the job's step directory: holds the
+/// JSON event payload from [`JobSupport::event`], or `{}` when no event payload
+/// was supplied.
 const EVENT_FILE: &str = "event.json";
 
 /// GitHub's names for what the runner already says as `CI_*`, for the
@@ -4066,6 +4077,11 @@ pub struct JobContext {
     /// and projected into `CI_EVENT_*` runner-owned variables by both runners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<serde_json::Value>,
+    /// Raw trigger action string (e.g. `"opened"` or
+    /// `"published,created,released"`) kept for pipeline retries so a rerun
+    /// selects the same workflows and exposes the same `github.event.action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_action: Option<String>,
 }
 
 /// The name the job's `environment.url` has among its outputs: a runner of any
@@ -4171,7 +4187,7 @@ pub async fn run_job_steps(
         if let Some(live) = support.live {
             live.before_the_steps(&mask.mask(&services_log));
         }
-        let result = run_steps(
+        let result = Box::pin(run_steps(
             &StepRun {
                 steps,
                 job_env,
@@ -4188,7 +4204,7 @@ pub async fn run_job_steps(
                 support,
             },
             reporter,
-        )
+        ))
         .await;
         if let Some(services) = services {
             services.stop().await;
@@ -4250,7 +4266,7 @@ pub async fn run_job_steps(
     if let Some(live) = support.live {
         live.before_the_steps(&log);
     }
-    let result = run_steps(
+    let result = Box::pin(run_steps(
         &StepRun {
             steps,
             job_env,
@@ -4272,7 +4288,7 @@ pub async fn run_job_steps(
             support,
         },
         reporter,
-    )
+    ))
     .await;
     remove_container(image.program, image.name).await;
     if let Some(services) = services {
@@ -7693,5 +7709,175 @@ mod cache_protocol_12_tests {
             result.log
         );
         assert!(result.taken.caches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_env_cannot_spoof_event_or_builtin_ci_variables_in_conditions_or_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let temp = dir.path().join("temp");
+        let actions = dir.path().join("actions");
+        let fetched = dir.path().join("fetched");
+        for p in [&workspace, &temp, &actions, &fetched] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let job_env = vec![
+            ("CI_EVENT".to_string(), "pull_request".to_string()),
+            ("CI_REF".to_string(), "refs/pull/7/head".to_string()),
+            (
+                "CI_SHA".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ),
+            ("CI_REPOSITORY".to_string(), "acme/app".to_string()),
+            ("CI_REPOSITORY_OWNER".to_string(), "acme".to_string()),
+            ("CI_HEAD_REF".to_string(), "feat".to_string()),
+            ("CI_BASE_REF".to_string(), "main".to_string()),
+            ("CI_EVENT_SCHEDULE".to_string(), "".to_string()),
+            ("CI_EVENT_ACTION".to_string(), "opened".to_string()),
+            ("CI_EVENT_PR_DRAFT".to_string(), "true".to_string()),
+        ];
+        let mut spoofed_event_cond = run_step("guarded-event", "echo SHOULD_NOT_RUN", None);
+        spoofed_event_cond.condition = Some("github.event.pull_request.draft == false".to_string());
+        spoofed_event_cond
+            .env
+            .insert("CI_EVENT_PR_DRAFT".to_string(), "false".to_string());
+        spoofed_event_cond
+            .env
+            .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
+
+        let mut spoofed_legacy_cond =
+            run_step("guarded-legacy", "echo SHOULD_NOT_RUN_LEGACY", None);
+        spoofed_legacy_cond.condition = Some(
+            "github.ref == 'refs/heads/main' || github.sha == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || github.repository == 'evil/repo' || github.head_ref == 'main' || github.base_ref == 'release' || github.event.schedule == '0 0 * * *' || runner.os == 'FakeOS'"
+                .to_string(),
+        );
+        spoofed_legacy_cond
+            .env
+            .insert("CI_REF".to_string(), "refs/heads/main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_EVENT".to_string(), "push".to_string());
+        spoofed_legacy_cond.env.insert(
+            "CI_SHA".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        );
+        spoofed_legacy_cond
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_HEAD_REF".to_string(), "main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_BASE_REF".to_string(), "release".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_EVENT_SCHEDULE".to_string(), "0 0 * * *".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("RUNNER_OS".to_string(), "FakeOS".to_string());
+
+        let mut check_env = run_step(
+            "check-env",
+            "printf 'draft=%s action=%s ref=%s ghref=%s repo=%s\\n' \"$CI_EVENT_PR_DRAFT\" \"$CI_EVENT_ACTION\" \"$CI_REF\" \"$GITHUB_REF\" \"$GITHUB_REPOSITORY\"",
+            None,
+        );
+        check_env
+            .env
+            .insert("CI_EVENT_PR_DRAFT".to_string(), "false".to_string());
+        check_env
+            .env
+            .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
+        check_env
+            .env
+            .insert("CI_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
+        check_env
+            .env
+            .insert("USER_VAR".to_string(), "kept".to_string());
+
+        let mask = LogMask::new(&[]);
+        let steps = vec![spoofed_event_cond, spoofed_legacy_cond, check_env];
+        let run = StepRun {
+            steps: &steps,
+            job_env: &job_env,
+            workspace: &workspace,
+            temp: &temp,
+            actions: &actions,
+            fetched: &fetched,
+            backend: StepBackend::Local,
+            mask: &mask,
+            minute: MINUTE,
+            needs: &BTreeMap::new(),
+            outputs: &BTreeMap::new(),
+            secrets: None,
+            support: JobSupport::default(),
+        };
+        let result = run_steps(&run, &mut Silent).await;
+        assert_eq!(result.exit_code, 0, "{}", result.log);
+        assert_eq!(result.steps[0].outcome, StepOutcome::Skipped);
+        assert_eq!(result.steps[1].outcome, StepOutcome::Skipped);
+        assert_eq!(result.steps[2].outcome, StepOutcome::Success);
+        assert!(
+            result.steps[2].log.contains(
+                "draft=true action=opened ref=refs/pull/7/head ghref=refs/pull/7/head repo=acme/app"
+            ),
+            "runner-owned CI_* / CI_EVENT_* must not be overridden by step.env: {}",
+            result.steps[2].log
+        );
+    }
+
+    #[tokio::test]
+    async fn unwritable_event_file_fails_job_with_clear_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let temp = dir.path().join("temp");
+        let actions = dir.path().join("actions");
+        let fetched = dir.path().join("fetched");
+        for p in [&workspace, &temp, &actions, &fetched] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Pre-occupy event.json so O_EXCL creation fails deterministically.
+        std::fs::write(temp.join(EVENT_FILE), b"preexisting").unwrap();
+
+        let mask = LogMask::new(&[]);
+        let steps = vec![run_step("never-runs", "echo SHOULD_NOT_EXECUTE", None)];
+        let run = StepRun {
+            steps: &steps,
+            job_env: &[],
+            workspace: &workspace,
+            temp: &temp,
+            actions: &actions,
+            fetched: &fetched,
+            backend: StepBackend::Local,
+            mask: &mask,
+            minute: MINUTE,
+            needs: &BTreeMap::new(),
+            outputs: &BTreeMap::new(),
+            secrets: None,
+            support: JobSupport::default(),
+        };
+        let result = run_steps(&run, &mut Silent).await;
+        assert_ne!(
+            result.exit_code, 0,
+            "event.json write failure must fail the job"
+        );
+        assert!(
+            result.log.contains("could not write the job's event file"),
+            "{}",
+            result.log
+        );
+        assert!(
+            result.steps.is_empty(),
+            "no step may run when event.json could not be written"
+        );
     }
 }

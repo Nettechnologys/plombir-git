@@ -77,9 +77,11 @@ This project records user-facing changes here. The format follows
 - `actions/cache` works as on GitHub: `restore-keys`, `hashFiles()`, `runner.os`,
   `lookup-only`, `fail-on-cache-miss`, up to 16 caches in a job, and
   `actions/cache/restore` and `actions/cache/save` on their own.
-- `on: release` starts a workflow when a release is published. `types` of `pull_request`
-  chooses between `opened`, `synchronize` and `reopened`, and an input of
-  `workflow_dispatch` without a `type` is a string.
+- `on: release` starts a workflow when a release is published, with `types` choosing
+  between `published`, `created`, `released` and `prereleased`. `types` of
+  `pull_request` chooses between `opened`, `synchronize`, `reopened` and
+  `ready_for_review` (`ready_for_review` only runs workflows that ask for it, and not
+  `.plombir-git-ci.yml`). An input of `workflow_dispatch` without a `type` is a string.
 - Filters of branches, tags and paths take `?`, `+` and `[…]` as on GitHub, such as
   `v[0-9]+.[0-9]+`.
 - `github.event.*` for the fields that `docs/gitea-actions.md` lists, and the same data in
@@ -119,8 +121,12 @@ This project records user-facing changes here. The format follows
   stays until it expires; a later one is not saved, and the log says so. After the upgrade
   the first lookup of an older cache can miss.
 - In filters of a workflow `?` means that the character before it may be missing, and `+`
-  that it may repeat. Write `\?` and `\+` for the characters themselves. `**/` matches no
-  directory too, so `**/README.md` finds the one at the top.
+  that it may repeat. Write `\?` and `\+` for the characters themselves. `**/` matches
+  zero or more complete path segments (so `**/README.md` finds `README.md` and
+  `docs/README.md`, and no longer matches inside a filename such as `myREADME.md`).
+- Publishing a release (directly or from a draft) checks tag protection rules even when
+  the tag already exists in Git; editing an already-published release does not require
+  tag permission.
 - A symlink in an artifact that leads out of the directory it is unpacked to fails the
   step, which names it.
 - Jobs of a workflow are started and shown in the order of its file, and the variants

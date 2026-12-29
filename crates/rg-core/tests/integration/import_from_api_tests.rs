@@ -2003,10 +2003,11 @@ async fn ci_of_an_imported_fork_waits_for_an_approval_of_the_commit() {
             storage_limits: Default::default(),
         };
         let pr = target.pull_request(7).await;
-        rg_core::pull_request::trigger_pull_request_ci(
+        rg_core::pull_request::trigger_pull_request_ci_for_action(
             &target.db,
             &target.repo_root(),
             &pr,
+            None,
             None,
             &ci,
             None,

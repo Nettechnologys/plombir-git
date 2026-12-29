@@ -171,7 +171,7 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
         rg_runner::api::stage_artifact(&client, &base, runner.id, job_id, &runner_token, &archive)
             .await
             .unwrap();
-    rg_runner::api::publish_artifact(
+    rg_runner::api::publish_artifact_with_options(
         &client,
         &base,
         runner.id,
@@ -179,6 +179,8 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
         &runner_token,
         polled["artifact_name"].as_str().unwrap(),
         &staged,
+        None,
+        false,
     )
     .await
     .expect("a staged archive must be publishable as an artifact");

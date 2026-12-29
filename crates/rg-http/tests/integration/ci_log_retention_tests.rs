@@ -407,7 +407,7 @@ async fn the_setting_and_the_button_are_in_the_audit_log() {
 async fn a_button_that_failed_says_what_it_had_deleted() {
     let forge = Forge::new().await;
     let gone = "/nowhere/archive.tar";
-    rg_db::ops::ci_retention_ops::replace_cache_entry(
+    rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         &forge.db,
         forge.repo_id,
         "key",
@@ -416,6 +416,8 @@ async fn a_button_that_failed_says_what_it_had_deleted() {
         1,
         None,
         -1,
+        None,
+        None,
     )
     .await
     .unwrap();
