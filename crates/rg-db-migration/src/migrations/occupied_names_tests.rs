@@ -312,6 +312,16 @@ const FOREIGN: &[Occupied] = &[
         by: &["CREATE INDEX idx_oci_upload_account_id ON oci_upload (id)"],
         named: "idx_oci_upload_account_id",
     },
+    Occupied {
+        migration: "m20261229_000074_ci_cache_scope_and_key",
+        by: &["ALTER TABLE ci_cache_entries ADD COLUMN scope_hash BIGINT NULL"],
+        named: "scope_hash",
+    },
+    Occupied {
+        migration: "m20261229_000074_ci_cache_scope_and_key",
+        by: &["CREATE INDEX idx_ci_cache_entries_prefix_lookup ON ci_cache_entries (id)"],
+        named: "idx_ci_cache_entries_prefix_lookup",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

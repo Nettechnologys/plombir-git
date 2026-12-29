@@ -13,6 +13,7 @@
 
 mod accepted_values_column_widening;
 mod aggregate_sums_decode;
+mod ci_cache_prefix_queries;
 mod ci_embedded_runner_atomicity;
 mod ci_initial_graph_atomicity;
 mod ci_variables;

@@ -162,6 +162,15 @@ pub fn expires_after(days: i32) -> chrono::DateTime<Utc> {
 /// the one it had. A foreign key failure (no such repository) or a broken
 /// connection is an error: nothing was registered, and the caller must roll back
 /// its archive.
+/// Structured scope, path-set version, and literal key stored on protocol-12
+/// `ci_cache_entries` rows to support indexed `restore-keys` prefix lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheKeyMeta<'a> {
+    pub scope_hash: &'a str,
+    pub version_hash: &'a str,
+    pub cache_key: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn replace_cache_entry(
     db: &DatabaseConnection,
@@ -172,6 +181,32 @@ pub async fn replace_cache_entry(
     size: i64,
     sha256: Option<&str>,
     retention_days: i32,
+) -> Result<ci_cache_entry::Model> {
+    replace_cache_entry_with_meta(
+        db,
+        repo_id,
+        key_hash,
+        replaces,
+        file_path,
+        size,
+        sha256,
+        retention_days,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_cache_entry_with_meta(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    key_hash: &str,
+    replaces: Option<&str>,
+    file_path: &str,
+    size: i64,
+    sha256: Option<&str>,
+    retention_days: i32,
+    meta: Option<CacheKeyMeta<'_>>,
 ) -> Result<ci_cache_entry::Model> {
     let now = Utc::now();
     let expires_at = FarDate::from(now + Duration::days(retention_days as i64));
@@ -185,10 +220,26 @@ pub async fn replace_cache_entry(
                     let mut change = ci_cache_entry::Entity::update_many()
                         .col_expr(ci_cache_entry::Column::FilePath, Expr::value(file_path))
                         .col_expr(ci_cache_entry::Column::Size, Expr::value(size))
+                        .col_expr(ci_cache_entry::Column::CreatedAt, Expr::value(now))
                         .col_expr(ci_cache_entry::Column::ExpiresAt, Expr::value(expires_at));
                     if let Some(sha256) = sha256 {
                         change =
                             change.col_expr(ci_cache_entry::Column::Sha256, Expr::value(sha256));
+                    }
+                    if let Some(meta) = meta {
+                        change = change
+                            .col_expr(
+                                ci_cache_entry::Column::ScopeHash,
+                                Expr::value(meta.scope_hash),
+                            )
+                            .col_expr(
+                                ci_cache_entry::Column::VersionHash,
+                                Expr::value(meta.version_hash),
+                            )
+                            .col_expr(
+                                ci_cache_entry::Column::CacheKey,
+                                Expr::value(meta.cache_key),
+                            );
                     }
                     let changed = change
                         .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
@@ -211,6 +262,9 @@ pub async fn replace_cache_entry(
                     file_path: Set(file_path.to_string()),
                     size: Set(size),
                     sha256: Set(sha256.map(str::to_string)),
+                    scope_hash: Set(meta.map(|m| m.scope_hash.to_string())),
+                    version_hash: Set(meta.map(|m| m.version_hash.to_string())),
+                    cache_key: Set(meta.map(|m| m.cache_key.to_string())),
                     created_at: Set(now),
                     expires_at: Set(expires_at),
                     ..Default::default()
@@ -325,6 +379,99 @@ pub async fn find_cache_entry(
         .one(db)
         .await
         .context("db: find CI cache entry")
+}
+
+/// Smallest valid UTF-8 string strictly greater than every valid UTF-8 string
+/// starting with `prefix`, or `None` when `prefix` is empty or consists solely
+/// of `char::MAX` (`U+10FFFF`).
+///
+/// Because UTF-8 preserves Unicode scalar-value ordering, `s >= prefix &&
+/// s < upper` under byte-order comparison (`BINARY` on SQLite, `COLLATE "C"`
+/// on PostgreSQL, `VARBINARY` on MySQL/MariaDB) matches every and only valid
+/// UTF-8 string with prefix `prefix`.
+pub fn next_utf8_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while matches!(chars.last(), Some(&char::MAX)) {
+        chars.pop();
+    }
+    let last = chars.pop()?;
+    let next = if last == '\u{D7FF}' {
+        '\u{E000}'
+    } else {
+        char::from_u32(last as u32 + 1)?
+    };
+    chars.push(next);
+    Some(chars.into_iter().collect())
+}
+
+/// Smallest byte sequence strictly greater than every byte sequence starting
+/// with `prefix`, or `None` when `prefix` is empty or consists solely of `0xFF`.
+pub fn next_bytes_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = prefix.to_vec();
+    while bytes.last() == Some(&0xFF) {
+        bytes.pop();
+    }
+    let last = bytes.last_mut()?;
+    *last += 1;
+    Some(bytes)
+}
+
+/// Find the newest live, non-empty cache entry in `(repo_id, scope_hash,
+/// version_hash)` whose `cache_key` starts with `prefix`.
+///
+/// Uses the B-tree index `idx_ci_cache_entries_prefix_lookup` in byte order on
+/// all three database engines (`BINARY` on SQLite, `COLLATE "C"` on PostgreSQL,
+/// virtual `cache_key_exact VARBINARY(2048)` on MySQL/MariaDB).
+#[allow(clippy::too_many_arguments)]
+pub async fn find_latest_cache_by_prefix(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    scope_hash: &str,
+    version_hash: &str,
+    prefix: &str,
+    now: chrono::DateTime<Utc>,
+    empty_archive_bytes: i64,
+) -> Result<Option<ci_cache_entry::Model>> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    let backend = db.get_database_backend();
+    let bound = FarDate::bound(backend, now);
+    let upper = next_utf8_prefix(prefix);
+
+    let mut query = ci_cache_entry::Entity::find()
+        .filter(ci_cache_entry::Column::RepoId.eq(repo_id))
+        .filter(ci_cache_entry::Column::ScopeHash.eq(scope_hash))
+        .filter(ci_cache_entry::Column::VersionHash.eq(version_hash))
+        .filter(ci_cache_entry::Column::ExpiresAt.gt(bound))
+        .filter(ci_cache_entry::Column::Size.ne(empty_archive_bytes));
+
+    if backend == DatabaseBackend::MySql {
+        let col = sea_orm::sea_query::Alias::new("cache_key_exact");
+        query = query.filter(Expr::col(col.clone()).gte(prefix.as_bytes().to_vec()));
+        if let Some(upper) = upper {
+            query = query.filter(Expr::col(col).lt(upper.into_bytes()));
+        }
+    } else {
+        query = query.filter(ci_cache_entry::Column::CacheKey.gte(prefix));
+        if let Some(upper) = upper {
+            query = query.filter(ci_cache_entry::Column::CacheKey.lt(upper));
+        }
+    }
+
+    let found = query
+        .order_by_desc(ci_cache_entry::Column::CreatedAt)
+        .order_by_desc(ci_cache_entry::Column::Id)
+        .one(db)
+        .await
+        .context("db: find latest CI cache entry by prefix")?;
+
+    Ok(found.filter(|entry| {
+        entry
+            .cache_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(prefix))
+    }))
 }
 
 /// Check whether one repository's metadata still owns an exact cache archive.
