@@ -149,7 +149,7 @@ struct RouteExpectation {
 /// holds every recorded request to the row that claims it, so a probe pointed at
 /// another route — or a route renamed on either side — fails here instead of
 /// quietly changing what the artefact claims.
-const ROUTE_EXPECTATIONS: [RouteExpectation; 15] = [
+const ROUTE_EXPECTATIONS: [RouteExpectation; 17] = [
     RouteExpectation {
         probe: "register_runner",
         method: "POST",
@@ -594,7 +594,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "download_job_artifact",
         probe(&recorder, "download_job_artifact", async {
-            let spool = temp.path().join("probe-download.tar");
+            let spool = workspace.join("probe-download.tar");
             rg_runner::api::download_job_artifact(
                 &client, &base, runner_id, job_id, token, 1, &spool, 1024, None,
             )

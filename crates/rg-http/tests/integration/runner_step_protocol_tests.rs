@@ -7369,6 +7369,11 @@ async fn old_runner_is_refused_protocol_11_artifact_jobs_with_426_and_log_notice
 async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
     let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
     let seeded = seed(&base, &db, "pipe-scope").await;
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
 
     // Pipeline A (seeded) gets one live artifact.
     let job_a = job(&db, seeded.stage_id, "build-a", &["echo a"]).await;
@@ -7379,7 +7384,7 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
     let art_a = rg_core::artifact::publish_from_file(
         &db,
         &storage,
-        seeded.repo_id,
+        repo_id,
         job_a,
         "from-a",
         &f_a,
@@ -7395,9 +7400,9 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
     // and one active job assigned to the runner.
     let pipe_b = rg_db::ops::pipeline_ops::create_pipeline(
         &db,
-        seeded.repo_id,
-        "refs/heads/main",
+        repo_id,
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs/heads/main",
         "push",
         None,
     )
@@ -7412,7 +7417,7 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
     let art_b = rg_core::artifact::publish_from_file(
         &db,
         &storage,
-        seeded.repo_id,
+        repo_id,
         job_b_prev,
         "from-b",
         &f_b,
@@ -7428,7 +7433,7 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
     let art_exp = rg_core::artifact::publish_from_file(
         &db,
         &storage,
-        seeded.repo_id,
+        repo_id,
         job_b_prev,
         "expired-b",
         &f_exp,
@@ -7442,7 +7447,7 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
 
     // Settle earlier jobs so poll picks job_b.
     for done in [job_a, job_b_prev] {
-        rg_db::ops::pipeline_ops::update_job_status(&db, done, "success", Some(0))
+        rg_db::ops::pipeline_ops::update_job_result(&db, done, "success", Some(0), None, None, None)
             .await
             .unwrap();
     }
@@ -7470,7 +7475,10 @@ async fn runner_artifact_routes_stay_strictly_within_the_jobs_own_pipeline() {
         &client,
         &base,
         seeded.runner_id,
-        rg_core::ci::ClaimedJob::of(job_b, attempt),
+        rg_core::ci::ClaimedJob {
+            id: job_b,
+            attempt: Some(attempt),
+        },
         &seeded.runner_token,
     )
     .await
