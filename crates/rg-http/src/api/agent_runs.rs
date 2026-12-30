@@ -73,6 +73,14 @@ pub struct AgentRunQuestion {
     pub waiting: bool,
 }
 
+/// An issue created by an agent run.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AgentRunCreatedIssue {
+    pub number: i64,
+    /// The page of that issue, on a server that knows its external URL.
+    pub url: Option<String>,
+}
+
 /// One agent run, as an issue page or the bot's owner reads it.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AgentRunResponse {
@@ -99,6 +107,9 @@ pub struct AgentRunResponse {
     pub failure_reason: Option<String>,
     /// What the run asked, if that is how it ended.
     pub question: Option<AgentRunQuestion>,
+    /// Issues this run created, oldest first. Empty when it created none or when
+    /// the viewer cannot read the repository.
+    pub created_issues: Vec<AgentRunCreatedIssue>,
     /// Who asked for the run.
     pub triggered_by: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -137,7 +148,21 @@ async fn describe(
             .map(|user| (user.id, user))
             .collect();
     let name_of = |id: i64| accounts.get(&id).map(|user| user.username.clone());
-    let mut issue_ids: Vec<i64> = runs.iter().filter_map(|run| run.issue_id).collect();
+    let run_ids: Vec<i64> = runs.iter().map(|run| run.id).collect();
+    let created_rows = rg_db::ops::agent_run_created_issue_ops::by_runs(db, &run_ids)
+        .await
+        .map_err(AppError::from)?;
+    let mut created_by_run: HashMap<i64, Vec<i64>> = HashMap::new();
+    for row in &created_rows {
+        if let Some(issue_id) = row.issue_id {
+            created_by_run.entry(row.run_id).or_default().push(issue_id);
+        }
+    }
+    let mut issue_ids: Vec<i64> = runs
+        .iter()
+        .filter_map(|run| run.issue_id)
+        .chain(created_rows.iter().filter_map(|row| row.issue_id))
+        .collect();
     issue_ids.sort_unstable();
     issue_ids.dedup();
     let issues: HashMap<i64, rg_db::entities::issue::Model> =
@@ -157,7 +182,6 @@ async fn describe(
             .into_iter()
             .map(|((_, id), number)| (id, number))
             .collect();
-    let run_ids: Vec<i64> = runs.iter().map(|run| run.id).collect();
     let pipelines = rg_db::ops::agent_run_ops::last_pipelines_of_runs(db, &run_ids)
         .await
         .map_err(AppError::from)?;
@@ -191,14 +215,14 @@ async fn describe(
             }
             _ => false,
         };
+        let repo_owner_name = repositories
+            .get(&run.repository_id)
+            .and_then(|full_name| full_name.split_once('/'));
         let question = questions
             .get(&run.id)
             .filter(|_| repositories.contains_key(&run.repository_id))
             .map(|asked| {
-                let page = repositories
-                    .get(&run.repository_id)
-                    .and_then(|full_name| full_name.split_once('/'))
-                    .zip(issue_number.zip(asked.comment_id));
+                let page = repo_owner_name.zip(issue_number.zip(asked.comment_id));
                 AgentRunQuestion {
                     comment_id: asked.comment_id,
                     url: page.and_then(|((owner, name), (issue, comment))| {
@@ -208,6 +232,22 @@ async fn describe(
                     waiting: asked.is_waiting,
                 }
             });
+        let created_issues = if repositories.contains_key(&run.repository_id) {
+            created_by_run
+                .get(&run.id)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| issues.get(id))
+                .map(|issue| AgentRunCreatedIssue {
+                    number: issue.number,
+                    url: repo_owner_name.and_then(|(owner, name)| {
+                        crate::html_url::Links::new(state, owner, name).issue(issue.number)
+                    }),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let duration_secs = (run.finished_at.unwrap_or(now) - run.created_at)
             .num_seconds()
             .max(0);
@@ -223,6 +263,7 @@ async fn describe(
             pipeline_id,
             failure_reason: run.failure_reason,
             question,
+            created_issues,
             triggered_by: name_of(run.triggered_by),
             created_at: run.created_at,
             finished_at: run.finished_at,

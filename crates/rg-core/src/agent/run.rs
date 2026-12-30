@@ -102,6 +102,63 @@ pub const RUN_MCP_TOOLS: &[&str] = &[
 /// review has none: it answers on its pull request.
 pub const ASK_QUESTION_TOOL: &str = "ask_question";
 
+/// The tool a run may call only when its bot's live agent profile enables
+/// `can_create_issues` (card_ea30e1eef818). Checked against the live profile on
+/// every `tools/list`, `tools/call`, and REST issue creation rather than frozen
+/// on the token at run start.
+pub const CREATE_ISSUE_TOOL: &str = "create_issue";
+
+/// Whether an agent run attempt may currently use `create_issue` according to
+/// the live run state and live bot profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunCreateIssueAccess {
+    Allowed,
+    ProfileDisallows,
+    RunEnded,
+}
+
+/// Evaluate whether `attempt_id` may currently create issues against the live
+/// run, attempt, and bot profile rows.
+pub async fn check_run_create_issue_access(
+    db: &DatabaseConnection,
+    attempt_id: i64,
+) -> Result<RunCreateIssueAccess> {
+    let Some((attempt, run)) =
+        rg_db::ops::agent_run_ops::find_attempt_and_run(db, attempt_id).await?
+    else {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    };
+    if run.active != Some(true) || attempt.finished_at.is_some() {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    }
+    let latest = rg_db::ops::agent_run_ops::attempts_of_run(db, run.id)
+        .await?
+        .into_iter()
+        .last();
+    if !latest.is_some_and(|last| last.id == attempt_id && last.finished_at.is_none()) {
+        return Ok(RunCreateIssueAccess::RunEnded);
+    }
+    let Some(profile) = rg_db::ops::agent_profile_ops::find_by_bot(db, run.bot_id).await? else {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    };
+    if !profile.enabled || !profile.can_create_issues {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    }
+    if !rg_db::ops::agent_profile_ops::allows_repository(db, run.bot_id, run.repository_id).await? {
+        return Ok(RunCreateIssueAccess::ProfileDisallows);
+    }
+    Ok(RunCreateIssueAccess::Allowed)
+}
+
+/// Shorthand for `tools/list`: true iff `attempt_id` is currently allowed to
+/// create issues.
+pub async fn run_may_create_issues(db: &DatabaseConnection, attempt_id: i64) -> Result<bool> {
+    Ok(matches!(
+        check_run_create_issue_access(db, attempt_id).await?,
+        RunCreateIssueAccess::Allowed
+    ))
+}
+
 /// The MCP tools the token of `run` may call.
 pub fn tools_of(run: &agent_run::Model) -> Vec<&'static str> {
     let asks = run.pull_request_id.is_none().then_some(ASK_QUESTION_TOOL);
@@ -406,6 +463,10 @@ async fn try_plan_assignment(
         }
     };
     let actor_id = actor_id.context("a launch that passed its checks has a person behind it")?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = plan_on_issue(
         read,
         launcher,
@@ -417,6 +478,7 @@ async fn try_plan_assignment(
             job,
             runs_per_day,
             answer: None,
+            create_issues_limit,
         },
     )
     .await?;
@@ -441,6 +503,8 @@ pub(super) struct IssueLaunch<'a> {
     pub(super) runs_per_day: i64,
     /// What it goes on from; `None` for an assignment.
     pub(super) answer: Option<Answer<'a>>,
+    /// Per-run issue creation limit when `can_create_issues` is enabled.
+    pub(super) create_issues_limit: Option<i64>,
 }
 
 /// The answer to a question of the bot (`super::question`).
@@ -467,6 +531,7 @@ pub(super) async fn plan_on_issue(
         job,
         runs_per_day,
         answer,
+        create_issues_limit,
     } = launch;
     // The commit the run starts from: the default branch as it is now, read
     // once and recorded on the run, so the pipeline, the checkout and the task
@@ -500,6 +565,7 @@ pub(super) async fn plan_on_issue(
             requester: &requester,
             commit_sha: &commit_sha,
             answer: answer.as_ref(),
+            create_issues_limit,
         },
     )
     .await?;
@@ -558,6 +624,7 @@ pub struct PlannedNewIssue {
     pub(crate) planned: PlannedRun,
     repository: rg_db::entities::repository::Model,
     assigner: user::Model,
+    create_issues_limit: Option<i64>,
 }
 
 /// What the checks read before a new issue is created with an assignee made of it.
@@ -699,6 +766,10 @@ async fn try_plan_new_issue_assignment(
     let assigner = rg_db::ops::user_ops::find_by_id(read, actor_id)
         .await?
         .context("the assigner passed the checks and is gone")?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = PlannedRun {
         speaker,
         repository_id: repository.id,
@@ -714,6 +785,7 @@ async fn try_plan_new_issue_assignment(
         planned,
         repository,
         assigner,
+        create_issues_limit,
     })))
 }
 
@@ -735,6 +807,7 @@ pub async fn reserve_for_new_issue(
         requester: &planned.assigner,
         commit_sha: &run.commit_sha,
         answer: None,
+        create_issues_limit: planned.create_issues_limit,
     });
     reserve(txn, &run, issue.id, trigger_key).await
 }
@@ -1410,6 +1483,50 @@ async fn end_run(
     .await
 }
 
+/// What came of ending a run by what it was read to have left.
+enum Ending {
+    Ended(Box<EndedRun>),
+    /// Another ender was first.
+    AlreadyEnded,
+    /// It has left something else since that was read, and goes on until its outcome
+    /// is read again.
+    Overtaken,
+}
+
+/// [`end_run`], if `run` has still left just what its outcome was read from. A request
+/// the agent made before its job ended may be recording a pull request, a question or
+/// an issue all this time: it holds the run while it does, and so does this.
+async fn end_run_that_left(
+    pools: &crate::db::Db,
+    run: &agent_run::Model,
+    attempt_id: i64,
+    left: &Left,
+    status: &'static str,
+    reason: &str,
+) -> Result<Ending> {
+    let write = pools.write();
+    rg_db::contention::retry_transaction("end an agent run", || async move {
+        // Dropped without a commit, it leaves everything as it was.
+        let txn = write
+            .begin()
+            .await
+            .context("db: begin ending an agent run")?;
+        match left_by(&txn, run, attempt_id).await? {
+            None => return Ok(Ending::AlreadyEnded),
+            Some(now) if now != *left => return Ok(Ending::Overtaken),
+            Some(_) => {}
+        }
+        let Some(ended) = end_run_in(&txn, run.id, status, reason).await? else {
+            return Ok(Ending::AlreadyEnded);
+        };
+        txn.commit()
+            .await
+            .context("db: commit the end of an agent run")?;
+        Ok(Ending::Ended(Box::new(ended)))
+    })
+    .await
+}
+
 /// What a run [`end_run_in`] ended does once that has committed: record
 /// `agent.run_finished`, and have the bot say `message` on the issue.
 pub async fn after_end(db: &impl crate::db::DbPools, ended: EndedRun, message: String) {
@@ -2005,76 +2122,85 @@ async fn settle(
         })
         .await?;
     }
-    let outcome = match outcome_of(pools, repo_root, &run, attempt.id, &pipeline).await {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => return Ok(false),
-        Err(error) => {
-            let since = unreadable_since(pools, &attempt)
-                .await
-                .with_context(|| format!("after failing to read what a run did: {error:#}"))?;
-            let limit = chrono::Duration::from_std(OUTCOME_WAIT_LIMIT).unwrap_or_default();
-            if !may_give_up || Utc::now() - since < limit {
-                return Err(error.context("read what an agent run did"));
-            }
-            tracing::error!(
-                run_id = run.id,
-                pipeline_id,
-                error = %format!("{error:#}"),
-                "what an agent run did could not be read for too long; the run ends as failed"
-            );
-            never_read()
-        }
-    };
-    let outcome = match outcome {
-        Outcome::Asked => {
-            match super::question::end_asking(pools, &run, attempt.id).await? {
-                super::question::Asking::Asked(asked) => {
-                    let (ended, issue, comment) = *asked;
-                    tell_of_end(pools, ended, None).await;
-                    let asked = Some(run.triggered_by);
-                    crate::issue::service::announce_comment(pools, &issue, &comment, asked).await;
-                    return Ok(true);
+    for _ in 0..OUTCOME_READS {
+        let (outcome, left) = match outcome_of(pools, repo_root, &run, attempt.id, &pipeline).await
+        {
+            Ok(Some(read)) => read,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                let since = unreadable_since(pools, &attempt)
+                    .await
+                    .with_context(|| format!("after failing to read what a run did: {error:#}"))?;
+                let limit = chrono::Duration::from_std(OUTCOME_WAIT_LIMIT).unwrap_or_default();
+                if !may_give_up || Utc::now() - since < limit {
+                    return Err(error.context("read what an agent run did"));
                 }
-                // Most likely it has recorded a pull request meanwhile. If it is still to
-                // ask, `recover` comes back to it.
-                super::question::Asking::Overtaken => {
-                    match outcome_of(pools, repo_root, &run, attempt.id, &pipeline).await? {
-                        Some(Outcome::Asked) | None => return Ok(false),
-                        Some(outcome) => outcome,
+                tracing::error!(
+                    run_id = run.id,
+                    pipeline_id,
+                    error = %format!("{error:#}"),
+                    "what an agent run did could not be read for too long; the run ends as failed"
+                );
+                (never_read(), None)
+            }
+        };
+        let (status, reason, message) = match outcome {
+            Outcome::Asked => {
+                match super::question::end_asking(pools, &run, attempt.id).await? {
+                    super::question::Asking::Asked(asked) => {
+                        let (ended, issue, comment) = *asked;
+                        tell_of_end(pools, ended, None).await;
+                        let asked = Some(run.triggered_by);
+                        crate::issue::service::announce_comment(pools, &issue, &comment, asked)
+                            .await;
+                        return Ok(true);
+                    }
+                    // Most likely it has recorded a pull request meanwhile.
+                    super::question::Asking::Overtaken => continue,
+                    super::question::Asking::NowhereToAsk => {
+                        let reason =
+                            "the agent had a question, and its issue was closed before it could ask";
+                        let message = format!("I could not finish this: {reason}.");
+                        ("failed", reason.to_string(), message)
                     }
                 }
-                super::question::Asking::NowhereToAsk => failed(
-                    "the agent had a question, and its issue was closed before it could ask",
-                    "",
-                ),
             }
+            Outcome::Succeeded { message } => ("succeeded", "finished".to_string(), message),
+            Outcome::Failed { reason, message } => ("failed", reason, message),
+            Outcome::TimedOut { message } => (
+                "timed_out",
+                "the run took longer than its time limit".to_string(),
+                message,
+            ),
+            Outcome::Cancelled => (
+                "cancelled",
+                "the run's pipeline was cancelled".to_string(),
+                "I stopped working on this: my run was cancelled.".to_string(),
+            ),
+        };
+        let ending = match &left {
+            Some(left) => end_run_that_left(pools, &run, attempt.id, left, status, &reason).await?,
+            None => end_run(pools, run.id, status, &reason)
+                .await?
+                .map_or(Ending::AlreadyEnded, |ended| Ending::Ended(Box::new(ended))),
+        };
+        match ending {
+            Ending::Ended(ended) => {
+                after_end(pools, *ended, message).await;
+                return Ok(true);
+            }
+            Ending::AlreadyEnded => return Ok(false),
+            Ending::Overtaken => {}
         }
-        outcome => outcome,
-    };
-    let (status, reason, message) = match outcome {
-        // Dealt with above.
-        Outcome::Asked => return Ok(false),
-        Outcome::Succeeded { message } => ("succeeded", "finished".to_string(), message),
-        Outcome::Failed { reason, message } => ("failed", reason, message),
-        Outcome::TimedOut { message } => (
-            "timed_out",
-            "the run took longer than its time limit".to_string(),
-            message,
-        ),
-        Outcome::Cancelled => (
-            "cancelled",
-            "the run's pipeline was cancelled".to_string(),
-            "I stopped working on this: my run was cancelled.".to_string(),
-        ),
-    };
-    match end_run(pools, run.id, status, &reason).await? {
-        Some(ended) => {
-            after_end(pools, ended, message).await;
-            Ok(true)
-        }
-        None => Ok(false),
     }
+    // Still active: `recover` comes back to it.
+    Ok(false)
 }
+
+/// How many times in a row the outcome of a run is read when the run leaves something
+/// else each time before it can be ended. Its token is gone by then, so only requests
+/// already being answered can.
+const OUTCOME_READS: usize = 5;
 
 /// How long the server tries to find out what a run whose job is over did,
 /// counted from its first failure to, before the run ends `failed`
@@ -2124,18 +2250,84 @@ fn never_read() -> Outcome {
     Outcome::Failed { reason, message }
 }
 
-/// [`pipeline_settled`]'s reading of `pipeline`; `None` while it is active.
+/// What a run whose job succeeded has left on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Left {
+    /// The pull request it opened, by number.
+    PullRequest(i64),
+    /// A question. It comes before the issues the run created: whoever started the run
+    /// is waited for, and the issues stay whatever the run ends as (ADR-0002).
+    Question,
+    /// The issues it created, by number. One deleted since has none.
+    Issues(Vec<i64>),
+    Nothing,
+}
+
+/// What `run` has left, read with the run locked until the end of `txn`; `None` once
+/// the run has ended. Whatever records a result takes the same lock.
+///
+/// To be the transaction's first statement, like [`rg_db::ops::agent_run_ops::lock_run`].
+async fn left_by(
+    txn: &impl ConnectionTrait,
+    run: &agent_run::Model,
+    attempt_id: i64,
+) -> Result<Option<Left>> {
+    let Some(current) = rg_db::ops::agent_run_ops::lock_run(txn, run.id)
+        .await?
+        .filter(|current| current.active == Some(true))
+    else {
+        return Ok(None);
+    };
+    // A round of review opens no pull request and asks nothing.
+    if run.pull_request_id.is_none() {
+        if let Some(pr_id) = current.result_pull_request_id {
+            if let Some(pr) = pull_request::Entity::find_by_id(pr_id)
+                .one(txn)
+                .await?
+                .filter(|pr| is_the_runs_pull_request(&current, pr))
+            {
+                return Ok(Some(Left::PullRequest(pr.number)));
+            }
+        }
+        if rg_db::ops::agent_run_question_ops::of_attempt(txn, attempt_id)
+            .await?
+            .is_some()
+        {
+            return Ok(Some(Left::Question));
+        }
+    }
+    let created =
+        rg_db::ops::agent_run_created_issue_ops::list_for_run_locked(txn, current.id).await?;
+    if created.is_empty() {
+        return Ok(Some(Left::Nothing));
+    }
+    let ids: Vec<i64> = created.iter().filter_map(|row| row.issue_id).collect();
+    let numbers: std::collections::HashMap<i64, i64> =
+        rg_db::ops::issue_ops::find_by_ids(txn, &ids)
+            .await?
+            .into_iter()
+            .map(|issue| (issue.id, issue.number))
+            .collect();
+    Ok(Some(Left::Issues(
+        ids.iter()
+            .filter_map(|id| numbers.get(id).copied())
+            .collect(),
+    )))
+}
+
+/// [`pipeline_settled`]'s reading of `pipeline`; `None` while it is active. With the
+/// outcome comes what it was read from, where that may still change before the run ends.
 async fn outcome_of(
     pools: &crate::db::Db,
     repo_root: &Path,
     run: &agent_run::Model,
     attempt_id: i64,
     pipeline: &rg_db::entities::pipeline::Model,
-) -> Result<Option<Outcome>> {
+) -> Result<Option<(Outcome, Option<Left>)>> {
     let db = pools.read();
     match pipeline.status.as_str() {
         "success" => {}
-        "canceled" => return Ok(Some(Outcome::Cancelled)),
+        "canceled" => return Ok(Some((Outcome::Cancelled, None))),
         "failed" | "error" | "skipped" => {
             let tail = log_tail(db, pipeline.id).await?;
             // Both runners end a job that outran its limit with this notice
@@ -2144,89 +2336,76 @@ async fn outcome_of(
                 .lines()
                 .any(|line| line.starts_with(crate::ci::JOB_TIMED_OUT_PREFIX))
             {
-                return Ok(Some(Outcome::TimedOut {
-                    message: "I could not finish this: my run took longer than its time limit."
-                        .to_string(),
-                }));
+                let message =
+                    "I could not finish this: my run took longer than its time limit.".to_string();
+                return Ok(Some((Outcome::TimedOut { message }, None)));
             }
-            return Ok(Some(failed("the agent's job failed", &tail)));
+            return Ok(Some((failed("the agent's job failed", &tail), None)));
         }
         _ => return Ok(None),
     }
     if let Some(pr_id) = run.pull_request_id {
-        // An iteration: the branch moved, or nothing was done.
+        // An iteration: the branch moved, or it created issues, or nothing was done.
         let pr = rg_db::ops::pull_request_ops::find_by_id(db, pr_id).await?;
         let moved = match &pr {
             Some(pr) if pr.head_sha.is_some() && pr.head_sha != run.commit_sha => true,
             Some(_) => branch_moved(db, repo_root, run).await?,
             None => false,
         };
-        return Ok(Some(match pr {
-            Some(pr) if moved => Outcome::Succeeded {
-                message: format!("I pushed changes to #{}.", pr.number),
-            },
-            _ => failed(
-                "the agent finished without pushing to the pull request's branch",
-                &log_tail(db, pipeline.id).await?,
-            ),
-        }));
+        if let Some(pr) = pr.filter(|_| moved) {
+            let message = format!("I pushed changes to #{}.", pr.number);
+            return Ok(Some((Outcome::Succeeded { message }, None)));
+        }
     }
     // Reading the pipeline and revoking the token may have taken long
-    // enough for a PR to replace the question. Read the pair under the
-    // same lock its writer takes, before the first consistent read on MySQL.
-    // Never hold the writer while reading a job log or ending the run.
-    enum IssueOutcome {
-        Inactive,
-        Asked,
-        Opened(i64),
-        Missing,
-    }
-    let result = rg_db::contention::retry_transaction("read an agent result", || async {
+    // enough for a result to land. Read under the same lock
+    // its writer takes, before the first consistent read on MySQL.
+    // Never hold the writer while reading a job log.
+    let left = rg_db::contention::retry_transaction("read an agent result", || async {
         let txn = pools
             .write()
             .begin()
             .await
             .context("db: begin reading an agent result")?;
-        let read: Result<_> = async {
-            let Some(current) = rg_db::ops::agent_run_ops::lock_run(&txn, run.id)
-                .await?
-                .filter(|current| current.active == Some(true))
-            else {
-                return Ok(IssueOutcome::Inactive);
-            };
-            Ok(match current.result_pull_request_id {
-                Some(pr_id) => pull_request::Entity::find_by_id(pr_id)
-                    .one(&txn)
-                    .await?
-                    .filter(|pr| is_the_runs_pull_request(&current, pr))
-                    .map_or(IssueOutcome::Missing, |pr| IssueOutcome::Opened(pr.number)),
-                None if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
-                    .await?
-                    .is_some() =>
-                {
-                    IssueOutcome::Asked
-                }
-                None => IssueOutcome::Missing,
-            })
-        }
-        .await;
+        let left = left_by(&txn, run, attempt_id).await;
         txn.rollback()
             .await
             .context("db: release the agent result")?;
-        read
+        left
     })
     .await?;
-    Ok(Some(match result {
-        IssueOutcome::Inactive => return Ok(None),
-        IssueOutcome::Asked => Outcome::Asked,
-        IssueOutcome::Opened(number) => Outcome::Succeeded {
+    let Some(left) = left else {
+        return Ok(None);
+    };
+    let outcome = match &left {
+        Left::Question => Outcome::Asked,
+        Left::PullRequest(number) => Outcome::Succeeded {
             message: format!("I opened #{number} for this."),
         },
-        IssueOutcome::Missing => failed(
-            "the agent finished without opening a pull request",
+        Left::Issues(numbers) => Outcome::Succeeded {
+            message: format_created_issues_message(numbers),
+        },
+        Left::Nothing => failed(
+            match run.pull_request_id {
+                Some(_) => "the agent finished without pushing to the pull request's branch",
+                None => "the agent finished without opening a pull request",
+            },
             &log_tail(db, pipeline.id).await?,
         ),
-    }))
+    };
+    Ok(Some((outcome, Some(left))))
+}
+
+fn format_created_issues_message(numbers: &[i64]) -> String {
+    if numbers.is_empty() {
+        return "I created issues for this.".to_string();
+    }
+    let list = numbers
+        .iter()
+        .map(|number| format!("#{number}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("I created {list} for this.")
 }
 
 /// Whether the branch an iteration may write is no longer at the commit the run
@@ -2724,6 +2903,7 @@ mod tests {
     fn the_run_tools_hold_nothing_that_merges_approves_or_edits_issues() {
         for refused in [
             "merge_pr",
+            "update_pr",
             "create_review",
             "update_issue",
             "set_issue_labels",
@@ -2801,6 +2981,8 @@ mod tests {
                 timeout_secs: 3600,
                 max_runs_per_day: 20,
                 max_iterations: 5,
+                can_create_issues: false,
+                max_issues_per_run: 10,
                 egress_allow: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
@@ -2833,6 +3015,8 @@ mod tests {
                 timeout_secs: 60,
                 max_runs_per_day: 1,
                 max_iterations: 1,
+                can_create_issues: false,
+                max_issues_per_run: 10,
                 egress_allow: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),

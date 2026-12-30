@@ -557,6 +557,7 @@ async fn a_branch_an_open_pull_request_goes_into_is_not_deleted_over_ssh() {
         false,
         None,
         None,
+        None,
     )
     .await
     .unwrap();

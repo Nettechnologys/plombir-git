@@ -229,6 +229,8 @@ impl Fixture {
                 timeout_secs: Some(1200),
                 max_runs_per_day: None,
                 max_iterations: None,
+                can_create_issues: false,
+                max_issues_per_run: None,
                 egress_allow: Vec::new(),
                 repository_ids: vec![private_repo.id, public_repo.id],
             },
@@ -564,9 +566,10 @@ async fn assigning_a_bot_on_create_launches_its_run_and_mcp_forwards_it() {
 }
 
 /// Neither a bot account nor an agent run's token can trigger a bot run by
-/// assigning a bot on issue creation: the issue is still created with the
-/// assignee saved, but the run is refused as `not_a_person` so bots cannot
-/// chain runs.
+/// assigning a bot on issue creation: a bot's PAT creates the issue with the
+/// assignee saved while the run is refused as `not_a_person`, and an agent run
+/// token is refused outright when trying to set an assignee (it cannot assign
+/// issues at all).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
     let f = Fixture::create().await;
@@ -632,8 +635,9 @@ async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0]["reason"], "not_a_person", "{refused:?}");
 
-    // 2. An agent run token — even carrying a human's `user_id` — starts no
-    //    run when creating an issue assigned to a bot.
+    // 2. An agent run token — even carrying a human's `user_id` — cannot assign
+    //    an issue at all, so the request is refused before creating any issue
+    //    or starting any run.
     let run_context = rg_core::auth::credential_context::CredentialContext {
         user_id: f.owner_id,
         deny_protected_writes: true,
@@ -641,7 +645,7 @@ async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
         agent_run_attempt_id: Some(1),
         ..Default::default()
     };
-    let created_by_run = rg_core::auth::credential_context::scope(
+    let err = rg_core::auth::credential_context::scope(
         run_context,
         rg_core::issue::service::create_issue(
             &f.state.db_pools(),
@@ -656,8 +660,11 @@ async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
         ),
     )
     .await
-    .expect("core create_issue succeeds while refusing bot run");
-    assert_eq!(created_by_run.assignee_id, Some(f.bot.id));
+    .expect_err("agent run token must be refused when setting assignee");
+    assert!(
+        err.downcast_ref::<rg_core::error::Forbidden>().is_some(),
+        "expected Forbidden, got {err:?}"
+    );
     assert!(
         f.runs().await.is_empty(),
         "run-token assignment must start no run"
@@ -666,7 +673,12 @@ async fn bot_and_agent_run_token_assigning_bot_on_create_start_no_run() {
         f.ci.take().is_empty(),
         "run-token assignment must queue no pipeline"
     );
-    let refused = f.audited("agent.run_refused").await;
-    assert_eq!(refused.len(), 2, "{refused:?}");
-    assert_eq!(refused[1]["reason"], "not_a_person", "{refused:?}");
+    let numbers = rg_db::ops::issue_ops::numbers_in_repo(&f.state.db, f.private_repo_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        numbers.len(),
+        1,
+        "refused agent run create must not insert an issue: {numbers:?}"
+    );
 }

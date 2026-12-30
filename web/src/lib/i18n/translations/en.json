@@ -1013,6 +1013,17 @@
     "mark_ready": "Mark ready for review",
     "branch_of_a_fork": "{branch} (from a fork)",
     "milestones_unavailable": "The milestones could not be loaded.",
+    "filter_label": "Filter pull requests by label",
+    "all_labels": "All labels",
+    "filtered_by_label": "Label: {label}",
+    "labels": {
+      "title": "Labels",
+      "edit": "Edit",
+      "empty": "No labels.",
+      "none_in_repo": "No labels in this repository.",
+      "choose": "Choose labels",
+      "unavailable": "The labels could not be loaded."
+    },
     "convert_draft": "Convert to draft",
     "state": {
       "open": "⑂ Open",
@@ -2285,6 +2296,8 @@
       "timeout_minutes": "Longest run, minutes",
       "max_runs_per_day": "Runs per day",
       "max_iterations": "Review rounds per pull request, and answers per issue",
+      "can_create_issues": "Allow creating issues in its repository",
+      "max_issues_per_run": "Issues created per run",
       "saving": "Saving…",
       "saved": "Agent profile saved",
       "save_failed": "Failed to save the agent profile",

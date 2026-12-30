@@ -79,7 +79,6 @@ pub async fn ask(
             "the question cannot be empty",
         ));
     }
-    crate::text_limits::check("body", question, MAX_QUESTION_CHARS)?;
     let run = agent_run_ops::run_of_attempt(read, attempt_id)
         .await?
         .ok_or_else(ended)?;
@@ -92,19 +91,10 @@ pub async fn ask(
              request",
         ));
     }
-    let sealed = agent_profile_ops::find_by_bot(read, run.bot_id)
-        .await?
-        .and_then(|profile| profile.model_key_encrypted);
-    let secrets = match sealed {
-        Some(sealed) => {
-            let key = crate::auth::encryption::derive_key(encryption_key);
-            let model_key = crate::auth::encryption::decrypt(&sealed, &key)
-                .context("unseal the bot's model key to mask it")?;
-            vec![model_key]
-        }
-        None => Vec::new(),
-    };
-    let question = &crate::auth::encryption::mask_values(question, &secrets);
+    let secrets = super::mask::secrets_for_attempt(read, encryption_key, attempt_id).await?;
+    let masked = super::mask::mask_text(question, &secrets);
+    crate::text_limits::check("body", &masked, MAX_QUESTION_CHARS)?;
+    let question = masked.as_str();
     let write = pools.write();
     rg_db::contention::retry_transaction("keep the question of an agent run", || async move {
         let txn = write
@@ -661,6 +651,10 @@ async fn try_after_issue_comment(
         .context("db: find the agent run that asked")?
         .context("the agent run that asked is gone")?;
     let earlier = goes_on_from(read, &asked).await?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = run::plan_on_issue(
         read,
         launcher,
@@ -677,6 +671,7 @@ async fn try_after_issue_comment(
                 earlier: &earlier,
                 iteration: waiting.iteration,
             }),
+            create_issues_limit,
         },
     )
     .await?;

@@ -1013,6 +1013,17 @@
     "mark_ready": "标记为可审查",
     "branch_of_a_fork": "{branch}（来自复刻）",
     "milestones_unavailable": "无法加载里程碑。",
+    "filter_label": "按标签筛选拉取请求",
+    "all_labels": "全部标签",
+    "filtered_by_label": "标签：{label}",
+    "labels": {
+      "title": "标签",
+      "edit": "编辑",
+      "empty": "暂无标签。",
+      "none_in_repo": "此仓库中没有标签。",
+      "choose": "选择标签",
+      "unavailable": "无法加载标签。"
+    },
     "convert_draft": "转为草稿",
     "state": {
       "open": "⑂ 开放",
@@ -2285,6 +2296,8 @@
       "timeout_minutes": "单次运行最长时间（分钟）",
       "max_runs_per_day": "每天运行次数",
       "max_iterations": "每个拉取请求的评审轮次，以及每个议题的回答次数",
+      "can_create_issues": "允许在其仓库中创建议题",
+      "max_issues_per_run": "每次运行最多创建的议题数",
       "saving": "正在保存…",
       "saved": "智能体配置已保存",
       "save_failed": "保存智能体配置失败",

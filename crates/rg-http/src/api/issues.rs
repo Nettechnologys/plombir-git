@@ -111,7 +111,7 @@ pub struct ListQuery {
 /// So the repeated key wins outright when it is present, rather than being
 /// merged into the legacy list: a client that knows the unambiguous spelling is
 /// not asking for the ambiguous one at the same time.
-fn label_filter(raw_query: &[(String, String)], legacy: Option<&str>) -> Vec<String> {
+pub(super) fn label_filter(raw_query: &[(String, String)], legacy: Option<&str>) -> Vec<String> {
     let structural: Vec<String> = raw_query
         .iter()
         .filter(|(key, _)| key == "label")
@@ -684,6 +684,21 @@ pub async fn create_issue(
     }: RepoAuthRead,
     Json(req): Json<CreateIssueRequest>,
 ) -> impl IntoResponse {
+    // An agent run may never assign an issue (even to null) or bypass label
+    // validation via an issue template; its live profile permission, repository
+    // ownership, active state and per-run ceiling are enforced in `rg_core`.
+    if rg_core::auth::credential_context::current()
+        .and_then(|credential| credential.agent_run_attempt_id)
+        .is_some()
+    {
+        if req.assignee.is_some() || req.assignee_id.is_some() {
+            return AppError::forbidden("an agent run cannot assign an issue").into_response();
+        }
+        if req.template.is_some() {
+            return AppError::forbidden("an agent run cannot use issue templates").into_response();
+        }
+    }
+
     // Filing an issue on read access is deliberate; deciding its labels,
     // assignee and milestone is not. `update_issue` already keeps those behind
     // `can_write` — create must enforce the exact same gate before resolving
@@ -722,29 +737,43 @@ pub async fn create_issue(
     // its default branch wrote them there — so they need no write access from
     // the reporter. That is why they are read here, by the template's name, and
     // not taken from the request.
-    let labels = match (req.labels, req.template) {
+    let created = match (req.labels, req.template) {
         (None, Some(template)) => {
-            match template_labels(&state, &owner, &repo, &repo_model, template).await {
-                Ok(labels) => Some(labels),
-                Err(e) => return e.into_response(),
-            }
+            let template_labels =
+                match template_labels(&state, &owner, &repo, &repo_model, template).await {
+                    Ok(labels) => labels,
+                    Err(e) => return e.into_response(),
+                };
+            rg_core::issue::create_issue_with_template_labels(
+                &state.db_pools(),
+                repo_model.id,
+                user_id,
+                req.title,
+                req.body,
+                template_labels,
+                req.milestone_id,
+                assignee_id,
+                Some(&state.agent_run_launcher()),
+            )
+            .await
         }
-        (labels, _) => labels,
+        (labels, _) => {
+            rg_core::issue::create_issue(
+                &state.db_pools(),
+                repo_model.id,
+                user_id,
+                req.title,
+                req.body,
+                labels,
+                req.milestone_id,
+                assignee_id,
+                Some(&state.agent_run_launcher()),
+            )
+            .await
+        }
     };
 
-    match rg_core::issue::create_issue(
-        &state.db_pools(),
-        repo_model.id,
-        user_id,
-        req.title,
-        req.body,
-        labels,
-        req.milestone_id,
-        assignee_id,
-        Some(&state.agent_run_launcher()),
-    )
-    .await
-    {
+    match created {
         Ok(issue) => {
             // Counted by `issue::service::insert_with_repo_number`, not here:
             // the import subsystem files issues through the same allocator and

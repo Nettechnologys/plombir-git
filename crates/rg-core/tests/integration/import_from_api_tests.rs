@@ -2255,3 +2255,196 @@ async fn a_gitea_repository_with_features_turned_off_is_imported() {
         1
     );
 }
+
+/// Finding 8: an unknown label on a GitLab merge request or issue refreshes
+/// the source label catalog once. If the label is present on refresh, it is
+/// imported and attached; if it is still absent, the failure is recorded for
+/// that single MR/issue and the remaining MRs/issues continue importing.
+#[tokio::test]
+async fn gitlab_unknown_mr_and_issue_labels_refresh_catalog_once_and_continue_import() {
+    let gl_issue = |iid: i64, labels: &[&str]| {
+        serde_json::json!({
+            "id": 100 + iid, "iid": iid, "title": format!("issue {iid}"), "description": null,
+            "state": "opened", "labels": labels, "milestone": null, "author": null,
+            "assignees": [], "user_notes_count": 0, "closed_at": null,
+            "merge_request_count": null, "has_tasks": null,
+            "created_at": format!("2024-01-0{iid}T00:00:00Z"),
+            "updated_at": format!("2024-01-0{iid}T00:00:00Z")
+        })
+    };
+    let gl_mr = |iid: i64, head: &str, labels: &[&str]| {
+        serde_json::json!({
+            "id": 200 + iid, "iid": iid, "title": format!("mr {iid}"), "description": null,
+            "state": "opened", "merged_at": null, "author": null,
+            "source_branch": format!("feat-{iid}"), "target_branch": "main",
+            "source_project_id": 1, "target_project_id": 1, "labels": labels,
+            "milestone": null,
+            "created_at": format!("2024-01-0{iid}T00:00:00Z"),
+            "updated_at": format!("2024-01-0{iid}T00:00:00Z"),
+            "closed_at": null, "sha": head
+        })
+    };
+    let gl_label = |id: i64, name: &str, color: &str| {
+        serde_json::json!({
+            "id": id, "name": name, "color": color, "text_color": null, "description": null
+        })
+    };
+
+    // Part 1: label stays absent even after refreshing the catalog once.
+    // MR !1 (and issue #1) fail individually; MR !2 (and issue #2) import cleanly.
+    {
+        let source = Source::start().await;
+        let head1 = source.commit("f1.txt", "1\n", "refs/merge-requests/1/head");
+        let head2 = source.commit("f2.txt", "2\n", "refs/merge-requests/2/head");
+        source.list(
+            &format!("{GITLAB}/labels"),
+            serde_json::json!([gl_label(1, "bug", "#ee0701")]),
+        );
+        source.list(
+            &format!("{GITLAB}/issues"),
+            serde_json::json!([gl_issue(1, &["ghost-issue-label"]), gl_issue(2, &["bug"]),]),
+        );
+        source.list(
+            &format!("{GITLAB}/merge_requests"),
+            serde_json::json!([
+                gl_mr(1, &head1, &["ghost-mr-label"]),
+                gl_mr(2, &head2, &["bug"]),
+            ]),
+        );
+        for iid in [1, 2] {
+            source.list(
+                &format!("{GITLAB}/merge_requests/{iid}/approvals"),
+                serde_json::json!({"approved_by": []}),
+            );
+        }
+
+        let target = Target::new().await;
+        let stats = target
+            .import(&source, "gitlab")
+            .await
+            .expect("unknown GitLab label must not abort the import");
+
+        assert_eq!(stats.issues_imported, 1);
+        assert_eq!(stats.prs_imported, 1);
+        assert_eq!(
+            stats
+                .issues_failed
+                .iter()
+                .map(|f| f.source.as_str())
+                .collect::<Vec<_>>(),
+            ["issue #1"]
+        );
+        assert_eq!(
+            stats
+                .prs_failed
+                .iter()
+                .map(|f| f.source.as_str())
+                .collect::<Vec<_>>(),
+            ["merge request !1"]
+        );
+        let stage = stats.completion_stage();
+        assert!(
+            stage.contains("1 issue(s)") && stage.contains("1 pull request(s)"),
+            "completion stage must report both refused objects: {stage}"
+        );
+
+        let prs = pull_request::Entity::find().all(&target.db).await.unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 2);
+        let pr_labels =
+            rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&target.db, &[prs[0].id])
+                .await
+                .unwrap();
+        assert_eq!(pr_labels.get(&prs[0].id).unwrap(), &vec!["bug".to_string()]);
+
+        let issues = issue::Entity::find().all(&target.db).await.unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 2);
+
+        // Catalog was fetched in Step 2, refreshed once in issues, and once in MRs.
+        let labels_path = format!("{GITLAB}/labels");
+        let label_fetches = source
+            .take_asked()
+            .into_iter()
+            .filter(|p| p == &labels_path)
+            .count();
+        assert_eq!(
+            label_fetches, 3,
+            "expected Step 2 + 1 issue refresh + 1 MR refresh"
+        );
+    }
+
+    // Part 2: a label created on GitLab after Step 2 appears when the catalog
+    // is refreshed once during MR import — both MR !1 and MR !2 succeed.
+    {
+        let source = Source::start().await;
+        let head1 = source.commit("f1.txt", "1\n", "refs/merge-requests/1/head");
+        let head2 = source.commit("f2.txt", "2\n", "refs/merge-requests/2/head");
+        let labels_path = format!("{GITLAB}/labels");
+        // First response (Step 2): only `bug`.
+        source
+            .refusals
+            .lock()
+            .unwrap()
+            .entry(labels_path.clone())
+            .or_default()
+            .push_back((
+                "200 OK",
+                String::new(),
+                serde_json::json!([gl_label(1, "bug", "#ee0701")]).to_string(),
+            ));
+        // Second response (catalog refresh): `bug` + newly created `late-mr`.
+        source.list(
+            &labels_path,
+            serde_json::json!([
+                gl_label(1, "bug", "#ee0701"),
+                gl_label(2, "late-mr", "#0075ca"),
+            ]),
+        );
+        source.list(
+            &format!("{GITLAB}/issues"),
+            serde_json::json!([gl_issue(1, &["bug"])]),
+        );
+        source.list(
+            &format!("{GITLAB}/merge_requests"),
+            serde_json::json!([gl_mr(1, &head1, &["late-mr"]), gl_mr(2, &head2, &["bug"]),]),
+        );
+        for iid in [1, 2] {
+            source.list(
+                &format!("{GITLAB}/merge_requests/{iid}/approvals"),
+                serde_json::json!({"approved_by": []}),
+            );
+        }
+
+        let target = Target::new().await;
+        let stats = target
+            .import(&source, "gitlab")
+            .await
+            .expect("late GitLab label must be discovered on single catalog refresh");
+
+        assert!(stats.prs_failed.is_empty(), "{:?}", stats.prs_failed);
+        assert!(stats.issues_failed.is_empty(), "{:?}", stats.issues_failed);
+        assert_eq!(stats.prs_imported, 2);
+        assert_eq!(stats.labels_imported, 2);
+
+        let prs = pull_request::Entity::find().all(&target.db).await.unwrap();
+        let pr1 = prs.iter().find(|p| p.number == 1).expect("MR !1 imported");
+        let pr2 = prs.iter().find(|p| p.number == 2).expect("MR !2 imported");
+        let pr_labels =
+            rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&target.db, &[pr1.id, pr2.id])
+                .await
+                .unwrap();
+        assert_eq!(
+            pr_labels.get(&pr1.id).unwrap(),
+            &vec!["late-mr".to_string()]
+        );
+        assert_eq!(pr_labels.get(&pr2.id).unwrap(), &vec!["bug".to_string()]);
+
+        let label_fetches = source
+            .take_asked()
+            .into_iter()
+            .filter(|p| p == &labels_path)
+            .count();
+        assert_eq!(label_fetches, 2, "expected Step 2 + exactly one refresh");
+    }
+}

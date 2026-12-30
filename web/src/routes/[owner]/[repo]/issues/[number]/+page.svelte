@@ -728,6 +728,15 @@
                     <span class="agent-run-question">{t('agent_runs.question_deleted')}</span>
                   {/if}
                 {/if}
+                {#if run.created_issues?.length}
+                  <span class="agent-run-created-issues">
+                    {#each run.created_issues as created (created.number)}
+                      <a class="agent-run-created-issue" href={`/${owner}/${repo}/issues/${created.number}`}>
+                        {t('agent_runs.issue', { number: created.number })}
+                      </a>
+                    {/each}
+                  </span>
+                {/if}
                 {#if run.failure_reason && run.status !== 'succeeded'}
                   <span class="agent-run-reason">{run.failure_reason}</span>
                 {/if}

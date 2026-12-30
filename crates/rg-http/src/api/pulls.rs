@@ -97,7 +97,7 @@ fn spawn_hooks_for_merge(
 #[derive(Serialize)]
 pub struct PullRequestResponse {
     #[serde(flatten)]
-    pub pr: rg_db::entities::pull_request::Model,
+    pub pr: rg_core::pull_request::PullRequestWithLabels,
     pub author: Option<String>,
     /// When the author is a bot, the person it acts for.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +128,66 @@ pub struct PullRequestResponse {
     /// stays `merging` until a person closes or opens it
     /// (`rg_core::pull_request::merge_is_undecided`). Answered on the pull
     /// request itself, left out of listings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub merge_undecided: bool,
+}
+
+/// OpenAPI schema for a pull request response.
+///
+/// Matches the serialized shape of [`PullRequestResponse`], documenting
+/// `labels` (JSON-encoded array of canonical label names from `pr_labels`, or
+/// `null` when empty, matching issues) and marking legacy `reviewer_id` as
+/// deprecated and always `null`.
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = PullRequestResponse)]
+pub struct PullRequestApiResponse {
+    pub id: i64,
+    pub repo_id: i64,
+    pub number: i64,
+    pub title: String,
+    pub body: Option<String>,
+    pub state: String,
+    pub is_draft: bool,
+    pub auto_merge_enabled: bool,
+    pub auto_merge_strategy: Option<String>,
+    pub auto_merge_enabled_by_id: Option<i64>,
+    pub auto_merge_enabled_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub author_id: i64,
+    pub original_author: Option<String>,
+    pub original_author_id: Option<i64>,
+    pub original_service: Option<String>,
+    /// Deprecated; always `null`. Requested reviewers are managed through
+    /// `/repos/{owner}/{name}/pulls/{number}/reviewers`.
+    #[schema(deprecated = true, nullable = true)]
+    pub reviewer_id: Option<i64>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_sha: Option<String>,
+    pub merge_strategy: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    pub base_sha: Option<String>,
+    pub head_repo_id: Option<i64>,
+    pub head_is_external: bool,
+    pub ci_approved_sha: Option<String>,
+    pub ci_approved_by: Option<i64>,
+    pub ci_approved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub milestone_id: Option<i64>,
+    /// JSON-encoded array of canonical label names (for example `["bug"]`), or
+    /// `null` when the pull request has no labels; matches issue responses.
+    pub labels: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub closed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_bot_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent_written: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub merge_undecided: bool,
 }
@@ -175,12 +235,18 @@ async fn prs_with_authors(
     names
         .prefetch(db, prs.iter().map(|pr| pr.author_id))
         .await?;
+    let prs = rg_core::pull_request::prs_with_labels(db, prs)
+        .await
+        .map_err(AppError::from)?;
     let mut responses = Vec::with_capacity(prs.len());
     for pr in prs {
-        let (author, author_bot_owner) = names.author(db, pr.author_id).await?;
+        let (author, author_bot_owner) = names.author(db, pr.pr.author_id).await?;
         responses.push(PullRequestResponse {
-            html_url: links.pull(pr.number),
-            head_repository: pr.head_repo_id.and_then(|fork| forks.get(&fork).cloned()),
+            html_url: links.pull(pr.pr.number),
+            head_repository: pr
+                .pr
+                .head_repo_id
+                .and_then(|fork| forks.get(&fork).cloned()),
             pr,
             author,
             author_bot_owner,
@@ -217,6 +283,10 @@ pub struct CreatePrRequest {
     /// takes write access to the repository.
     #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
     pub milestone_id: Option<Option<i64>>,
+    /// Label names to attach on open. Naming the key (even `[]`) takes write
+    /// access to the base repository; an unknown or foreign label is `404`.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -232,6 +302,10 @@ pub struct UpdatePrRequest {
     // `null` takes it out of its milestone; an absent key leaves it alone.
     #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
     pub milestone_id: Option<Option<i64>>,
+    /// Replace the pull request's labels (`[]` clears all; absent leaves them
+    /// alone). Takes write access to the base repository; unknown/foreign → `404`.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
 }
 
 /// The body of `POST …/pulls/{number}/ci-approval`.
@@ -296,6 +370,9 @@ pub struct ListQuery {
     /// anything else is a `400` (card_8d29eeb02ee1).
     #[param(schema_with = crate::api::list_state::pull_request_states)]
     pub state: Option<String>,
+    /// Legacy comma-separated label filter; repeated `label` wins when given.
+    #[serde(default)]
+    pub labels: Option<String>,
     /// Filter to pull requests assigned to this milestone id. A milestone from
     /// another repository matches no pull requests here, identical to a
     /// nonexistent id.
@@ -315,6 +392,7 @@ pub struct ListQuery {
     params(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
+        ("label" = Option<Vec<String>>, Query, description = "Filter by label name, one name per occurrence — repeat the key to AND several. Wins over `labels` when both are given."),
         ListQuery,
         PaginationParams,
     ),
@@ -329,6 +407,7 @@ pub async fn list_prs(
     Path((owner, repo)): Path<(String, String)>,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
+    Query(raw_query): Query<Vec<(String, String)>>,
     Query(params): Query<ListQuery>,
 ) -> impl IntoResponse {
     let reader = Reader {
@@ -344,16 +423,30 @@ pub async fn list_prs(
         Err(error) => return AppError::from(error).into_response(),
     };
     let pagination = params.pagination.clamp();
-    match rg_core::pull_request::list_prs_paginated(
-        &state.db,
-        repository.id,
-        state_filter,
-        params.milestone_id,
-        pagination.offset(),
-        pagination.limit(),
-    )
-    .await
-    {
+    let label_names = super::issues::label_filter(&raw_query, params.labels.as_deref());
+    let listed = if !label_names.is_empty() {
+        rg_core::pull_request::list_prs_filtered_by_labels(
+            &state.db,
+            repository.id,
+            state_filter,
+            params.milestone_id,
+            &label_names,
+            pagination.offset(),
+            pagination.limit(),
+        )
+        .await
+    } else {
+        rg_core::pull_request::list_prs_paginated(
+            &state.db,
+            repository.id,
+            state_filter,
+            params.milestone_id,
+            pagination.offset(),
+            pagination.limit(),
+        )
+        .await
+    };
+    match listed {
         Ok((data, total)) => match prs_with_authors(
             &state,
             &crate::html_url::Links::new(&state, &owner, &repo),
@@ -383,7 +476,7 @@ pub async fn list_prs(
         ("number" = i64, Path, description = "number"),
     ),
     responses(
-        (status = 200, description = "The pull request. `head_repository` is the `owner/name` of the fork `head_branch` is in, for a caller who may read it. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
+        (status = 200, description = "The pull request. `head_repository` is the `owner/name` of the fork `head_branch` is in, for a caller who may read it. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state. `reviewer_id` is deprecated and always `null`.", body = PullRequestApiResponse),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -486,13 +579,13 @@ pub async fn get_pr(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
     ),
-    request_body(content = serde_json::Value, description = "`{title, body, head, base, draft, milestone_id}`; `head` is a branch or `owner:branch` of a fork. `milestone_id` takes write access to the repository"),
+    request_body(content = serde_json::Value, description = "`{title, body, head, base, draft, milestone_id, labels}`; `head` is a branch or `owner:branch` of a fork. `milestone_id` and `labels` take write access to the base repository"),
     responses(
-        (status = 201, description = "Created", body = serde_json::Value),
+        (status = 201, description = "Created", body = PullRequestApiResponse),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 403, description = "`milestone_id` without write access to the repository, or a private head repository the caller may not write to", body = serde_json::Value),
-        (status = 404, description = "No such repository, or no such milestone in it", body = serde_json::Value),
+        (status = 403, description = "`milestone_id` or `labels` without write access to the repository, or a private head repository the caller may not write to", body = serde_json::Value),
+        (status = 404, description = "No such repository, milestone, or label in it", body = serde_json::Value),
     ),
 )]
 pub async fn create_pr(
@@ -520,11 +613,17 @@ pub async fn create_pr(
     };
 
     // Opening a pull request takes read access; planning what goes into a
-    // milestone does not come with it, as for an issue.
-    if req.milestone_id.is_some() {
+    // milestone or setting labels does not come with it, as for an issue.
+    if req.milestone_id.is_some() || req.labels.is_some() {
         match repo_access::may_write(&state, &repo_model, Some(user_id)).await {
             Ok(true) => {}
-            Ok(false) => return milestone_takes_write_access().into_response(),
+            Ok(false) => {
+                return if req.milestone_id.is_some() {
+                    milestone_takes_write_access().into_response()
+                } else {
+                    labels_take_write_access().into_response()
+                };
+            }
             Err(e) => return e.into_response(),
         }
     }
@@ -554,6 +653,7 @@ pub async fn create_pr(
                         head_repo_id,
                         req.draft,
                         milestone_id,
+                        req.labels,
                         Some(&owned_state.delivery_tracker),
                     )
                     .await
@@ -708,22 +808,23 @@ pub async fn delete_pr(
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value, description = "`{title, body, state, draft, milestone_id}`, each of them optional. `milestone_id` takes write access to the repository, and `null` takes the pull request out of its milestone"),
+    request_body(content = serde_json::Value, description = "`{title, body, state, draft, milestone_id, labels}`, each of them optional. `milestone_id` and `labels` take write access to the base repository; `null` clears the milestone and `[]` clears all labels"),
     responses(
-        (status = 200, description = "Updated", body = serde_json::Value),
+        (status = 200, description = "Updated", body = PullRequestApiResponse),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 403, description = "Neither the author nor a writer of the repository, or `milestone_id` without write access", body = serde_json::Value),
-        (status = 404, description = "No such pull request, or no such milestone in the repository", body = serde_json::Value),
+        (status = 403, description = "Neither the author nor a writer of the repository, or `milestone_id`/`labels` without write access", body = serde_json::Value),
+        (status = 404, description = "No such pull request, milestone, or label in the repository", body = serde_json::Value),
         (status = 409, description = "The draft status of a pull request that is not open, or the state of one that is being merged or was merged already", body = serde_json::Value),
     ),
 )]
 pub async fn update_pr(
     State(state): State<AppState>,
-    Path((_, _, number)): Path<(String, String, i64)>,
+    Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoAuthRead {
         repo: repo_model,
         actor_id,
     }: RepoAuthRead,
+    grant: Option<Extension<TokenGrant>>,
     Json(req): Json<UpdatePrRequest>,
 ) -> impl IntoResponse {
     let existing = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
@@ -741,9 +842,13 @@ pub async fn update_pr(
         return AppError::forbidden("only the PR author or a repository writer may update this PR")
             .into_response();
     }
-    // The author may edit their own pull request, but not plan with it.
-    if req.milestone_id.is_some() && !can_write {
-        return milestone_takes_write_access().into_response();
+    // The author may edit their own pull request, but not plan or label it.
+    if (req.milestone_id.is_some() || req.labels.is_some()) && !can_write {
+        return if req.milestone_id.is_some() {
+            milestone_takes_write_access().into_response()
+        } else {
+            labels_take_write_access().into_response()
+        };
     }
     if let Some(milestone_id) = req.milestone_id.flatten() {
         if let Err(e) = super::issues::milestone_in_repo(&state, repo_model.id, milestone_id).await
@@ -789,6 +894,7 @@ pub async fn update_pr(
         req.state,
         req.draft,
         req.milestone_id,
+        req.labels,
         actor_id,
         Some(&state.delivery_tracker),
     )
@@ -819,7 +925,21 @@ pub async fn update_pr(
             if updated.closed || updated.draft_changed == Some(true) {
                 state.wake_merge_queue(repo_model).await;
             }
-            (StatusCode::OK, Json(updated.pull_request)).into_response()
+            let reader = Reader {
+                id: Some(actor_id),
+                grant: grant.as_deref(),
+            };
+            match pr_with_author(
+                &state,
+                &crate::html_url::Links::new(&state, &owner, &repo),
+                reader,
+                updated.pull_request,
+            )
+            .await
+            {
+                Ok(pr) => (StatusCode::OK, Json(pr)).into_response(),
+                Err(error) => error.into_response(),
+            }
         }
         // A rejected title or an unparseable state → 400 from the service's
         // own markers; a draft change on a PR that is no longer open → 409,
@@ -887,6 +1007,12 @@ impl repo_access::HeadRefSource for repo_access::InQuery<CompareQuery> {
 /// repository: the same for any value of it, before a milestone is looked up.
 fn milestone_takes_write_access() -> AppError {
     AppError::forbidden("write access is required to choose the milestone of a pull request")
+}
+
+/// The answer to `labels` from somebody who may not write to the base
+/// repository: identical for any value, before labels are looked up.
+fn labels_take_write_access() -> AppError {
+    AppError::forbidden("write access is required to set labels on a pull request")
 }
 
 impl repo_access::HeadRefSource for Json<CreatePrRequest> {

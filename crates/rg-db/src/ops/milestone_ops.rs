@@ -224,11 +224,37 @@ pub async fn hold(tx: &DatabaseTransaction, id: i64) -> Result<bool> {
         .exec(tx)
         .await
         .context("db: lock milestone")?;
+    // Locking read (`SELECT … FOR UPDATE` on PostgreSQL/MySQL/MariaDB): forces
+    // a current read even when an earlier check inside `tx` (such as
+    // `lock_repo_and_require_write`) already started InnoDB's REPEATABLE READ
+    // snapshot before this row lock was acquired.
     let found = MilestoneEntity::find_by_id(id)
-        .count(tx)
+        .lock_exclusive()
+        .one(tx)
         .await
         .context("db: find locked milestone")?;
-    Ok(found > 0)
+    Ok(found.is_some())
+}
+
+/// [`hold`], also confirming the milestone belongs to `repo_id`.
+pub async fn hold_in_repo(tx: &DatabaseTransaction, repo_id: i64, id: i64) -> Result<bool> {
+    MilestoneEntity::update_many()
+        .col_expr(
+            milestone::Column::UpdatedAt,
+            Expr::col(milestone::Column::UpdatedAt),
+        )
+        .filter(milestone::Column::Id.eq(id))
+        .filter(milestone::Column::RepoId.eq(repo_id))
+        .exec(tx)
+        .await
+        .context("db: lock milestone in repository")?;
+    let found = MilestoneEntity::find_by_id(id)
+        .filter(milestone::Column::RepoId.eq(repo_id))
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: find locked milestone in repository")?;
+    Ok(found.is_some())
 }
 
 /// Delete a milestone by id, and take its issues and pull requests out of it.

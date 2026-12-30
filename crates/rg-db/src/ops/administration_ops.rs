@@ -157,7 +157,7 @@ pub(super) async fn ask_for_address(
 /// The organization to lock for a write to `repo_id`. It only says that, and is asked
 /// for outside the transaction: the first plain read in one fixes what MySQL shows to
 /// all the later ones.
-pub(super) async fn organization_of(db: &DatabaseConnection, repo_id: i64) -> Result<Option<i64>> {
+pub async fn organization_of(db: &DatabaseConnection, repo_id: i64) -> Result<Option<i64>> {
     let repo = repository::Entity::find_by_id(repo_id)
         .one(db)
         .await

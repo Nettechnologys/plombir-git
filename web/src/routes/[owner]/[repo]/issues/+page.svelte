@@ -150,11 +150,11 @@
   function pageHref(
     number: number,
     filter = filterState,
-    milestoneId: number | undefined = filterMilestoneId,
+    milestoneId: number | null = filterMilestoneId ?? null,
   ): string {
     return listHref(`/${owner}/${repo}/issues`, number, {
       state: filter === FILTERS[0] ? undefined : filter,
-      milestone_id: milestoneId !== undefined ? String(milestoneId) : undefined,
+      milestone_id: milestoneId !== null ? String(milestoneId) : undefined,
     });
   }
 
@@ -345,7 +345,7 @@
       <span>{t('milestones.filtered_by', { title: filterMilestoneTitle ?? `#${filterMilestoneId}` })}</span>
       <div class="milestone-filter-actions">
         <a href={`/${owner}/${repo}/pulls?milestone_id=${filterMilestoneId}`}>{t('milestones.view_pulls')}</a>
-        <a href={pageHref(1, filterState, undefined)}>{t('milestones.clear_filter')}</a>
+        <a href={pageHref(1, filterState, null)}>{t('milestones.clear_filter')}</a>
       </div>
     </div>
   {/if}

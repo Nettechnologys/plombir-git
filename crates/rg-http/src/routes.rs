@@ -1305,6 +1305,7 @@ pub(crate) fn build_all_routes(
     // ── REST API routes ────────────────────────────────────────────────────
     let (api_v1, api_facts) = RouteTable::new("/api/v1")
         .carried_out_on(state)
+        .masking_agent_text(state)
         // ── Instance ───────────────────────────────────────────────────────
         // Public on purpose: the banner announces maintenance to the people it
         // will affect, and behind the admin gate it reached none of them

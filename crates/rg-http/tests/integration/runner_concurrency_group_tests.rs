@@ -382,3 +382,490 @@ async fn a_canceled_job_that_never_started_holds_no_group() {
         Some(next.job_id)
     );
 }
+
+/// Add a repository-wide CI secret to the repository of `job` so its poll
+/// snapshot holds a real encrypted secret value.
+async fn add_repo_secret(
+    db: &rg_db::DatabaseConnection,
+    job: &Seeded,
+    name: &str,
+    plaintext: &str,
+) {
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, job.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let repo = rg_db::ops::repo_ops::find_by_id(db, pipeline.repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = rg_core::auth::encryption::derive_key(crate::common::TEST_ENCRYPTION_KEY);
+    let encrypted = rg_core::auth::encryption::encrypt(plaintext, &key).unwrap();
+    rg_db::ops::ci_secret_ops::upsert(db, repo.id, None, name, &encrypted, repo.owner_id)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Canceled job with non-empty `outputs`: clearing `mask_secrets_encrypted` on
+/// cancel must not turn `POST .../finish` into a 500 that leaves the runner
+/// retrying and the concurrency group held. The server must skip `outputs`,
+/// reach `finish_runner_job`, return 409, leave `outputs`/`environment_url`
+/// empty and `mask_secrets_encrypted` `NULL`, and release both runner and group.
+#[tokio::test]
+async fn a_canceled_job_finish_with_outputs_returns_conflict_and_frees_group_and_runner() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let secret = "cancel-finish-secret-value";
+    let canceled = seed(&base, &db, "group-cancel-outputs", "deploy").await;
+    add_repo_secret(&db, &canceled, "DEPLOY_SECRET", secret).await;
+    let next = canceled.next_job(&db).await;
+    in_one_group(&db, &[&canceled, &next]).await;
+    let attempt = canceled.begin(&base).await;
+
+    let running = canceled.job(&db).await;
+    assert!(
+        running.mask_secrets_encrypted.is_some(),
+        "running job must carry its sealed secret snapshot before cancel"
+    );
+    assert_eq!(
+        rg_db::ops::runner_ops::find_by_id(&db, canceled.runner_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "busy"
+    );
+
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, canceled.pipeline_id)
+            .await
+            .unwrap()
+    );
+    let after_cancel = canceled.job(&db).await;
+    assert_eq!(after_cancel.status, "canceled");
+    assert_eq!(
+        after_cancel.mask_secrets_encrypted, None,
+        "cancellation must clear mask_secrets_encrypted"
+    );
+
+    let idle = another_runner(&db, &next, "idle").await;
+    assert_eq!(
+        handed_out(idle.poll_briefly(&base, "none").await),
+        None,
+        "concurrency group must stay held until the canceled job reports finish"
+    );
+    assert_eq!(waits_for(&db, &next).await, Some(canceled.pipeline_id));
+
+    let finish_status = canceled
+        .report(
+            &base,
+            "finish",
+            attempt,
+            serde_json::json!({
+                "status": "success",
+                "exit_code": 0,
+                "outputs": {
+                    "result": format!("leaked={secret}"),
+                    rg_core::ci::ENVIRONMENT_URL: "https://deploy.example.com/preview",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::CONFLICT,
+        "late finish with outputs for a canceled job must answer 409, not 500"
+    );
+
+    let settled = canceled.job(&db).await;
+    assert_eq!(settled.status, "canceled");
+    assert_eq!(settled.outputs, None, "canceled job must not store outputs");
+    assert_eq!(
+        settled.environment_url, None,
+        "canceled job must not store environment_url"
+    );
+    assert_eq!(
+        settled.mask_secrets_encrypted, None,
+        "mask snapshot must remain NULL after late finish"
+    );
+    assert!(
+        runner_job_stop::Entity::find_by_id(canceled.job_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none(),
+        "finish_runner_job must confirm has_stopped and delete runner_job_stops"
+    );
+    assert_eq!(
+        rg_db::ops::runner_ops::find_by_id(&db, canceled.runner_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "online",
+        "runner must be freed back to online after late finish"
+    );
+    assert_eq!(waits_for(&db, &next).await, None);
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        Some(next.job_id),
+        "concurrency group must be freed for the next pipeline"
+    );
+
+    // Oversized outputs on an already-canceled job must also be ignored so the
+    // report still reaches `finish_runner_job` instead of returning 400.
+    let oversized_canceled = seed(&base, &db, "group-cancel-oversized", "deploy").await;
+    add_repo_secret(&db, &oversized_canceled, "DEPLOY_SECRET", secret).await;
+    let oversized_next = oversized_canceled.next_job(&db).await;
+    in_one_group(&db, &[&oversized_canceled, &oversized_next]).await;
+    let oversized_attempt = oversized_canceled.begin(&base).await;
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, oversized_canceled.pipeline_id)
+            .await
+            .unwrap()
+    );
+    let oversized_value = "x".repeat(rg_core::ci::MAX_JOB_OUTPUT_BYTES + 128);
+    let oversized_status = oversized_canceled
+        .report(
+            &base,
+            "finish",
+            oversized_attempt,
+            serde_json::json!({
+                "status": "success",
+                "exit_code": 0,
+                "outputs": { "big": oversized_value },
+            }),
+        )
+        .await;
+    assert_eq!(oversized_status, StatusCode::CONFLICT);
+    assert_eq!(waits_for(&db, &oversized_next).await, None);
+    assert_eq!(
+        rg_db::ops::runner_ops::find_by_id(&db, oversized_canceled.runner_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "online"
+    );
+}
+
+/// Retrying an identical successful `POST .../finish` with non-empty `outputs`
+/// after a lost HTTP response must return the same 200 OK and leave the stored
+/// masked outputs and `environment_url` untouched even though the first finish
+/// already cleared `mask_secrets_encrypted`.
+#[tokio::test]
+async fn retrying_a_successful_finish_with_outputs_is_idempotent_and_keeps_outputs() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let secret = "retry-finish-secret-value";
+    let job = seed(&base, &db, "finish-retry-outputs", "deploy").await;
+    add_repo_secret(&db, &job, "DEPLOY_SECRET", secret).await;
+    let attempt = job.begin(&base).await;
+
+    let payload = serde_json::json!({
+        "status": "success",
+        "exit_code": 0,
+        "outputs": {
+            "token_out": format!("val={secret}"),
+            rg_core::ci::ENVIRONMENT_URL: "https://app.example.com/release",
+        },
+    });
+    let client = reqwest::Client::new();
+    let url = format!(
+        "{base}/api/v1/runners/{}/jobs/{}/finish",
+        job.runner_id, job.job_id
+    );
+
+    let first = client
+        .post(&url)
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"status": "ok"})
+    );
+
+    let after_first = job.job(&db).await;
+    assert_eq!(after_first.status, "success");
+    assert_eq!(after_first.exit_code, Some(0));
+    assert_eq!(after_first.mask_secrets_encrypted, None);
+    let stored_outputs: serde_json::Value =
+        serde_json::from_str(after_first.outputs.as_deref().expect("stored outputs")).unwrap();
+    assert_eq!(stored_outputs, serde_json::json!({"token_out": "val=***"}));
+    assert_eq!(
+        after_first.environment_url.as_deref(),
+        Some("https://app.example.com/release")
+    );
+
+    // Repeat the exact same request after the first finish cleared the mask.
+    let retry = client
+        .post(&url)
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, attempt.to_string())
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        retry.status(),
+        StatusCode::OK,
+        "retrying a successful finish with outputs must remain 200 OK"
+    );
+    assert_eq!(
+        retry.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"status": "ok"})
+    );
+
+    let after_retry = job.job(&db).await;
+    assert_eq!(after_retry.status, "success");
+    assert_eq!(after_retry.exit_code, Some(0));
+    assert_eq!(after_retry.outputs, after_first.outputs);
+    assert_eq!(after_retry.environment_url, after_first.environment_url);
+    assert_eq!(after_retry.finished_at, after_first.finished_at);
+    assert_eq!(after_retry.mask_secrets_encrypted, None);
+    assert_eq!(
+        rg_db::ops::runner_ops::find_by_id(&db, job.runner_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "online"
+    );
+}
+
+/// A live (`running`) job whose `mask_secrets_encrypted` snapshot is missing
+/// must still fail closed with 500 on both `/finish` (with outputs) and
+/// `/steps/{n}` (with log), rather than publishing unmasked text.
+#[tokio::test]
+async fn live_job_without_mask_snapshot_refuses_outputs_and_step_log_instead_of_publishing_unmasked(
+) {
+    let (base, db) = spawn_test_app_with_db().await;
+    let secret = "live-missing-mask-secret";
+    let job = seed(&base, &db, "live-no-mask", "deploy").await;
+    add_repo_secret(&db, &job, "DEPLOY_SECRET", secret).await;
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &db,
+        job.job_id,
+        &serde_json::json!([{ "name": "Deploy", "run": "deploy" }]).to_string(),
+        &["Deploy".to_string()],
+    )
+    .await
+    .unwrap();
+    let attempt = job.begin(&base).await;
+
+    // Simulate a live job whose mask snapshot is missing in the database.
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET mask_secrets_encrypted = NULL WHERE id = {}",
+        job.job_id
+    ))
+    .await
+    .unwrap();
+
+    let finish_status = job
+        .report(
+            &base,
+            "finish",
+            attempt,
+            serde_json::json!({
+                "status": "success",
+                "exit_code": 0,
+                "outputs": {
+                    "leak": format!("secret={secret}"),
+                    rg_core::ci::ENVIRONMENT_URL: "https://leak.example.com",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "live job missing its mask snapshot must refuse outputs with 500"
+    );
+    let still_running = job.job(&db).await;
+    assert_eq!(still_running.status, "running");
+    assert_eq!(still_running.outputs, None);
+    assert_eq!(still_running.environment_url, None);
+
+    let step_status = job
+        .report(
+            &base,
+            "steps/1",
+            attempt,
+            serde_json::json!({
+                "status": "success",
+                "conclusion": "success",
+                "exit_code": 0,
+                "log": format!("step output {secret}"),
+            }),
+        )
+        .await;
+    assert_eq!(
+        step_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "live job missing its mask snapshot must refuse step logs with 500"
+    );
+    let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, job.job_id, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.log, None);
+}
+
+/// After cancellation clears `mask_secrets_encrypted`, every other late report
+/// from the runner (step log/summary, live log, final replace log, append log,
+/// artifact staging/publish, cache save/restore) must answer 409 Conflict,
+/// never 500, and must not mutate job state.
+#[tokio::test]
+async fn canceled_job_refuses_late_step_log_artifact_and_cache_reports_with_conflict() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let secret = "post-cancel-other-routes-secret";
+    let job = seed(&base, &db, "cancel-other-routes", "deploy").await;
+    add_repo_secret(&db, &job, "DEPLOY_SECRET", secret).await;
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &db,
+        job.job_id,
+        &serde_json::json!([{ "name": "Deploy", "run": "deploy" }]).to_string(),
+        &["Deploy".to_string()],
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET cache_key = 'deploy-cache', cache_paths = '[\"out\"]', \
+         artifacts = '{{\"name\":\"bundle\",\"paths\":[\"out\"]}}' WHERE id = {}",
+        job.job_id
+    ))
+    .await
+    .unwrap();
+    let attempt = job.begin(&base).await;
+    assert!(job.job(&db).await.mask_secrets_encrypted.is_some());
+
+    assert!(
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, job.pipeline_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(job.job(&db).await.mask_secrets_encrypted, None);
+
+    let client = reqwest::Client::new();
+    let attempt_str = attempt.to_string();
+    let job_url = |suffix: &str| {
+        format!(
+            "{base}/api/v1/runners/{}/jobs/{}/{suffix}",
+            job.runner_id, job.job_id
+        )
+    };
+
+    // 1. Step report with log / $GITHUB_STEP_SUMMARY payload.
+    let step_status = job
+        .report(
+            &base,
+            "steps/1",
+            attempt,
+            serde_json::json!({
+                "status": "success",
+                "conclusion": "success",
+                "exit_code": 0,
+                "log": format!("## Summary\nleaked={secret}"),
+            }),
+        )
+        .await;
+    assert_eq!(
+        step_status,
+        StatusCode::CONFLICT,
+        "late step report with log/summary on canceled job must answer 409, not 500"
+    );
+    let step = rg_db::ops::pipeline_step_ops::find_job_step(&db, job.job_id, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.log, None);
+
+    // 2. Live log piece.
+    let live_log = client
+        .post(job_url("log"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .header(rg_http::api::runners::LIVE_LOG_SEQ_HEADER, "0")
+        .body(format!("live {secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_log.status(), StatusCode::CONFLICT);
+
+    // 3. Whole replace log.
+    let replace_log = client
+        .post(job_url("log"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .header("x-job-log-mode", "replace")
+        .body(format!("final {secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replace_log.status(), StatusCode::CONFLICT);
+
+    // 4. Legacy / exit append log (no replace header).
+    let append_log = client
+        .post(job_url("log"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .body(format!("interrupted {secret}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(append_log.status(), StatusCode::CONFLICT);
+
+    // 5. Artifact staging and publish.
+    let stage_artifact = client
+        .put(job_url("artifacts/staging"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .body(vec![1_u8, 2, 3, 4])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_artifact.status(), StatusCode::CONFLICT);
+
+    let publish_artifact = client
+        .post(job_url("artifacts"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .json(&serde_json::json!({
+            "name": "bundle",
+            "file_path": "/tmp/never-staged.tar",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(publish_artifact.status(), StatusCode::CONFLICT);
+
+    // 6. Cache upload and download.
+    let upload_cache = client
+        .put(job_url("cache"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .header("x-cache-key", "deploy-cache")
+        .body(vec![1_u8, 2, 3, 4])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_cache.status(), StatusCode::CONFLICT);
+
+    let download_cache = client
+        .get(job_url("cache"))
+        .bearer_auth(&job.token)
+        .header(rg_core::ci::JOB_ATTEMPT_HEADER, &attempt_str)
+        .header("x-cache-key", "deploy-cache")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download_cache.status(), StatusCode::CONFLICT);
+
+    let final_job = job.job(&db).await;
+    assert_eq!(final_job.status, "canceled");
+    assert_eq!(final_job.mask_secrets_encrypted, None);
+}

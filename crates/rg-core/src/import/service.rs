@@ -2174,24 +2174,92 @@ fn resolve_imported_label_ids(
                 Some(id) => Some(Ok(id)),
                 None if failed() => None,
                 None => Some(Err(anyhow::anyhow!(
-                    "source issue references label {name:?}, but that label was not imported"
+                    "source object references label {name:?}, but that label was not imported"
                 ))),
             }
         })
         .collect()
 }
 
-/// The labels of a pull request as its column keeps them, by name.
-fn pull_request_labels(names: &[String], stats: &ImportStats) -> Option<String> {
-    if names.is_empty() {
-        return None;
+/// Whether `names` contains any label absent from both `label_map` and
+/// `stats.labels_failed` (meaning the source's label catalog may have gained
+/// it after Step 2, or the name does not exist in the catalog).
+fn has_unknown_imported_label(
+    label_map: &HashMap<String, i64>,
+    names: &[String],
+    stats: &ImportStats,
+) -> bool {
+    names.iter().any(|name| {
+        names::id_of(label_map, name, stats.inventory.listed_labels()).is_none()
+            && !stats
+                .labels_failed
+                .iter()
+                .any(|failure| failure.source == *name)
+    })
+}
+
+/// Re-read GitLab's label catalog at most once when an issue or merge request
+/// references a label name absent from the initial Step 2 snapshot.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_gitlab_labels_once(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    client: &GitLabClient,
+    project_path: &str,
+    importer: Importer,
+    label_map: &mut HashMap<String, i64>,
+    catalog_refreshed: &mut bool,
+    stats: &mut ImportStats,
+) -> Result<()> {
+    if *catalog_refreshed {
+        return Ok(());
     }
-    let listed = stats.inventory.listed_labels();
-    let kept: Vec<_> = names
-        .iter()
-        .filter_map(|name| names::kept(name, listed))
-        .collect();
-    Some(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into()))
+    *catalog_refreshed = true;
+    let fresh_labels = client.list_labels(project_path).await?;
+    importer_stands(db, importer, Some(repo_id)).await?;
+    let listed = stats.inventory.labels.get_or_insert_default();
+    let mut newly_listed: Vec<GitLabLabel> = Vec::new();
+    for label in fresh_labels {
+        if !listed.contains(&label.name) {
+            listed.push(label.name.clone());
+            newly_listed.push(label);
+        }
+    }
+    if !newly_listed.is_empty() {
+        let imported = import_gitlab_labels(db, repo_id, &newly_listed, stats).await?;
+        stats.labels_imported += imported;
+        *label_map = load_label_map(db, repo_id).await?;
+    }
+    Ok(())
+}
+
+const UNKNOWN_IMPORTED_LABEL: &str =
+    "references a label that is absent from the source label catalog";
+
+fn refuse_unknown_label_issue(iid: i64, error: &anyhow::Error, stats: &mut ImportStats) {
+    tracing::warn!(
+        issue_iid = iid,
+        error = %format!("{error:#}"),
+        "GitLab issue references a label absent from the source label catalog"
+    );
+    stats.issues_failed.push(ImportedObjectFailure {
+        source: format!("issue #{iid}"),
+        reason: UNKNOWN_IMPORTED_LABEL,
+    });
+    stats.inventory.refused_issues.push(iid);
+}
+
+fn refuse_unknown_label_mr(iid: i64, error: &anyhow::Error, stats: &mut ImportStats) {
+    tracing::warn!(
+        mr_iid = iid,
+        error = %format!("{error:#}"),
+        "GitLab merge request references a label absent from the source label catalog"
+    );
+    stats.prs_failed.push(ImportedObjectFailure {
+        source: format!("merge request !{iid}"),
+        reason: UNKNOWN_IMPORTED_LABEL,
+    });
+    stats.inventory.refused_pull_requests.push(iid);
 }
 
 /// The outcome of writing one imported issue or pull request.
@@ -2744,6 +2812,7 @@ async fn run_github_import(
                     task.user_id,
                     &origin,
                     &milestone_map,
+                    label_map.as_ref(),
                     stats,
                 )
                 .await?;
@@ -2939,7 +3008,7 @@ async fn run_gitlab_import(
         .await?;
     }
 
-    let label_map = if task.import_labels {
+    let mut label_map = if task.import_labels {
         Some(load_label_map(db, repo_id).await?)
     } else {
         None
@@ -2982,6 +3051,7 @@ async fn run_gitlab_import(
         let here = Brought::read(db, &origin.source(repo_id), ObjectKind::Issue).await?;
         let mut pages = client.list_issues(&project_path);
         let mut listed = Listed::default();
+        let mut issues_catalog_refreshed = false;
         stats.inventory.issues = Some(Vec::new());
         while let Some(mut page) = pages.read_next().await? {
             page.retain(|issue| listed.is_new(issue.iid));
@@ -2991,6 +3061,26 @@ async fn run_gitlab_import(
                 .issues
                 .get_or_insert_default()
                 .extend(numbers);
+
+            if let Some(map) = label_map.as_mut() {
+                let any_unknown = page.iter().any(|issue| {
+                    here.get(&issue.iid.to_string()).is_none()
+                        && has_unknown_imported_label(map, &issue.labels, stats)
+                });
+                if any_unknown {
+                    refresh_gitlab_labels_once(
+                        db,
+                        repo_id,
+                        &client,
+                        &project_path,
+                        importer,
+                        map,
+                        &mut issues_catalog_refreshed,
+                        stats,
+                    )
+                    .await?;
+                }
+            }
 
             for issue in &page {
                 listed.done += 1;
@@ -3002,6 +3092,13 @@ async fn run_gitlab_import(
                     &mut stats.comments_failed,
                 ) {
                     continue;
+                }
+                if let Some(map) = label_map.as_ref() {
+                    if let Err(error) = resolve_imported_label_ids(Some(map), &issue.labels, stats)
+                    {
+                        refuse_unknown_label_issue(issue.iid, &error, stats);
+                        continue;
+                    }
                 }
                 let notes = client.list_issue_notes(&project_path, issue.iid).await?;
                 *stats.inventory.comments.get_or_insert(0) += notes.len();
@@ -3041,6 +3138,7 @@ async fn run_gitlab_import(
         };
         let mut pages = client.list_merge_requests(&project_path);
         let mut listed = Listed::default();
+        let mut mrs_catalog_refreshed = false;
         stats.inventory.pull_requests = Some(Vec::new());
         while let Some(mut page) = pages.read_next().await? {
             page.retain(|mr| listed.is_new(mr.iid));
@@ -3050,13 +3148,37 @@ async fn run_gitlab_import(
                 .pull_requests
                 .get_or_insert_default()
                 .extend(numbers);
+            if let Some(map) = label_map.as_mut() {
+                let any_unknown = page.iter().any(|mr| {
+                    here.get(&mr.iid.to_string()).is_none()
+                        && has_unknown_imported_label(map, &mr.labels, stats)
+                });
+                if any_unknown {
+                    refresh_gitlab_labels_once(
+                        db,
+                        repo_id,
+                        &client,
+                        &project_path,
+                        importer,
+                        map,
+                        &mut mrs_catalog_refreshed,
+                        stats,
+                    )
+                    .await?;
+                }
+            }
             if let Some(clone_url) = &clone_url {
                 bring_new_pull_heads(
                     task,
                     &patience,
                     clone_url,
                     page.iter()
-                        .filter(|mr| here.get(&mr.iid.to_string()).is_none())
+                        .filter(|mr| {
+                            here.get(&mr.iid.to_string()).is_none()
+                                && label_map.as_ref().is_none_or(|map| {
+                                    resolve_imported_label_ids(Some(map), &mr.labels, stats).is_ok()
+                                })
+                        })
                         .map(SourceHead::from)
                         .collect(),
                     &mut heads,
@@ -3079,6 +3201,12 @@ async fn run_gitlab_import(
                     &mut stats.comments_failed,
                 ) {
                     continue;
+                }
+                if let Some(map) = label_map.as_ref() {
+                    if let Err(error) = resolve_imported_label_ids(Some(map), &mr.labels, stats) {
+                        refuse_unknown_label_mr(mr.iid, &error, stats);
+                        continue;
+                    }
                 }
                 let mut discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
                 count_gitlab_mr_threads(&mut stats.inventory, &discussions);
@@ -3134,6 +3262,7 @@ async fn run_gitlab_import(
                     task.user_id,
                     &origin,
                     &milestone_map,
+                    label_map.as_ref(),
                     stats,
                 )
                 .await?;
@@ -5541,6 +5670,7 @@ async fn import_github_pr(
         author_id,
         origin,
         milestone_map,
+        None,
         stats,
     )
     .await
@@ -5555,6 +5685,7 @@ async fn import_github_pr_with_review_comments(
     author_id: i64,
     origin: &SourceOrigin,
     milestone_map: &HashMap<String, i64>,
+    label_map: Option<&HashMap<String, i64>>,
     stats: &mut ImportStats,
 ) -> Result<()> {
     let PullRequestThread {
@@ -5566,7 +5697,7 @@ async fn import_github_pr_with_review_comments(
         return Ok(());
     };
     let label_names: Vec<String> = pr.labels.iter().map(|l| l.name.clone()).collect();
-    let labels_json = pull_request_labels(&label_names, stats);
+    let label_ids = resolve_imported_label_ids(label_map, &label_names, stats)?;
 
     let milestone_id = pr
         .milestone
@@ -5685,7 +5816,7 @@ async fn import_github_pr_with_review_comments(
         auto_merge_enabled_by_id: Set(None),
         auto_merge_enabled_at: Set(None),
         author_id: Set(author_id),
-        reviewer_id: Set(None),
+        reviewer_id: sea_orm::NotSet,
         head_branch: Set(pr.head.ref_name.clone()),
         base_branch: Set(refs.base_branch),
         head_sha: Set(refs.head_sha),
@@ -5701,7 +5832,7 @@ async fn import_github_pr_with_review_comments(
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
         milestone_id: Set(milestone_id),
-        labels: Set(labels_json),
+        labels: sea_orm::NotSet,
         created_at: Set(created_at),
         updated_at: Set(updated_at),
         closed_at: Set(closed_at),
@@ -5795,6 +5926,7 @@ async fn import_github_pr_with_review_comments(
         &NewPullRequest {
             number: pr.number,
             row: model,
+            label_ids,
             people: vec![
                 (ASSIGNEE_ROLE, people(&pr.assignees)),
                 (REQUESTED_REVIEWER_ROLE, people(&pr.requested_reviewers)),
@@ -6612,6 +6744,7 @@ async fn import_gitlab_mr(
     author_id: i64,
     origin: &SourceOrigin,
     milestone_map: &HashMap<String, i64>,
+    label_map: Option<&HashMap<String, i64>>,
     stats: &mut ImportStats,
 ) -> Result<()> {
     let called = format!("merge request !{}", mr.iid);
@@ -6619,7 +6752,7 @@ async fn import_gitlab_mr(
         refuse_unreadable(called, mr.iid, stats);
         return Ok(());
     };
-    let labels_json = pull_request_labels(&mr.labels, stats);
+    let label_ids = resolve_imported_label_ids(label_map, &mr.labels, stats)?;
 
     let milestone_id = mr
         .milestone
@@ -6720,7 +6853,7 @@ async fn import_gitlab_mr(
         auto_merge_enabled_by_id: Set(None),
         auto_merge_enabled_at: Set(None),
         author_id: Set(author_id),
-        reviewer_id: Set(None),
+        reviewer_id: sea_orm::NotSet,
         head_branch: Set(mr.source_branch.clone()),
         base_branch: Set(refs.base_branch),
         head_sha: Set(refs.head_sha),
@@ -6742,7 +6875,7 @@ async fn import_gitlab_mr(
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
         milestone_id: Set(milestone_id),
-        labels: Set(labels_json),
+        labels: sea_orm::NotSet,
         created_at: Set(created_at),
         updated_at: Set(updated_at),
         closed_at: Set(closed_at),
@@ -6853,6 +6986,7 @@ async fn import_gitlab_mr(
         &NewPullRequest {
             number: mr.iid,
             row: model,
+            label_ids,
             people: vec![
                 (ASSIGNEE_ROLE, people(&mr.assignees)),
                 (REQUESTED_REVIEWER_ROLE, people(&mr.reviewers)),
@@ -7733,6 +7867,174 @@ mod imported_issue_label_tests {
         );
     }
 
+    /// card_0c40fd9712de: imported GitHub PRs and GitLab MRs store labels in
+    /// `pr_labels` (never in legacy `pull_requests.labels`), respect
+    /// `import_labels = false` (`label_map = None`), and re-importing skips
+    /// already-imported PRs without duplicating label links.
+    #[tokio::test]
+    async fn imported_pull_requests_store_labels_in_pr_labels_and_reimport_is_idempotent() {
+        let db = test_db().await;
+        let bug = crate::label::service::create_label(
+            &db,
+            1,
+            "bug".to_string(),
+            "#d73a4a".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let urgent = crate::label::service::create_label(
+            &db,
+            1,
+            "urgent".to_string(),
+            "#e99695".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let label_map = HashMap::from([
+            ("bug".to_string(), bug.id),
+            ("urgent".to_string(), urgent.id),
+        ]);
+        let mut stats = ImportStats::default();
+
+        // 1) GitHub PR with labels -> written to `pr_labels`, legacy column stays NULL.
+        let mut gh = github_pr();
+        gh.number = 10;
+        gh.labels = vec![
+            GitHubLabel {
+                id: 1,
+                name: "bug".to_string(),
+                color: "d73a4a".to_string(),
+                description: None,
+            },
+            GitHubLabel {
+                id: 2,
+                name: "urgent".to_string(),
+                color: "e99695".to_string(),
+                description: None,
+            },
+        ];
+        import_github_pr_with_review_comments(
+            &db,
+            1,
+            &gh,
+            PullRequestThread {
+                comments: &[],
+                reviews: &[],
+                review_comments: &[],
+                dialect: ApiDialect::GitHub,
+            },
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &HashMap::new(),
+            Some(&label_map),
+            &mut stats,
+        )
+        .await
+        .unwrap();
+
+        // 2) GitLab MR with labels -> written to `pr_labels`, legacy column stays NULL.
+        let mut gl = gitlab_mr();
+        gl.iid = 11;
+        gl.labels = vec!["bug".to_string()];
+        import_gitlab_mr(
+            &db,
+            1,
+            &gl,
+            &[],
+            &[],
+            IMPORTER_ID,
+            &SourceOrigin::gitlab_com(),
+            &HashMap::new(),
+            Some(&label_map),
+            &mut stats,
+        )
+        .await
+        .unwrap();
+
+        // 3) `import_labels = false` (`label_map = None`) writes no labels even if PR carries them.
+        let mut gh_no_labels = github_pr();
+        gh_no_labels.number = 12;
+        gh_no_labels.labels = vec![GitHubLabel {
+            id: 1,
+            name: "bug".to_string(),
+            color: "d73a4a".to_string(),
+            description: None,
+        }];
+        import_github_pr_with_review_comments(
+            &db,
+            1,
+            &gh_no_labels,
+            PullRequestThread {
+                comments: &[],
+                reviews: &[],
+                review_comments: &[],
+                dialect: ApiDialect::GitHub,
+            },
+            IMPORTER_ID,
+            &SourceOrigin::github_com(),
+            &HashMap::new(),
+            None,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+
+        let prs = rg_db::entities::pull_request::Entity::find()
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(prs.len(), 3);
+        for pr in &prs {
+            assert_eq!(
+                pr.labels, None,
+                "legacy pull_requests.labels must stay NULL"
+            );
+            assert_eq!(pr.reviewer_id, None, "legacy reviewer_id must stay NULL");
+        }
+        let ids: Vec<i64> = prs.iter().map(|p| p.id).collect();
+        let names = rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&db, &ids)
+            .await
+            .unwrap();
+        let by_num = |num: i64| -> Vec<String> {
+            let id = prs.iter().find(|p| p.number == num).unwrap().id;
+            let mut v = names.get(&id).cloned().unwrap_or_default();
+            v.sort();
+            v
+        };
+        assert_eq!(by_num(10), vec!["bug".to_string(), "urgent".to_string()]);
+        assert_eq!(by_num(11), vec!["bug".to_string()]);
+        assert!(by_num(12).is_empty());
+
+        // 4) Re-import recognises the brought PR via `imported_objects` and skips it
+        //    without duplicating PR rows or `pr_labels` rows.
+        let brought = Brought::read(
+            &db,
+            &SourceOrigin::github_com().source(1),
+            rg_db::ops::imported_object_ops::ObjectKind::PullRequest,
+        )
+        .await
+        .unwrap();
+        assert!(is_here_already(
+            &brought,
+            10,
+            || "pull request #10".to_string(),
+            &mut stats.prs_already_here,
+            &mut stats.comments_failed,
+        ));
+        assert_eq!(stats.prs_already_here, 1);
+        assert_eq!(
+            rg_db::entities::pr_label::Entity::find()
+                .all(&db)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(stats.prs_failed.is_empty());
+    }
+
     /// A clone whose pull request heads were refused is still the repository,
     /// but the finished task must not read as a clean import.
     #[test]
@@ -8190,6 +8492,7 @@ mod imported_issue_label_tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut ImportStats::default(),
         )
         .await
@@ -8443,6 +8746,7 @@ mod imported_issue_label_tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -8584,6 +8888,7 @@ mod imported_issue_label_tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -8930,6 +9235,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::github_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -9070,6 +9376,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -9243,6 +9550,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::github_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -9312,6 +9620,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await
@@ -9632,6 +9941,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &none,
+            None,
             &mut stats,
         )
         .await
@@ -9851,15 +10161,20 @@ mod tests {
         let mut pull = github_pr();
         pull.labels = issue_labels(&[&long, &twins[0], "bug"]);
         pull.milestone = Some(milestone(&twins[1]));
-        import_github_pr(
+        import_github_pr_with_review_comments(
             &db,
             1,
             &pull,
-            &[],
-            &[],
+            PullRequestThread {
+                comments: &[],
+                reviews: &[],
+                review_comments: &[],
+                dialect: ApiDialect::GitHub,
+            },
             IMPORTER_ID,
             &SourceOrigin::github_com(),
             &milestone_map,
+            Some(&label_map),
             &mut stats,
         )
         .await
@@ -9870,9 +10185,15 @@ mod tests {
             .unwrap();
         assert_eq!(pull.milestone_id, None);
         assert_eq!(
-            pull.labels,
-            Some(serde_json::to_string(&[cut.as_str(), "bug"]).unwrap())
+            pull.labels, None,
+            "retired pull_requests.labels column must stay unwritten"
         );
+        let carried_pr = rg_db::ops::pr_label_ops::get_label_names_by_pr_ids(&db, &[pull.id])
+            .await
+            .unwrap()
+            .remove(&pull.id)
+            .unwrap_or_default();
+        assert_eq!(carried_pr, vec![cut.clone(), "bug".to_string()]);
 
         assert_eq!(shortened(&stats), [long.as_str(), long.as_str()]);
         let root = tempfile::tempdir().unwrap();
@@ -10411,6 +10732,7 @@ mod tests {
             IMPORTER_ID,
             &SourceOrigin::gitlab_com(),
             &HashMap::new(),
+            None,
             &mut stats,
         )
         .await

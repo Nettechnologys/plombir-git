@@ -11,6 +11,7 @@
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
   import ImportedPeople from '#lib/components/ImportedPeople.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import PullRequestLabels from '#lib/components/PullRequestLabels.svelte';
   import PullRequestMilestone from '#lib/components/PullRequestMilestone.svelte';
   import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import { pulls, reviews } from '#lib/api/client.svelte';
@@ -578,6 +579,18 @@
     });
   }
 
+  async function setLabels(nextLabels: string[]): Promise<boolean> {
+    let saved = false;
+    await runOnWhatIsShown(async (route) => {
+      const next = await pulls.update(route.owner, route.repo, route.number, { labels: nextLabels });
+      if (isCurrentRoute(route)) {
+        pr = { ...pr, ...next };
+        saved = true;
+      }
+    });
+    return saved;
+  }
+
   async function approveForkCi() {
     // A push since is the server's 409, not an approval of a commit the person
     // has not seen.
@@ -980,6 +993,15 @@
             disabled={mutationBusy || loading}
             {reads}
             choose={setMilestone}
+          />
+          <PullRequestLabels
+            {owner}
+            {repo}
+            prLabels={Array.isArray(pr.labels) ? pr.labels : []}
+            canWrite={permission.canWrite}
+            disabled={mutationBusy || loading}
+            {reads}
+            save={setLabels}
           />
           <section class="reviewers-box">
             <h3>{t('pulls.reviewers.title')}</h3>

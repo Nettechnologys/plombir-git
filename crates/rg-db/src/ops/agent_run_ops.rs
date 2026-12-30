@@ -9,12 +9,15 @@ use anyhow::{Context, Result};
 use sea_orm::*;
 
 use crate::entities::agent_run::{self, Entity as RunEntity, Model as AgentRun};
-use crate::entities::agent_run_attempt::Entity as AttemptEntity;
+use crate::entities::agent_run_attempt::{Entity as AttemptEntity, Model as AgentRunAttempt};
 use crate::entities::pull_request;
 use crate::exact;
 
-/// The run attempt `attempt_id` belongs to, if the attempt still exists.
-pub async fn run_of_attempt(db: &DatabaseConnection, attempt_id: i64) -> Result<Option<AgentRun>> {
+/// Both the attempt `attempt_id` and the run it belongs to, if both still exist.
+pub async fn find_attempt_and_run(
+    db: &DatabaseConnection,
+    attempt_id: i64,
+) -> Result<Option<(AgentRunAttempt, AgentRun)>> {
     let Some(attempt) = AttemptEntity::find_by_id(attempt_id)
         .one(db)
         .await
@@ -22,10 +25,21 @@ pub async fn run_of_attempt(db: &DatabaseConnection, attempt_id: i64) -> Result<
     else {
         return Ok(None);
     };
-    RunEntity::find_by_id(attempt.run_id)
+    let Some(run) = RunEntity::find_by_id(attempt.run_id)
         .one(db)
         .await
-        .context("db: find agent run of attempt")
+        .context("db: find agent run of attempt")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((attempt, run)))
+}
+
+/// The run attempt `attempt_id` belongs to, if the attempt still exists.
+pub async fn run_of_attempt(db: &DatabaseConnection, attempt_id: i64) -> Result<Option<AgentRun>> {
+    Ok(find_attempt_and_run(db, attempt_id)
+        .await?
+        .map(|(_, run)| run))
 }
 
 /// Whether an agent run opened pull request `pr_id`, or iterates on it.
@@ -314,6 +328,23 @@ pub async fn attempts_of_run(
         .all(db)
         .await
         .context("db: list the attempts of an agent run")
+}
+
+/// The attempts of run `run_id`, oldest first, read with `FOR UPDATE` so
+/// MySQL/MariaDB REPEATABLE READ sees the latest `finished_at`. Call only after
+/// [`lock_run`].
+pub async fn attempts_of_run_locked(
+    db: &impl ConnectionTrait,
+    run_id: i64,
+) -> Result<Vec<crate::entities::agent_run_attempt::Model>> {
+    use crate::entities::agent_run_attempt::Column;
+    AttemptEntity::find()
+        .filter(Column::RunId.eq(run_id))
+        .order_by_asc(Column::Attempt)
+        .lock_exclusive()
+        .all(db)
+        .await
+        .context("db: lock the attempts of an agent run")
 }
 
 /// The active runs of `bot_id`, in any repository.

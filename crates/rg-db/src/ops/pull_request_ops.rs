@@ -17,6 +17,19 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<PullR
         .context("db: find PR by id")
 }
 
+/// Find pull requests by IDs (batch query using IN clause).
+/// Returns only existing pull requests — missing IDs are silently skipped.
+pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<PullRequest>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    PrEntity::find()
+        .filter(pull_request::Column::Id.is_in(ids.iter().copied()))
+        .all(db)
+        .await
+        .context("db: find PRs by ids")
+}
+
 /// Read one PR while holding its ownership row for a state handoff.
 ///
 /// PostgreSQL and MySQL render this as `SELECT .. FOR UPDATE`. SQLite omits the
@@ -620,9 +633,23 @@ pub struct OpenHeadShaRefresh {
     pub moved: std::collections::HashMap<i64, Option<String>>,
 }
 
+/// The head SHA, timestamp, and auto-merge state change committed by a
+/// conditional open-PR head update.
+///
+/// Returned directly from the write so callers can emit `pull_request.synchronize`
+/// and update their in-memory snapshot without re-reading the row after COMMIT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadMove {
+    pub head_sha: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// `true` when this head move also disarmed `auto_merge` in the same
+    /// transaction ([`move_open_head_without_consent`]).
+    pub auto_merge_disarmed: bool,
+}
+
 /// Replace one open PR head only while it still has the observed value.
 ///
-/// Returning `false` makes a lost compare-and-swap a first-class outcome. The
+/// Returning `None` makes a lost compare-and-swap a first-class outcome. The
 /// caller can re-read its authoritative branch ref instead of overwriting the
 /// concurrent winner or disguising the race as a database error.
 ///
@@ -634,7 +661,7 @@ pub async fn compare_and_swap_open_head_sha(
     pr_id: i64,
     expected_head: Option<&str>,
     head_sha: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<HeadMove>> {
     let transaction = db.begin().await.context("db: begin a PR head move")?;
     let moved = swap_open_head(&transaction, pr_id, expected_head, head_sha).await?;
     transaction
@@ -647,6 +674,8 @@ pub async fn compare_and_swap_open_head_sha(
 /// The consent to merge that went together with the head it was given for.
 #[derive(Debug)]
 pub struct WithdrawnConsent {
+    /// The head SHA and timestamp committed by the head move.
+    pub moved: HeadMove,
     /// Auto-merge was on.
     pub auto_merge: bool,
     /// The attempt that was waiting in the merge queue. What was built for it is
@@ -670,11 +699,15 @@ pub async fn move_open_head_without_consent(
     reason: &str,
 ) -> Result<Option<WithdrawnConsent>> {
     let transaction = db.begin().await.context("db: begin a PR head move")?;
-    if !swap_open_head(&transaction, pr_id, expected_head, head_sha).await? {
+    let Some(mut moved) = swap_open_head(&transaction, pr_id, expected_head, head_sha).await?
+    else {
         return Ok(None);
-    }
+    };
+    let auto_merge = disarm_auto_merge(&transaction, pr_id).await?;
+    moved.auto_merge_disarmed = auto_merge;
     let withdrawn = WithdrawnConsent {
-        auto_merge: disarm_auto_merge(&transaction, pr_id).await?,
+        moved,
+        auto_merge,
         queue_entry: super::merge_queue_ops::withdraw_in_transaction(&transaction, pr_id, reason)
             .await?,
     };
@@ -690,7 +723,8 @@ async fn swap_open_head(
     pr_id: i64,
     expected_head: Option<&str>,
     head_sha: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<HeadMove>> {
+    let updated_at = chrono::Utc::now();
     let expected_head = match expected_head {
         Some(expected) => pull_request::Column::HeadSha.eq(expected),
         None => pull_request::Column::HeadSha.is_null(),
@@ -700,10 +734,7 @@ async fn swap_open_head(
             pull_request::Column::HeadSha,
             Expr::value(head_sha.map(str::to_string)),
         )
-        .col_expr(
-            pull_request::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
+        .col_expr(pull_request::Column::UpdatedAt, Expr::value(updated_at))
         .filter(pull_request::Column::Id.eq(pr_id))
         .filter(pull_request::Column::State.eq("open"))
         .filter(expected_head)
@@ -715,8 +746,14 @@ async fn swap_open_head(
         // What the merge queue could not do with the old head says nothing about
         // the new one.
         super::merge_queue_ops::forget_failures_of_old_head(transaction, pr_id).await?;
+        Ok(Some(HeadMove {
+            head_sha: head_sha.map(str::to_string),
+            updated_at,
+            auto_merge_disarmed: false,
+        }))
+    } else {
+        Ok(None)
     }
-    Ok(moved)
 }
 
 /// Refresh open PR head SHAs after a branch move, including fork PRs whose
@@ -766,7 +803,10 @@ where
             continue;
         }
 
-        if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha).await? {
+        if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha)
+            .await?
+            .is_some()
+        {
             moved.insert(pr.id, pr.head_sha);
         } else {
             stale_rows += 1;
@@ -1658,7 +1698,8 @@ pub async fn delete_with_dependents(
     pr_id: i64,
 ) -> Result<PrDeletion> {
     use crate::entities::{
-        attachment, merge_queue_entry, pr_event, pr_review, pr_reviewer_request, review_comment,
+        attachment, merge_queue_entry, pr_event, pr_label, pr_review, pr_reviewer_request,
+        review_comment,
     };
 
     crate::contention::retry_transaction("delete pull request", || async move {
@@ -1729,6 +1770,11 @@ pub async fn delete_with_dependents(
             .exec(&txn)
             .await
             .context("db: delete PR events")?;
+        pr_label::Entity::delete_many()
+            .filter(pr_label::Column::PrId.eq(pr_id))
+            .exec(&txn)
+            .await
+            .context("db: delete PR labels")?;
         merge_queue_entry::Entity::delete_many()
             .filter(merge_queue_entry::Column::PrId.eq(pr_id))
             .exec(&txn)
