@@ -1439,14 +1439,15 @@ jobs:
   # binaries run; a registry would need credentials this workflow has no reason
   # to hold.
   #
+  # Both architectures of a release are built, each on its own machine. arm64 was
+  # once built by the release alone, and the build of v0.5.2 ran out of memory
+  # there when the tag was already out.
+  #
   # Cost is why this one is path-gated instead of unconditional — it is the most
-  # expensive job in the file by a wide margin, since `[profile.release]` is
-  # `lto = true` with `codegen-units = 1`. Measured cold on 24 cores: 103s for
-  # the dependency layer, 967s for the workspace build and the fat-LTO links,
-  # ~18 minutes end to end for a 243 MB image. A two-core
-  # hosted runner is well short of that, which is what the 120-minute ceiling
-  # leaves room for; adjust it against a real run rather than downwards on
-  # principle.
+  # expensive job in the file by a wide margin, since `[profile.release]` links
+  # with LTO at `codegen-units = 1`. A hosted runner has four cores or fewer,
+  # which is what the 120-minute ceiling leaves room for; adjust it against a real
+  # run rather than downwards on principle.
   #
   # The filter is a closed set rather than a guess: the Dockerfile's COPY
   # statements name every path that can enter the build (Cargo.toml, Cargo.lock,
@@ -1454,8 +1455,18 @@ jobs:
   # sees. Push to main and workflow_dispatch build unconditionally, so main is
   # never merely assumed to be shippable.
   docker-image:
-    name: Docker image build
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Docker image build
+            runner: ubuntu-24.04
+            arch: amd64
+          - name: Docker image build (arm64)
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -1510,7 +1521,8 @@ jobs:
       # draws on in the jobs above, and eviction is LRU across all of it. Its own
       # `scope` keeps this build's entries from colliding with those, not from
       # competing with them. So only `main` writes it: no other branch could
-      # read what a pull request wrote.
+      # read what a pull request wrote. And only for amd64: a second set of the
+      # same size would push the others out.
       #
       # `load: true` because the next step runs the binaries: without it the
       # image stays inside buildx and never reaches the daemon.
@@ -1524,7 +1536,7 @@ jobs:
           load: true
           tags: plombir-git:ci
           cache-from: type=gha,scope=plombir-git-image
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=plombir-git-image,mode=max' || '' }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && matrix.arch == 'amd64' && 'type=gha,scope=plombir-git-image,mode=max' || '' }}
 
       # A built image is not yet a working one. The runtime stage is a different
       # base (debian:bookworm-slim) from the builder (rust:1.100.1-slim-bookworm),

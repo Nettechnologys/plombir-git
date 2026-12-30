@@ -210,6 +210,8 @@ async fn the_end_of_a_skipped_pipeline_is_told_and_counted_once() {
         stand.run(pipeline).await;
         stand.run(pipeline).await;
 
+        // Of this pipeline: the hook may be there in time for the end of the first one,
+        // whose delivery nobody waits for.
         let told = || async {
             let sent = rg_core::webhook::service::list_deliveries(&stand.db, hook.id).await;
             sent.unwrap()
@@ -219,6 +221,7 @@ async fn the_end_of_a_skipped_pipeline_is_told_and_counted_once() {
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
                     (body["pipeline_id"].as_i64(), body["status"].clone())
                 })
+                .filter(|(told_of, _)| *told_of == Some(pipeline))
                 .collect::<Vec<_>>()
         };
         until(|| async { !told().await.is_empty() }).await;

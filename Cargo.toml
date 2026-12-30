@@ -19,7 +19,7 @@ resolver = "2"
 # the license lives in one place instead of being repeated (or, worse,
 # drifting) per crate.
 [workspace.package]
-version = "0.5.1"
+version = "0.5.3"
 license = "AGPL-3.0-or-later"
 # Minimum Supported Rust Version. Floored by the toughest dependency in the
 # lockfile — SeaORM 2.0 and SQLx 0.9 declare 1.94 (SQLx 0.8 cannot take a SQLite
@@ -316,7 +316,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-lto = true
+# Thin, not fat. A release is linked on a hosted runner with 16 GB, and the fat
+# link of the server no longer fits there on arm64. Measured on x86-64 for the
+# whole workspace: the largest process takes 6.1 GB instead of 8.3, the build 16
+# minutes instead of 38, and the server binary is 106 MB instead of 99.
+lto = "thin"
 strip = true
 codegen-units = 1
 # `panic = "unwind"` (the default), deliberately — NOT "abort". Under abort one
