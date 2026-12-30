@@ -32,7 +32,8 @@ struct Occupied {
     migration: &'static str,
     /// Run after every migration before it. `{string}` is the type the
     /// migrations give a column of text without a length, `{cased}` the one of
-    /// a column that tells `A` from `a`.
+    /// a column that tells `A` from `a`, `{counted}` a primary key the database
+    /// counts up.
     by: &'static [&'static str],
     /// What the refusal has to name.
     named: &'static str,
@@ -49,6 +50,7 @@ const IMPORTED_OBJECTS: &str = "m20261226_000007_imported_objects";
 const NAMES_BY_BYTES: &str = "m20261226_000018_names_unique_by_their_bytes_mysql";
 const WITHHELD_PUSHES: &str = "m20261226_000013_withheld_pushes_and_concurrency_keys";
 const QUEUE_OF_A_REPOSITORY: &str = "m20261226_000015_queue_of_a_repository";
+const AGENT_CREATES_ISSUES: &str = "m20261229_000077_agent_create_issues";
 
 const FOREIGN: &[Occupied] = &[
     Occupied {
@@ -336,23 +338,36 @@ const FOREIGN: &[Occupied] = &[
         named: "idx_ci_cache_entries_prefix_lookup",
     },
     Occupied {
-        migration: "m20261229_000077_agent_create_issues",
+        migration: AGENT_CREATES_ISSUES,
         by: &["ALTER TABLE agent_profiles ADD COLUMN max_issues_per_run VARCHAR(20) NULL"],
         named: "max_issues_per_run",
     },
     Occupied {
-        migration: "m20261229_000077_agent_create_issues",
+        migration: AGENT_CREATES_ISSUES,
         by: &[
             "CREATE TABLE agent_run_created_issues (id BIGINT NOT NULL PRIMARY KEY, \
                run_id BIGINT NOT NULL)",
         ],
         named: "agent_run_created_issues",
     },
+    // All of the table but what counts its key: no row without an `id` would go in.
     Occupied {
-        migration: "m20261229_000077_agent_create_issues",
+        migration: AGENT_CREATES_ISSUES,
+        by: &["CREATE TABLE agent_run_created_issues (\
+               id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, \
+               attempt_id BIGINT NOT NULL, \
+               issue_id BIGINT NULL, \
+               FOREIGN KEY (run_id) REFERENCES agent_runs (id) ON DELETE CASCADE, \
+               FOREIGN KEY (attempt_id) REFERENCES agent_run_attempts (id) ON DELETE CASCADE, \
+               FOREIGN KEY (issue_id) REFERENCES issues (id) ON DELETE SET NULL)"],
+        named: "AUTO_INCREMENT",
+    },
+    Occupied {
+        migration: AGENT_CREATES_ISSUES,
         by: &[
             "CREATE TABLE agent_run_created_issues (\
-               id BIGINT NOT NULL PRIMARY KEY, \
+               id {counted}, \
                run_id BIGINT NOT NULL, \
                attempt_id BIGINT NOT NULL, \
                issue_id BIGINT NULL, \
@@ -365,8 +380,29 @@ const FOREIGN: &[Occupied] = &[
     },
 ];
 
+/// What gets in the way everywhere but on MySQL: an index of another table.
+const NOT_ON_MYSQL: &[Occupied] = &[Occupied {
+    migration: AGENT_CREATES_ISSUES,
+    by: &[
+        "CREATE TABLE somebody_elses (id BIGINT NOT NULL PRIMARY KEY)",
+        "CREATE INDEX idx_agent_run_created_issues_issue ON somebody_elses (id)",
+    ],
+    named: "an index on `somebody_elses`",
+}];
+
 /// What only MySQL has, or only there gets in the way of a migration.
 const ON_MYSQL: &[Occupied] = &[
+    // A foreign key of another table: the name is one for the whole database.
+    Occupied {
+        migration: AGENT_CREATES_ISSUES,
+        by: &[
+            "CREATE TABLE somebody_elses (id BIGINT NOT NULL PRIMARY KEY, \
+               run_id BIGINT NOT NULL, \
+               CONSTRAINT fk_agent_run_created_issues_run_id \
+                 FOREIGN KEY (run_id) REFERENCES agent_runs (id))",
+        ],
+        named: "a key of `somebody_elses`",
+    },
     // The key in a collation that takes `JSONStream` and `jsonstream` for one
     // name.
     Occupied {
@@ -479,9 +515,15 @@ async fn occupy(db: &DatabaseConnection, by: &[&str]) {
         }
         _ => string.to_owned(),
     };
+    let counted = match db.get_database_backend() {
+        DatabaseBackend::MySql => "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY",
+        DatabaseBackend::Postgres => "BIGSERIAL NOT NULL PRIMARY KEY",
+        _ => "INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT",
+    };
     for statement in by {
         let statement = statement
             .replace("{string}", string)
+            .replace("{counted}", counted)
             .replace("{cased}", &cased);
         db.execute_unprepared(&statement)
             .await
@@ -539,6 +581,47 @@ async fn check_refusal(db: &DatabaseConnection, case: &Occupied) -> Result<(), S
     Ok(())
 }
 
+/// [`check_refusal`] of a migration that asks for every name before it changes
+/// anything. SQLite and PostgreSQL take back what a refused migration has done, so
+/// this one runs without the transaction that would.
+async fn check_refusal_comes_first(db: &DatabaseConnection, case: &Occupied) -> Result<(), String> {
+    assert_eq!(case.migration, AGENT_CREATES_ISSUES);
+    migrate_up_to(db, case.migration).await;
+    occupy(db, case.by).await;
+    let found = snapshot(db).await;
+    let setup = case.by.join("; ");
+    let refused = super::m20261229_000077_agent_create_issues::Migration
+        .up(&SchemaManager::new(db))
+        .await;
+    let Err(error) = refused else {
+        return Err(format!("{} accepted `{setup}`", case.migration));
+    };
+    let error = error.to_string();
+    if !error.contains(case.named) {
+        return Err(format!("`{setup}` was refused without its name: {error}"));
+    }
+    let left = snapshot(db).await;
+    if left != found {
+        return Err(format!(
+            "`{setup}` was refused after the first change: {}",
+            difference(&found, &left)
+        ));
+    }
+    Ok(())
+}
+
+/// The cases of the migration [`check_refusal_comes_first`] is about, on `backend`.
+fn of_created_issues(backend: DatabaseBackend) -> impl Iterator<Item = &'static Occupied> {
+    let own = match backend {
+        DatabaseBackend::MySql => ON_MYSQL,
+        _ => NOT_ON_MYSQL,
+    };
+    FOREIGN
+        .iter()
+        .chain(own)
+        .filter(|case| case.migration == AGENT_CREATES_ISSUES)
+}
+
 fn report(wrong: &[String]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -546,9 +629,13 @@ fn report(wrong: &[String]) {
 #[tokio::test]
 async fn a_name_taken_by_something_else_stops_the_migration() {
     let mut wrong = Vec::new();
-    for case in FOREIGN {
+    for case in FOREIGN.iter().chain(NOT_ON_MYSQL) {
         let db = open("sqlite::memory:").await;
         wrong.extend(check_refusal(&db, case).await.err());
+    }
+    for case in of_created_issues(DatabaseBackend::Sqlite) {
+        let db = open("sqlite::memory:").await;
+        wrong.extend(check_refusal_comes_first(&db, case).await.err());
     }
     report(&wrong);
 }
@@ -671,12 +758,16 @@ async fn a_server_database_keeps_what_it_finds_under_a_migrations_name() {
     accept_a_default_of_null(&db).await;
     wipe(&db).await;
     let mut wrong = Vec::new();
-    let on_mysql = match db.get_database_backend() {
+    let own = match db.get_database_backend() {
         DatabaseBackend::MySql => ON_MYSQL,
-        _ => &[],
+        _ => NOT_ON_MYSQL,
     };
-    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(on_mysql) {
+    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(own) {
         wrong.extend(check_refusal(&db, case).await.err());
+        wipe(&db).await;
+    }
+    for case in of_created_issues(db.get_database_backend()) {
+        wrong.extend(check_refusal_comes_first(&db, case).await.err());
         wipe(&db).await;
     }
     report(&wrong);
