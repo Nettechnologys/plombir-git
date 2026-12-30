@@ -10,8 +10,9 @@
 //! 4. Per-run ceiling enforced atomically in the issue-creation transaction
 //!    under the `agent_run` lock (concurrent calls cannot exceed it, deleting a
 //!    created issue does not refund quota).
-//! 5. Agent runs cannot set an assignee, and created issues never start another
-//!    agent run (neither via assignee nor via `@bot` mentions).
+//! 5. Agent runs cannot set an assignee, and creating an issue starts no agent
+//!    run (neither via assignee nor via `@bot` mentions). A person who assigns an
+//!    agent to it later starts one, as on any issue.
 //! 6. Run outcome: a run that created >=1 issue and finished without error
 //!    succeeds even without a PR; a run with no PR/question/created issues still
 //!    fails; the agent-runs API exposes `created_issues` links (only when the
@@ -726,6 +727,17 @@ async fn live_profile_gating_on_mcp_and_rest() {
     assert_eq!(body["result"]["isError"], false, "{body}");
     assert_eq!(f.issue_count(f.repo_id).await, 2);
 
+    // The tool is the only way for the token a runner is given, setting or no setting.
+    let (status, body) = f
+        .rest_create_issue(
+            &run.mcp_token,
+            "app",
+            serde_json::json!({ "title": "Past the tool" }),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(f.issue_count(f.repo_id).await, 2);
+
     // 3. Toggle OFF mid-run: same real run token is immediately refused again.
     f.put_profile_http(BOT, false, Some(5), None).await;
     let tools = f.mcp_list_tools(&run.mcp_token).await;
@@ -741,7 +753,8 @@ async fn live_profile_gating_on_mcp_and_rest() {
         .await;
     assert_eq!(status, 403, "{body}");
 
-    // 4. Same live profile boundary on direct REST (`mcp_tools: None` run token).
+    // 4. The handler behind REST holds the same boundary by itself. No runner is given
+    // such a token (`mcp_tools: None`).
     let rest_token = f.replace_attempt_token(run.attempt_id, None, None).await;
     let (status, body) = f
         .rest_create_issue(
@@ -1046,6 +1059,30 @@ async fn agent_cannot_assign_and_created_issue_starts_no_agent() {
         .await
         .unwrap();
     assert_eq!(created.assignee_id, None);
+
+    // The agent split the work, a person hands it out: from here on it is an issue like
+    // any other.
+    let resp = f
+        .http
+        .patch(format!("{}/api/v1/repos/alice/app/issues/2", f.base))
+        .bearer_auth(&f.bob)
+        .json(&serde_json::json!({ "assignee": SECOND_BOT }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let started = rg_db::entities::agent_run::Entity::find()
+        .filter(rg_db::entities::agent_run::Column::BotId.eq(f.second_bot.id))
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(started.len(), 1, "a person's assignment starts the agent");
+    assert_eq!(started[0].issue_id, Some(created.id));
+    assert_eq!(started[0].triggered_by, f.bob_id);
+    let attempts = rg_db::ops::agent_run_ops::attempts_of_run(&f.db, started[0].id)
+        .await
+        .unwrap();
+    assert!(attempts[0].pipeline_id.is_some(), "the run is queued");
 }
 
 /// Point 6: outcome semantics (created issues + success = succeeded without PR;
@@ -1140,6 +1177,225 @@ async fn outcome_and_agent_runs_panel_links() {
         .expect("run3 listed");
     assert_eq!(failed_row["status"], "failed");
     assert_eq!(failed_row["created_issues"][0]["number"], 4);
+}
+
+impl Fixture {
+    async fn run(&self, run_id: i64) -> rg_db::entities::agent_run::Model {
+        rg_db::entities::agent_run::Entity::find_by_id(run_id)
+            .one(&self.db)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The pipeline of `run` ends well, and an issue the agent asked for is created after
+    /// the server has read that the run left nothing and before it ends the run.
+    async fn settle_while_an_issue_is_created(&self, run: &LiveRun, title: &str) {
+        // Between the two the server reads the end of the job's log, on the read pool.
+        let (reached, at_the_log) = tokio::sync::oneshot::channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(Some((reached, held)));
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            self._dir.path().join("test.db").display()
+        );
+        let mut read = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+            .await
+            .unwrap();
+        read.set_metric_callback(move |info| {
+            if !info.statement.sql.contains("pipeline_jobs") {
+                return;
+            }
+            let Some((reached, held)) = gate.lock().unwrap().take() else {
+                return;
+            };
+            reached.send(()).expect("the test waits for the log");
+            tokio::task::block_in_place(|| {
+                held.recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the test lets the settling go on")
+            });
+        });
+
+        rg_db::ops::pipeline_ops::update_pipeline_status(
+            &self.db,
+            run.pipeline_id,
+            "success",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let settling = tokio::spawn({
+            let pools = rg_core::db::Db::new(read, self.db.clone());
+            let repo_root = self.state.repo_root.clone();
+            let pipeline_id = run.pipeline_id;
+            async move { rg_core::agent::run::pipeline_settled(&pools, &repo_root, pipeline_id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), at_the_log)
+            .await
+            .expect("the settling reads the log")
+            .unwrap();
+
+        // The run's own token is gone by now; a request already past it is what this is.
+        let token = self
+            .replace_attempt_token(
+                run.attempt_id,
+                Some(rg_core::agent::run::RUN_MCP_TOOLS.join(",")),
+                Some(vec![self.repo_id]),
+            )
+            .await;
+        let (_, body) = self
+            .mcp_call_create_issue(
+                &token,
+                serde_json::json!({ "owner": "alice", "repo": "app", "title": title }),
+            )
+            .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        go_on.send(()).unwrap();
+        assert!(settling.await.unwrap().unwrap(), "the run ended");
+    }
+}
+
+/// Point 6: what a run is said to have done is decided as it ends. An issue created
+/// after its result was read, and before that was written down, counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issue_created_while_the_run_is_ending_counts() {
+    let f = fixture().await;
+    f.put_profile_http(BOT, true, Some(5), None).await;
+    let run = f.start_run().await;
+    f.settle_while_an_issue_is_created(&run, "Just in time")
+        .await;
+    let ended = f.run(run.run_id).await;
+    assert_eq!(ended.active, None);
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+}
+
+/// The same for a round of review that pushed nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issue_created_while_a_round_of_review_is_ending_counts() {
+    let f = fixture().await;
+    f.put_profile_http(BOT, true, Some(5), None).await;
+    let run = f.start_run().await;
+
+    // The run becomes a round on a pull request whose branch it has not moved.
+    let bare = f.state.repo_root.join("alice/app.git");
+    let wt = tempfile::tempdir().unwrap();
+    git(
+        &[
+            "clone",
+            &bare.to_string_lossy(),
+            &wt.path().to_string_lossy(),
+        ],
+        None,
+    );
+    let branch = format!("agent/{BOT}/round");
+    for args in [
+        &["config", "user.name", "Alice"] as &[&str],
+        &["config", "user.email", "alice@example.test"],
+        &["switch", "-c", &branch],
+        &["commit", "--allow-empty", "-m", "round"],
+        &["push", "origin", &branch],
+    ] {
+        git(args, Some(wt.path()));
+    }
+    let resp = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({
+            "title": "Round", "head": branch, "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let pr = rg_db::entities::pull_request::Entity::find()
+        .one(&f.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut round: rg_db::entities::agent_run::ActiveModel = f.run(run.run_id).await.into();
+    round.pull_request_id = Set(Some(pr.id));
+    round.commit_sha = Set(Some(pr.head_sha.clone().expect("the head of the branch")));
+    round.write_ref_prefix = Set(Some(format!("refs/heads/{branch}")));
+    round.update(&f.db).await.unwrap();
+
+    f.settle_while_an_issue_is_created(&run, "Found in review")
+        .await;
+    let ended = f.run(run.run_id).await;
+    assert_eq!(ended.active, None);
+    assert_eq!(ended.status, "succeeded", "{:?}", ended.failure_reason);
+}
+
+/// A question comes before the created issues (ADR-0002): the run is `asked`, and when
+/// there is no open issue left to ask on, it has failed. The created issue stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_comes_before_the_created_issues() {
+    for (closed_before_the_end, status) in [(false, "asked"), (true, "failed")] {
+        let f = fixture().await;
+        f.put_profile_http(BOT, true, Some(5), None).await;
+        let run = f.start_run().await;
+        let (_, body) = f
+            .mcp_call_create_issue(
+                &run.mcp_token,
+                serde_json::json!({ "owner": "alice", "repo": "app", "title": "Part one" }),
+            )
+            .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let asked: serde_json::Value = f
+            .http
+            .post(format!("{}/api/v1/mcp", f.base))
+            .bearer_auth(&run.mcp_token)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask_question",
+                    "arguments": {
+                        "owner": "alice", "repo": "app", "number": 1,
+                        "body": "Which part comes next?",
+                    },
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(asked["result"]["isError"], false, "{asked}");
+        if closed_before_the_end {
+            // Written directly: closing the issue through the API stops its run, and
+            // this is about one that closes as the job is ending.
+            let mut issue: rg_db::entities::issue::ActiveModel =
+                rg_core::issue::get_issue(&f.db, f.repo_id, 1)
+                    .await
+                    .unwrap()
+                    .into();
+            issue.state = Set("closed".to_string());
+            issue.update(&f.db).await.unwrap();
+        }
+        f.settle_pipeline(run.pipeline_id, "success").await;
+
+        let ended = f.run(run.run_id).await;
+        assert_eq!(ended.status, status, "{:?}", ended.failure_reason);
+        let runs: Vec<serde_json::Value> = f
+            .http
+            .get(format!(
+                "{}/api/v1/repos/alice/app/issues/1/agent-runs",
+                f.base
+            ))
+            .bearer_auth(&f.alice)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(runs[0]["status"], status);
+        assert_eq!(runs[0]["created_issues"][0]["number"], 2);
+    }
 }
 
 /// Point 7: a cancelled or finished run cannot create issues via MCP or REST,

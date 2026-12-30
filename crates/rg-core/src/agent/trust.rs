@@ -1171,7 +1171,9 @@ fn format_issue_task(
             "- You may create up to {limit} issue(s) in {owner}/{name} with `create_issue`, using \
                existing labels and an existing milestone if needed, and without setting an \
                assignee. If you create issues and finish without error, the run succeeds even \
-               without a pull request.\n"
+               without a pull request. A question of yours comes first: with `ask_question` the \
+               run ends as asked, or as failed if issue #{number} is closed by then, and the \
+               issues you created stay.\n"
         ),
         None => String::new(),
     };

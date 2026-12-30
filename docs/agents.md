@@ -325,8 +325,9 @@ starts no auto-merge either.
 An agent that cannot go on without a person calls the MCP tool `ask_question` and ends
 its run. The bot then posts the question on the issue, addressed to whoever started the
 run, and the run is `asked`: neither done nor failed. The tool exists only for a run on
-an issue. An ordinary comment of the agent's is no question, and a run that ends with
-one and without a pull request has failed, as before.
+an issue. An ordinary comment of the agent's is no question and no result: a run that
+leaves nothing but comments, so no pull request, no question and no
+[issues it created](#letting-an-agent-create-issues), has failed.
 
 Answer in a comment on the issue that mentions the bot, for example *"@you-agent keep
 the old format"*. That starts its next run, from a fresh checkout of the default branch.
@@ -385,22 +386,30 @@ up to 50).
 
 - The MCP tool `create_issue` is advertised and accepted only while the live
   profile has `can_create_issues` on; turning it off takes effect on the next
-  call without waiting for the run to end. Direct REST calls with a run token
-  follow the same rule.
+  call without waiting for the run to end. The tool is the agent's only way: the
+  run's token works through MCP and git, so a direct
+  `POST /api/v1/repos/{owner}/{name}/issues` with it is refused with `403`
+  whatever the setting is.
 - An agent run creates issues only in its own repository, using existing labels
   and an existing milestone. An unknown label or milestone is refused and leaves
   nothing behind.
 - The per-run ceiling is counted and enforced inside the issue creation
   transaction under the run's lock, so concurrent calls cannot exceed it, and a
   run that has ended or been cancelled cannot create any further issues.
-- An agent run cannot set an assignee, and an issue it creates never starts
-  another agent run.
+- An agent run cannot set an assignee, and creating an issue starts no agent run,
+  whoever its text mentions. Afterwards it is an issue like any other: when somebody
+  with write access assigns an agent to it, that agent's run starts. The agent
+  splits the work, and a person hands it out.
 - Title and body pass through the same secret masking as every other text
   published by a run. Mentions in the text follow the same notification rules as
   a bot's issue comment.
 - A run that creates at least one issue and finishes without error succeeds even
   without opening a pull request. A run with no pull request, no question and no
-  created issues still counts as failed. The *Agent runs* panel and
+  created issues still counts as failed.
+- A question comes before the created issues. A run that created issues and also
+  called `ask_question` ends as `asked`, or as failed if its own issue was closed
+  before the question could be posted. The issues it created stay in both cases.
+- The *Agent runs* panel and
   `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs`
   (`created_issues`) link every issue the run created.
 
