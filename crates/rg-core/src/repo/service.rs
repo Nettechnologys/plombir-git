@@ -963,6 +963,88 @@ pub async fn can_write_repo_in<C: sea_orm::ConnectionTrait>(
     Ok(false)
 }
 
+/// Sentinel returned when `repo.org_id` changed between pre-reading it outside
+/// the transaction and locking the repository row inside the transaction.
+#[derive(Debug)]
+pub(crate) struct RepoOrgChanged;
+
+impl std::fmt::Display for RepoOrgChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("repository organization changed while acquiring lock")
+    }
+}
+
+impl std::error::Error for RepoOrgChanged {}
+
+#[cfg(test)]
+pub(crate) type AfterWriteCheckHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_WRITE_CHECK_HOOK: AfterWriteCheckHook;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_after_write_check_hook<F, T>(hook: AfterWriteCheckHook, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    AFTER_WRITE_CHECK_HOOK.scope(hook, fut).await
+}
+
+#[cfg(test)]
+async fn run_after_write_check_hook() {
+    let hook = AFTER_WRITE_CHECK_HOOK.try_with(std::sync::Arc::clone).ok();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+/// Lock the repository (and its organization, when any) and re-check write
+/// access directly inside `txn`, bypassing the process-local permission cache.
+///
+/// Lock order: `organization → repository → grant`. Calling this before
+/// `hold_milestone`, issue/PR row lock, and label row locks keeps the order
+/// strictly aligned with `left_access::lower_permission` /
+/// `remove_collaborator` / org membership revocations and
+/// `label::service::delete_label`.
+pub(crate) async fn lock_repo_and_require_write(
+    txn: &sea_orm::DatabaseTransaction,
+    repo_id: i64,
+    locked_org_id: Option<i64>,
+    actor_id: i64,
+    reason: &'static str,
+) -> Result<()> {
+    use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QuerySelect as _};
+
+    if let Some(org_id) = locked_org_id {
+        rg_db::ops::org_ops::lock_org(txn, org_id).await?;
+    }
+    rg_db::ops::administration_ops::lock_repository(txn, repo_id).await?;
+    rg_db::ops::administration_ops::lock_grant(txn, repo_id, actor_id).await?;
+
+    let repo = rg_db::entities::repository::Entity::find_by_id(repo_id)
+        .filter(rg_db::entities::repository::Column::DeletedAt.is_null())
+        .lock_exclusive()
+        .one(txn)
+        .await
+        .context("db: read repository inside write transaction")?;
+    let Some(repo) = repo else {
+        return Err(crate::error::forbidden(reason));
+    };
+    if repo.org_id != locked_org_id {
+        return Err(RepoOrgChanged.into());
+    }
+    if !can_write_repo_in(txn, &repo, actor_id).await? {
+        return Err(crate::error::forbidden(reason));
+    }
+    #[cfg(test)]
+    run_after_write_check_hook().await;
+    Ok(())
+}
+
 /// Check whether an actor may administer repository-scoped credentials and settings.
 pub async fn can_admin_repo(
     db: &DatabaseConnection,

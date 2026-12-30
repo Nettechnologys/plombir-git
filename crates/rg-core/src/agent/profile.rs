@@ -34,6 +34,11 @@ pub const MAX_RUNS_PER_DAY: i64 = 500;
 pub const DEFAULT_MAX_ITERATIONS: i64 = 5;
 /// The most of either a profile may allow.
 pub const MAX_ITERATIONS: i64 = 50;
+/// Issues one run may create when `can_create_issues` is enabled and the
+/// profile does not say otherwise.
+pub const DEFAULT_MAX_ISSUES_PER_RUN: i64 = 10;
+/// The most issues a single run may be allowed to create.
+pub const MAX_ISSUES_PER_RUN: i64 = 50;
 /// Repositories one profile may list — the ceiling a narrowed token has.
 pub const MAX_REPOSITORIES: usize = 100;
 /// Runner labels one profile may require.
@@ -152,6 +157,10 @@ pub struct ProfileUpdate {
     pub timeout_secs: Option<i64>,
     pub max_runs_per_day: Option<i64>,
     pub max_iterations: Option<i64>,
+    /// Whether runs of this profile may create issues in their repository.
+    pub can_create_issues: bool,
+    /// Maximum issues one run may create when `can_create_issues` is enabled.
+    pub max_issues_per_run: Option<i64>,
     /// Hosts the bot's runs may reach on top of the instance's list
     /// (`rg_process::egress::AllowList` entries); empty adds none.
     pub egress_allow: Vec<String>,
@@ -297,6 +306,13 @@ fn validated_row(
         1,
         MAX_ITERATIONS,
     )?;
+    let max_issues_per_run = limit(
+        "max_issues_per_run",
+        update.max_issues_per_run,
+        DEFAULT_MAX_ISSUES_PER_RUN,
+        1,
+        MAX_ISSUES_PER_RUN,
+    )?;
 
     let egress_allow = egress_allow(&update.egress_allow)?;
 
@@ -333,6 +349,8 @@ fn validated_row(
         timeout_secs,
         max_runs_per_day,
         max_iterations,
+        can_create_issues: update.can_create_issues,
+        max_issues_per_run,
         egress_allow,
         created_at: existing.map_or(now, |profile| profile.created_at),
         updated_at: now,
@@ -435,6 +453,8 @@ mod tests {
             timeout_secs: None,
             max_runs_per_day: None,
             max_iterations: None,
+            can_create_issues: false,
+            max_issues_per_run: None,
             egress_allow: Vec::new(),
             repository_ids: Vec::new(),
         }
@@ -454,6 +474,8 @@ mod tests {
         assert_eq!(row.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(row.max_runs_per_day, DEFAULT_MAX_RUNS_PER_DAY);
         assert_eq!(row.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert!(!row.can_create_issues);
+        assert_eq!(row.max_issues_per_run, DEFAULT_MAX_ISSUES_PER_RUN);
         assert_eq!(
             (row.image, row.command, row.runner_tags),
             (None, None, None)
@@ -598,12 +620,15 @@ mod tests {
             ("timeout_secs", MAX_TIMEOUT_SECS + 1),
             ("max_runs_per_day", 0),
             ("max_iterations", MAX_ITERATIONS + 1),
+            ("max_issues_per_run", 0),
+            ("max_issues_per_run", MAX_ISSUES_PER_RUN + 1),
         ] {
             let mut preset = update("claude_code");
             match field {
                 "timeout_secs" => preset.timeout_secs = Some(set),
                 "max_runs_per_day" => preset.max_runs_per_day = Some(set),
-                _ => preset.max_iterations = Some(set),
+                "max_iterations" => preset.max_iterations = Some(set),
+                _ => preset.max_issues_per_run = Some(set),
             }
             assert!(refusal(&preset).contains(field), "{field} = {set}");
         }

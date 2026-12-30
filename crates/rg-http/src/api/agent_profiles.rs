@@ -64,6 +64,14 @@ pub struct AgentProfileRequest {
     /// questions start on one issue, counted apart: 1 to 50, default 5.
     #[serde(default)]
     pub max_iterations: Option<i64>,
+    /// Whether runs of this profile may create issues in their repository.
+    /// Off by default.
+    #[serde(default)]
+    pub can_create_issues: bool,
+    /// Maximum issues one run may create when `can_create_issues` is enabled:
+    /// 1 to 50, default 10.
+    #[serde(default)]
+    pub max_issues_per_run: Option<i64>,
     /// Hosts the bot's runs may reach on top of the instance's network
     /// allowlist — the instance, the preset's model API and the package
     /// registries: `host`, `host:port` or `*.domain`, at most 64.
@@ -89,6 +97,8 @@ pub struct AgentProfileResponse {
     pub timeout_secs: i64,
     pub max_runs_per_day: i64,
     pub max_iterations: i64,
+    pub can_create_issues: bool,
+    pub max_issues_per_run: i64,
     /// Hosts the profile adds to its runs' network allowlist.
     pub egress_allow: Vec<String>,
     /// The instance's own part of the allowlist for this preset, which every
@@ -136,6 +146,8 @@ async fn response(
         timeout_secs: row.timeout_secs,
         max_runs_per_day: row.max_runs_per_day,
         max_iterations: row.max_iterations,
+        can_create_issues: row.can_create_issues,
+        max_issues_per_run: row.max_issues_per_run,
         egress_allow,
         egress_allow_default,
         repositories,
@@ -252,6 +264,8 @@ pub async fn put_agent_profile(
             timeout_secs: body.timeout_secs,
             max_runs_per_day: body.max_runs_per_day,
             max_iterations: body.max_iterations,
+            can_create_issues: body.can_create_issues,
+            max_issues_per_run: body.max_issues_per_run,
             egress_allow: body.egress_allow,
             repository_ids,
         },
@@ -281,6 +295,8 @@ pub async fn put_agent_profile(
             "timeout_secs": saved.profile.timeout_secs,
             "max_runs_per_day": saved.profile.max_runs_per_day,
             "max_iterations": saved.profile.max_iterations,
+            "can_create_issues": saved.profile.can_create_issues,
+            "max_issues_per_run": saved.profile.max_issues_per_run,
             "egress_allow": saved.egress_allow(),
         })),
     )

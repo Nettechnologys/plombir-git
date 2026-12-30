@@ -64,6 +64,9 @@ pub async fn secrets_for_attempt(
     let Some((attempt, run)) = agent_run_ops::find_attempt_and_run(db, attempt_id).await? else {
         return Err(crate::error::conflict("this agent run has ended"));
     };
+    if run.active != Some(true) || attempt.finished_at.is_some() {
+        return Err(crate::error::conflict("this agent run has ended"));
+    }
 
     let mut secrets = Vec::new();
 

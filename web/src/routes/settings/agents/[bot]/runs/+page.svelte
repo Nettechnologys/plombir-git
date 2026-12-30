@@ -140,6 +140,15 @@
                     <span class="agent-run-question">{t('agent_runs.question_deleted')}</span>
                   {/if}
                 {/if}
+                {#if run.created_issues?.length && run.repository}
+                  <div class="agent-run-created-issues">
+                    {#each run.created_issues as created (created.number)}
+                      <a class="agent-run-created-issue" href={`/${run.repository}/issues/${created.number}`}>
+                        {t('agent_runs.issue', { number: created.number })}
+                      </a>
+                    {/each}
+                  </div>
+                {/if}
                 {#if run.failure_reason && run.status !== 'succeeded'}
                   <div class="agent-run-reason">{run.failure_reason}</div>
                 {/if}
@@ -200,5 +209,6 @@
   .agent-run-status.status-failed,
   .agent-run-status.status-timed_out { color: var(--danger-text); }
   .agent-run-reason { color: var(--danger-text); }
+  .agent-run-created-issues { display: flex; flex-wrap: wrap; gap: 6px; }
   .agent-run-duration { white-space: nowrap; }
 </style>

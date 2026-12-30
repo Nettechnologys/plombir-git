@@ -13,6 +13,13 @@ export interface AgentRunQuestion {
   waiting: boolean;
 }
 
+/** An issue created by an agent run. */
+export interface AgentRunCreatedIssue {
+  number: number;
+  /** The page of that issue, on a server that knows its external URL. */
+  url: string | null;
+}
+
 /** One agent run, as an issue page or the bot's owner reads it. */
 export interface AgentRun {
   id: number;
@@ -33,6 +40,8 @@ export interface AgentRun {
   failure_reason: string | null;
   /** What the run asked, if that is how it ended. */
   question: AgentRunQuestion | null;
+  /** Issues this run created, oldest first. */
+  created_issues: AgentRunCreatedIssue[];
   triggered_by: string | null;
   created_at: string;
   finished_at: string | null;

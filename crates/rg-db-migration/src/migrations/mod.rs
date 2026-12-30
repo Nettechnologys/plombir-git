@@ -225,6 +225,7 @@ pub mod m20261228_000072_oci_upload_account;
 pub mod m20261228_000073_agent_run_questions;
 pub mod m20261228_000075_pull_request_labels;
 pub mod m20261229_000074_ci_cache_scope_and_key;
+pub mod m20261229_000077_agent_create_issues;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -651,6 +652,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000073_agent_run_questions::Migration),
             Box::new(m20261229_000074_ci_cache_scope_and_key::Migration),
             Box::new(m20261228_000075_pull_request_labels::Migration),
+            Box::new(m20261229_000077_agent_create_issues::Migration),
         ]
     }
 }

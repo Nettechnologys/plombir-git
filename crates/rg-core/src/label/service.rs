@@ -329,6 +329,49 @@ pub async fn resolve_and_lock_label_ids_not_found(
         .await
 }
 
+/// Same locked ascending-`id` resolution as
+/// [`resolve_and_lock_label_ids_not_found`], answering `InvalidRequest` (`400`)
+/// when any requested name is absent or changed concurrently — matching the
+/// issue endpoints' `resolve_label_ids` contract.
+pub(crate) async fn resolve_and_lock_label_ids(
+    txn: &DatabaseTransaction,
+    repo_id: i64,
+    names: &[String],
+) -> Result<Vec<i64>> {
+    resolve_and_lock_label_ids_inner(
+        txn,
+        repo_id,
+        names,
+        |_| std::future::ready(()),
+        Some(|name: &str| {
+            crate::error::invalid_request(format!(
+                "unknown label: {}",
+                name.chars().take(64).collect::<String>()
+            ))
+        }),
+    )
+    .await
+}
+
+/// Locked ascending-`id` resolution for issue-template labels: skips any name
+/// that no longer exists (or was renamed/deleted concurrently) instead of
+/// failing the reporter's issue creation, while still holding the remaining
+/// label rows until `txn` commits.
+pub(crate) async fn resolve_and_lock_known_label_ids(
+    txn: &DatabaseTransaction,
+    repo_id: i64,
+    names: &[String],
+) -> Result<Vec<i64>> {
+    resolve_and_lock_label_ids_inner(
+        txn,
+        repo_id,
+        names,
+        |_| std::future::ready(()),
+        None::<fn(&str) -> anyhow::Error>,
+    )
+    .await
+}
+
 /// Testable seam between candidate lookup and ascending-id row locking in
 /// [`resolve_and_lock_label_ids_not_found`].
 pub(crate) async fn resolve_and_lock_label_ids_not_found_gated<'a, F, Fut>(
@@ -341,6 +384,28 @@ where
     F: FnOnce(&'a DatabaseTransaction) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
+    resolve_and_lock_label_ids_inner(
+        txn,
+        repo_id,
+        names,
+        after_candidate_read,
+        Some(|_name: &str| crate::error::not_found("label")),
+    )
+    .await
+}
+
+async fn resolve_and_lock_label_ids_inner<'a, F, Fut, M>(
+    txn: &'a DatabaseTransaction,
+    repo_id: i64,
+    names: &[String],
+    after_candidate_read: F,
+    missing_error: Option<M>,
+) -> Result<Vec<i64>>
+where
+    F: FnOnce(&'a DatabaseTransaction) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+    M: Fn(&str) -> anyhow::Error,
+{
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -350,7 +415,10 @@ where
     let mut seen_ids: Vec<i64> = Vec::with_capacity(names.len());
     for name in names {
         let Some(label) = all_labels.iter().find(|l| &l.name == name) else {
-            return Err(crate::error::not_found("label"));
+            if let Some(ref make_err) = missing_error {
+                return Err(make_err(name));
+            }
+            continue;
         };
         if !seen_ids.contains(&label.id) {
             seen_ids.push(label.id);
@@ -367,11 +435,25 @@ where
     lock_order.sort_unstable();
     let mut locked: HashMap<i64, Label> = HashMap::with_capacity(lock_order.len());
     for id in lock_order {
-        let row = label_ops::lock_by_id_for_update(txn, id)
-            .await?
-            .ok_or_else(|| crate::error::not_found("label"))?;
+        let Some(row) = label_ops::lock_by_id_for_update(txn, id).await? else {
+            if let Some(ref make_err) = missing_error {
+                let name = requested
+                    .iter()
+                    .find(|(req_id, _)| *req_id == id)
+                    .map_or("", |(_, name)| *name);
+                return Err(make_err(name));
+            }
+            continue;
+        };
         if row.repo_id != repo_id {
-            return Err(crate::error::not_found("label"));
+            if let Some(ref make_err) = missing_error {
+                let name = requested
+                    .iter()
+                    .find(|(req_id, _)| *req_id == id)
+                    .map_or("", |(_, name)| *name);
+                return Err(make_err(name));
+            }
+            continue;
         }
         locked.insert(id, row);
     }
@@ -380,11 +462,17 @@ where
     // the caller's first-seen order.
     let mut ordered_ids = Vec::with_capacity(requested.len());
     for (id, expected_name) in requested {
-        let row = locked
-            .get(&id)
-            .ok_or_else(|| crate::error::not_found("label"))?;
+        let Some(row) = locked.get(&id) else {
+            if let Some(ref make_err) = missing_error {
+                return Err(make_err(expected_name));
+            }
+            continue;
+        };
         if row.repo_id != repo_id || row.name != expected_name {
-            return Err(crate::error::not_found("label"));
+            if let Some(ref make_err) = missing_error {
+                return Err(make_err(expected_name));
+            }
+            continue;
         }
         ordered_ids.push(id);
     }

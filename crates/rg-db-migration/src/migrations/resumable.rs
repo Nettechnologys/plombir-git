@@ -22,7 +22,9 @@
 //! Compared are a column's type, nullability, default and — where the caller
 //! asks for one — its reference and `ON DELETE` action, and an index's columns,
 //! their order, direction and prefix lengths, its uniqueness, method and
-//! predicate. Three things are not, because there the catalogue can differ on a
+//! predicate. A key the database counts up has a spelling of its own in each of
+//! them, so compared are its type, that it is the primary key and that something
+//! counts it. Three things are not, because there the catalogue can differ on a
 //! database nobody touched:
 //!
 //! * a MySQL column's character set and collation: they are inherited from the
@@ -30,6 +32,13 @@
 //! * MySQL's display width of an integer, which 8.0.19 stopped reporting;
 //! * SQLite's spelling of a type: `BIGINT` and `integer` are one type there, so
 //!   the affinity is compared.
+//!
+//! # A name can be taken from another table
+//!
+//! PostgreSQL and SQLite have one set of index names for all tables, MySQL one of
+//! foreign keys. A name taken there fails the statement that needs it, which on
+//! MySQL is after the ones before it were committed. So a look for a table or an
+//! index that finds none also asks whether its names are free.
 //!
 //! # Two shapes that look resumable and are not
 //!
@@ -54,7 +63,7 @@ pub(super) async fn create_table_if_absent(
 
 /// Whether the database already has `table`: one of that name with every column
 /// of it, as defined here and with its reference. Anything else of that name is
-/// an error.
+/// an error, and so is a foreign key of its own that another table has the name of.
 pub(super) async fn has_this_table(
     manager: &SchemaManager<'_>,
     table: &TableCreateStatement,
@@ -64,14 +73,13 @@ pub(super) async fn has_this_table(
     };
     let name = name.to_string();
     if !manager.has_table(&name).await? {
+        foreign_key_names_are_free(manager, table).await?;
         return Ok(false);
     }
     for column in table.get_columns() {
         let column_name = column.get_column_name();
-        // Every database has a way of its own to write a number it counts up.
-        let counted = column.get_column_spec().auto_increment;
-        let found = if counted {
-            manager.has_column(&name, &column_name).await?
+        let found = if column.get_column_spec().auto_increment {
+            has_counted_key(manager, &name, column).await?
         } else {
             let reference = reference_in(table, &column_name);
             has_column_with(manager, &name, column, reference.as_deref()).await?
@@ -85,6 +93,146 @@ pub(super) async fn has_this_table(
         }
     }
     Ok(true)
+}
+
+/// Whether `table` has `column` as a primary key the database counts up, of the
+/// type given here. Any other column of that name is an error: the server never says
+/// what the next `id` is.
+async fn has_counted_key(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    column: &ColumnDef,
+) -> Result<bool, DbErr> {
+    let backend = manager.get_database_backend();
+    let name = column.get_column_name();
+    let query = match backend {
+        // Counted is the rowid under another name, and only that primary key has no
+        // index: one of `BIGINT`, of two columns or `WITHOUT ROWID` does.
+        DatabaseBackend::Sqlite => format!(
+            "SELECT type, CASE WHEN pk = 0 THEN 'no' ELSE 'yes' END, \
+                    CASE WHEN pk = 0 OR EXISTS (SELECT 1 FROM pragma_index_list('{table}') \
+                                                WHERE origin = 'pk') THEN 'no' ELSE 'yes' END \
+             FROM pragma_table_info('{table}') WHERE name = '{name}'"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "SELECT format_type(a.atttypid, a.atttypmod), \
+                    CASE WHEN EXISTS (SELECT 1 FROM pg_index i \
+                                      WHERE i.indrelid = a.attrelid AND i.indisprimary \
+                                        AND i.indnatts = 1 AND i.indkey[0] = a.attnum) \
+                         THEN 'yes' ELSE 'no' END, \
+                    CASE WHEN a.attidentity IN ('a', 'd') \
+                           OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' \
+                         THEN 'yes' ELSE 'no' END \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE n.nspname = current_schema() AND c.relname = '{table}' \
+               AND a.attname = '{name}' AND NOT a.attisdropped"
+        ),
+        DatabaseBackend::MySql => format!(
+            "SELECT c.COLUMN_TYPE, \
+                    IF(c.COLUMN_KEY = 'PRI' \
+                       AND (SELECT COUNT(*) FROM information_schema.STATISTICS s \
+                            WHERE s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = '{table}' \
+                              AND s.INDEX_NAME = 'PRIMARY') = 1, 'yes', 'no'), \
+                    IF(c.EXTRA LIKE '%auto_increment%', 'yes', 'no') \
+             FROM information_schema.COLUMNS c \
+             WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = '{table}' \
+               AND c.COLUMN_NAME = '{name}'"
+        ),
+        _ => unreachable!("no other database is supported"),
+    };
+    let Some(row) = read(manager, query).await?.into_iter().next() else {
+        return Ok(false);
+    };
+    let is = |index| Ok::<_, DbErr>(text(&row, index)?.as_deref() == Some("yes"));
+    let key = |data_type: &str, primary: bool, counted: bool| {
+        format!(
+            "{}{}{}",
+            same_type(backend, data_type),
+            if primary { " PRIMARY KEY" } else { "" },
+            if counted { " AUTO_INCREMENT" } else { "" },
+        )
+    };
+    let found = key(&text(&row, 0)?.unwrap_or_default(), is(1)?, is(2)?);
+    let wanted = key(&written_type(backend, column), true, true);
+    if found == wanted {
+        return Ok(true);
+    }
+    Err(taken(
+        &format!("column `{name}` of `{table}`"),
+        &found,
+        &wanted,
+    ))
+}
+
+/// Refuse to go on when another table has a foreign key under the name of one of
+/// `table`'s, which does not exist yet. Only MySQL has one set of these names for the
+/// whole database.
+async fn foreign_key_names_are_free(
+    manager: &SchemaManager<'_>,
+    table: &TableCreateStatement,
+) -> Result<(), DbErr> {
+    if manager.get_database_backend() != DatabaseBackend::MySql {
+        return Ok(());
+    }
+    for key in table.get_foreign_key_create_stmts() {
+        let Some(name) = key.get_foreign_key().get_name() else {
+            continue;
+        };
+        let query = format!(
+            "SELECT TABLE_NAME FROM information_schema.TABLE_CONSTRAINTS \
+             WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY' \
+               AND CONSTRAINT_NAME = '{name}'"
+        );
+        if let Some(row) = read(manager, query).await?.first() {
+            let owner = text(row, 0)?.unwrap_or_default();
+            return Err(taken(
+                &format!("foreign key `{name}`"),
+                &format!("a key of `{owner}`"),
+                "a key of a table it creates",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to go on when something else has the name of an index that `table` does not
+/// have: PostgreSQL and SQLite have one set of these names for all tables. MySQL has
+/// one for each.
+async fn index_name_is_free(
+    manager: &SchemaManager<'_>,
+    table: &str,
+    name: &str,
+) -> Result<(), DbErr> {
+    let query = match manager.get_database_backend() {
+        DatabaseBackend::MySql => return Ok(()),
+        DatabaseBackend::Sqlite => format!(
+            "SELECT CASE type WHEN 'index' THEN 'an index on `' || tbl_name || '`' \
+                              ELSE 'a ' || type END \
+             FROM sqlite_master WHERE type IN ('index', 'table') \
+               AND name = '{name}' COLLATE NOCASE"
+        ),
+        DatabaseBackend::Postgres => format!(
+            "SELECT CASE WHEN t.relname IS NULL THEN 'something that is no index' \
+                         ELSE 'an index on `' || t.relname::text || '`' END \
+             FROM pg_class x \
+             JOIN pg_namespace n ON n.oid = x.relnamespace \
+             LEFT JOIN pg_index i ON i.indexrelid = x.oid \
+             LEFT JOIN pg_class t ON t.oid = i.indrelid \
+             WHERE n.nspname = current_schema() AND x.relname = '{name}'"
+        ),
+        _ => unreachable!("no other database is supported"),
+    };
+    match read(manager, query).await?.first() {
+        Some(row) => Err(taken(
+            &format!("name `{name}`"),
+            &text(row, 0)?.unwrap_or_default(),
+            &format!("an index on `{table}`"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What `table` makes `column` reference, in the words of [`references_of`].
@@ -130,7 +278,8 @@ where
 }
 
 /// Whether `table` already has `index` under `name`, as defined here. An index
-/// of that name with another definition is an error.
+/// of that name with another definition is an error, and so is one on another table
+/// where the database would not let both be.
 ///
 /// A migration of several tables asks for all of them before it changes the
 /// first: MySQL would keep the changes made before a refusal.
@@ -141,6 +290,7 @@ pub(super) async fn has_this_index(
     index: &IndexCreateStatement,
 ) -> Result<bool, DbErr> {
     let Some(found) = index_definition(manager, table, name).await? else {
+        index_name_is_free(manager, table, name).await?;
         return Ok(false);
     };
     let index = index.clone().name(name).table(Alias::new(table)).to_owned();
@@ -247,7 +397,8 @@ fn shape(data_type: &str, required: bool, default: Option<String>) -> String {
     shape
 }
 
-fn wanted_column_shape(backend: DatabaseBackend, column: &ColumnDef) -> String {
+/// The type `column` is written with.
+fn written_type(backend: DatabaseBackend, column: &ColumnDef) -> String {
     let mut data_type = String::new();
     if let Some(column_type) = column.get_column_type() {
         match backend {
@@ -263,6 +414,11 @@ fn wanted_column_shape(backend: DatabaseBackend, column: &ColumnDef) -> String {
             _ => unreachable!("no other database is supported"),
         };
     }
+    data_type
+}
+
+fn wanted_column_shape(backend: DatabaseBackend, column: &ColumnDef) -> String {
+    let data_type = written_type(backend, column);
     let spec = column.get_column_spec();
     let required = spec.nullable == Some(false);
     let default = spec.default.as_ref().and_then(|value| {

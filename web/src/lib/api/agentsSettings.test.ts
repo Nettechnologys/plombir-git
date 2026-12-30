@@ -71,6 +71,8 @@ const storedProfile = (overrides: Record<string, unknown> = {}) => ({
 	timeout_secs: 1800,
 	max_runs_per_day: 20,
 	max_iterations: 5,
+	can_create_issues: false,
+	max_issues_per_run: 10,
 	egress_allow: [],
 	egress_allow_default: ['git.example.test', 'api.anthropic.com', 'registry.npmjs.org'],
 	repositories: ['alice/app'],
@@ -242,6 +244,8 @@ describe('agent profile', () => {
 			timeout_secs: 1800,
 			max_runs_per_day: 20,
 			max_iterations: 5,
+			can_create_issues: false,
+			max_issues_per_run: 10,
 			egress_allow: ['api.example.test', '*.pkg.example.test:8443'],
 			repositories: ['alice/app', 'alice/docs'],
 		});
@@ -249,6 +253,32 @@ describe('agent profile', () => {
 		// What every run reaches anyway is shown beside the field.
 		expect(element(rendered!.container, '.egress-default').textContent).toContain('registry.npmjs.org');
 		expect(field('Model API key').getAttribute('placeholder')).toContain('A key is stored');
+	});
+
+	it('lets the owner enable issue creation and set its per-run limit', async () => {
+		bots.getAgentProfile.mockResolvedValue(storedProfile());
+		bots.saveAgentProfile.mockResolvedValue(
+			storedProfile({ can_create_issues: true, max_issues_per_run: 7 }),
+		);
+		await openProfile();
+
+		const allow = field('Allow creating issues in its repository') as HTMLInputElement;
+		const limit = field('Issues created per run') as HTMLInputElement;
+		expect(allow.checked).toBe(false);
+		expect(limit.disabled).toBe(true);
+
+		await check(allow, true);
+		expect(limit.disabled).toBe(false);
+		await input(limit, '7');
+		await submit(profileForm());
+
+		expect(bots.saveAgentProfile).toHaveBeenCalledWith(
+			'alice-agent',
+			expect.objectContaining({
+				can_create_issues: true,
+				max_issues_per_run: 7,
+			}),
+		);
 	});
 
 	it('keeps the stored key when the field is left empty and removes it only when asked', async () => {

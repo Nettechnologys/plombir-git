@@ -760,6 +760,7 @@ pub(crate) fn stamp_security(
             crate::api::agent_profiles::AgentProfileResponse,
             crate::api::agent_runs::AgentRunResponse,
             crate::api::agent_runs::AgentRunQuestion,
+            crate::api::agent_runs::AgentRunCreatedIssue,
             crate::api::agent_runs::AskQuestionRequest,
             crate::api::bots::CreateBotRequest,
             crate::api::bots::CreateBotTokenRequest,

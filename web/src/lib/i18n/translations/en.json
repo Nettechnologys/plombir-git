@@ -2296,6 +2296,8 @@
       "timeout_minutes": "Longest run, minutes",
       "max_runs_per_day": "Runs per day",
       "max_iterations": "Review rounds per pull request, and answers per issue",
+      "can_create_issues": "Allow creating issues in its repository",
+      "max_issues_per_run": "Issues created per run",
       "saving": "Saving…",
       "saved": "Agent profile saved",
       "save_failed": "Failed to save the agent profile",

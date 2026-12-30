@@ -6,6 +6,7 @@ pub mod agent_profile;
 pub mod agent_profile_repository;
 pub mod agent_run;
 pub mod agent_run_attempt;
+pub mod agent_run_created_issue;
 pub mod agent_run_question;
 pub mod agent_run_quota;
 pub mod artifact;

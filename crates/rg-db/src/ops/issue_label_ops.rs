@@ -76,6 +76,28 @@ pub async fn get_label_ids(db: &DatabaseConnection, issue_id: i64) -> Result<Vec
     Ok(labels.into_iter().map(|l| l.label_id).collect())
 }
 
+/// Read the current committed label IDs for an issue under an exclusive lock
+/// (`SELECT … FOR UPDATE` on PostgreSQL/MySQL/MariaDB).
+///
+/// Under InnoDB `REPEATABLE READ`, a plain `SELECT` reads from the snapshot
+/// established at the transaction's first plain read — which can precede
+/// acquiring the issue row lock when `can_write_repo_in` ran first. Locking
+/// `issue_labels` rows by the indexed `issue_id` leading key forces a current
+/// read after the issue row is held.
+pub async fn get_label_ids_for_update(
+    txn: &DatabaseTransaction,
+    issue_id: i64,
+) -> Result<Vec<i64>> {
+    let labels = IssueLabelEntity::find()
+        .filter(issue_label::Column::IssueId.eq(issue_id))
+        .order_by_asc(issue_label::Column::Id)
+        .lock_exclusive()
+        .all(txn)
+        .await
+        .context("db: lock issue label ids")?;
+    Ok(labels.into_iter().map(|l| l.label_id).collect())
+}
+
 /// Load the canonical label names for a batch of issues.
 ///
 /// The names come from `labels`, through `issue_labels`; the removed

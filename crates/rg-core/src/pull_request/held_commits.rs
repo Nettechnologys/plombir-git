@@ -1120,8 +1120,48 @@ async fn readable_source(
 /// How often a pull request that others move as well is looked at again.
 const FOLLOW_ATTEMPTS: usize = 4;
 
-/// Bring a pull request that was opened again to the tip of its branch, and return
-/// it if this call moved it. The hooks of a push look for the open ones only.
+/// Outcome of reconciling a reopened pull request with the tip of its head branch.
+pub(super) enum FollowOpened {
+    /// This call itself moved the pull request row to a new tip commit.
+    Moved(pull_request_ops::HeadMove),
+    /// The pull request is already open at its verified readable branch tip
+    /// (for example, a delayed push hook advanced it immediately after reopen
+    /// committed). Callers should hand this verified head to `reopened` CI
+    /// without emitting a duplicate `synchronize` webhook.
+    AlreadyAtTip { head_sha: String },
+    /// The pull request is no longer open, its head source is unreadable, or
+    /// its head branch no longer exists.
+    Unavailable,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_FOLLOW_OPENED_MOVE_HOOK: crate::repo::service::AfterWriteCheckHook;
+}
+
+#[cfg(test)]
+pub(super) async fn with_after_follow_opened_move_hook<F, T>(
+    hook: crate::repo::service::AfterWriteCheckHook,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    AFTER_FOLLOW_OPENED_MOVE_HOOK.scope(hook, fut).await
+}
+
+#[cfg(test)]
+async fn run_after_follow_opened_move_hook() {
+    let hook = AFTER_FOLLOW_OPENED_MOVE_HOOK
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+/// Bring a pull request that was opened again to the tip of its branch.
+/// The hooks of a push look for the open ones only.
 ///
 /// To be called once the row says `open`: a push after the look at the branch finds
 /// it like that. It stays at the head it has where [`lagging_heads`] would leave
@@ -1130,26 +1170,26 @@ pub(super) async fn follow_opened(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr_id: i64,
-) -> Result<Option<PullRequest>> {
+) -> Result<FollowOpened> {
     for _ in 0..FOLLOW_ATTEMPTS {
         let Some(pr) = pull_request_ops::find_by_id(db, pr_id)
             .await?
             .filter(|pr| pr.state == "open")
         else {
-            return Ok(None);
+            return Ok(FollowOpened::Unavailable);
         };
         let repository = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id)
             .await?
             .context("the pull request's repository is gone")?;
         let Some(source) = readable_source(db, repo_root, &repository, &pr).await? else {
-            return Ok(None);
+            return Ok(FollowOpened::Unavailable);
         };
-        let Some(tip) = branch_tip(source.path(), &pr.head_branch)
-            .await?
-            .filter(|tip| pr.head_sha.as_deref() != Some(tip.as_str()))
-        else {
-            return Ok(None);
+        let Some(tip) = branch_tip(source.path(), &pr.head_branch).await? else {
+            return Ok(FollowOpened::Unavailable);
         };
+        if pr.head_sha.as_deref() == Some(tip.as_str()) {
+            return Ok(FollowOpened::AlreadyAtTip { head_sha: tip });
+        }
         follow_with(db, repo_root, &pr, &tip).await?;
         let cause = super::service::recorded_head_move(
             db,
@@ -1161,8 +1201,10 @@ pub(super) async fn follow_opened(
         )
         .await;
         let consent = super::fork_source::HeadConsent::of(cause, repo_root);
-        if super::fork_source::move_head(db, &pr, Some(&tip), consent).await? {
-            return pull_request_ops::find_by_id(db, pr_id).await;
+        if let Some(moved) = super::fork_source::move_head(db, &pr, Some(&tip), consent).await? {
+            #[cfg(test)]
+            run_after_follow_opened_move_hook().await;
+            return Ok(FollowOpened::Moved(moved));
         }
     }
     anyhow::bail!("others kept moving the pull request")

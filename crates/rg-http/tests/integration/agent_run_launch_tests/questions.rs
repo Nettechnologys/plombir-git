@@ -204,11 +204,17 @@ async fn assignment_uses_the_timeout_at_reservation() {
 async fn assignment_rechecks_access_and_daily_limit_before_reserving() {
     use sea_orm::ConnectionTrait as _;
     for create in [true, false] {
-        for change in [
-            "UPDATE repo_collaborators SET permission='read' WHERE user_id=WRITER",
-            "UPDATE repo_collaborators SET permission='read' WHERE user_id=BOT",
-            "DELETE FROM agent_profile_repositories",
-            "UPDATE agent_profiles SET max_runs_per_day=1",
+        for (change, writer_revoked) in [
+            (
+                "UPDATE repo_collaborators SET permission='read' WHERE user_id=WRITER",
+                true,
+            ),
+            (
+                "UPDATE repo_collaborators SET permission='read' WHERE user_id=BOT",
+                false,
+            ),
+            ("DELETE FROM agent_profile_repositories", false),
+            ("UPDATE agent_profiles SET max_runs_per_day=1", false),
         ] {
             let f = fixture().await;
             let (_, writer) = f.collaborator("dave", "write").await;
@@ -223,7 +229,52 @@ async fn assignment_rechecks_access_and_daily_limit_before_reserving() {
             ))
             .await
             .unwrap();
-            assign(&f, create, writer).await;
+            if writer_revoked {
+                // Since card_35abacde86c4, revoking the assigner's write access
+                // before the write transaction commits refuses the whole issue
+                // create/update with Forbidden rather than persisting the
+                // assignment without a run.
+                let err = if create {
+                    rg_core::issue::service::create_issue(
+                        &f.state.db_pools(),
+                        f.repo_id,
+                        writer,
+                        "New task".into(),
+                        None,
+                        None,
+                        None,
+                        Some(f.bot.id),
+                        Some(&f.state.agent_run_launcher()),
+                    )
+                    .await
+                    .expect_err("revoked writer must not create assigned issue")
+                } else {
+                    rg_core::issue::service::update_issue(
+                        &f.state.db_pools(),
+                        f.repo_id,
+                        1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Some(f.bot.id)),
+                        None,
+                        Some(writer),
+                        Some(&f.state.agent_run_launcher()),
+                    )
+                    .await
+                    .expect_err("revoked writer must not assign bot to issue")
+                };
+                assert!(
+                    err.downcast_ref::<rg_core::error::Forbidden>().is_some(),
+                    "expected Forbidden (403) for {create} {change}, got {err:#}"
+                );
+                if !create {
+                    assert_eq!(f.issue_model("app", 1).await.assignee_id, None);
+                }
+            } else {
+                assign(&f, create, writer).await;
+            }
             assert_eq!(f.runs_here().await.len(), 1, "{create} {change}");
             assert!(f.ci.take().is_empty());
         }

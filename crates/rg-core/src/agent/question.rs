@@ -651,6 +651,10 @@ async fn try_after_issue_comment(
         .context("db: find the agent run that asked")?
         .context("the agent run that asked is gone")?;
     let earlier = goes_on_from(read, &asked).await?;
+    let create_issues_limit = saved
+        .as_ref()
+        .filter(|s| s.profile.can_create_issues)
+        .map(|s| s.profile.max_issues_per_run);
     let planned = run::plan_on_issue(
         read,
         launcher,
@@ -667,6 +671,7 @@ async fn try_after_issue_comment(
                 earlier: &earlier,
                 iteration: waiting.iteration,
             }),
+            create_issues_limit,
         },
     )
     .await?;
