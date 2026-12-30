@@ -6,6 +6,11 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-29
+
+The code of v0.5.2 with a build that fits its machine. Coming from v0.5.1, twelve
+migrations run on the first start; see the [v0.5.3 notes](docs/releases/v0.5.3.md).
+
 ### Fixed
 
 - The release builds for arm64 again. The files of v0.5.2 were never published,
@@ -18,7 +23,8 @@ This project records user-facing changes here. The format follows
 CI follows GitHub Actions much more closely in artifacts, caches, events and filters,
 an agent can ask a question on its issue, and a pipeline in which nothing ran is no
 longer green. Twelve migrations run on the first start, so a rollback is a restore from
-backup; see the [v0.5.2 notes](docs/releases/v0.5.2.md).
+backup; see the [v0.5.3 notes](docs/releases/v0.5.3.md). The files of this version were
+never published; install v0.5.3.
 
 ### Added
 
@@ -2924,7 +2930,8 @@ See the [v0.1.1 release notes](docs/releases/v0.1.1.md) for upgrade and
 rollback guidance. Publication of a release does not establish that a registry
 package is publicly accessible.
 
-[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.0

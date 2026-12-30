@@ -19,7 +19,7 @@ resolver = "2"
 # the license lives in one place instead of being repeated (or, worse,
 # drifting) per crate.
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 license = "AGPL-3.0-or-later"
 # Minimum Supported Rust Version. Floored by the toughest dependency in the
 # lockfile — SeaORM 2.0 and SQLx 0.9 declare 1.94 (SQLx 0.8 cannot take a SQLite
