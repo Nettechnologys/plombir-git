@@ -4,7 +4,7 @@
 //! through this module so the bot's model key — both the value the container
 //! was launched with (`pipeline_jobs.mask_secrets_encrypted`) and the bot
 //! profile's current `model_key_encrypted` — as well as the attempt's run token
-//! are masked with the exact same [`LogMask`](crate::auth::log_mask::LogMask)
+//! are masked with the exact same [`LogMask`]
 //! used for job logs.
 //!
 //! Failure is closed: if either encrypted column cannot be read or decrypted,
