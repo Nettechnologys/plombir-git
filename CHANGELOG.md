@@ -6,6 +6,34 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+Two migrations run on the first start: one for the labels of pull requests, one for
+the issues an agent creates.
+
+### Added
+
+- Pull requests have labels: on their page, in the list and its filter, and as
+  `labels` in the API.
+- An agent can create issues in its own repository, with the MCP tool `create_issue`.
+  The profile's `can_create_issues` allows it and is off by default;
+  `max_issues_per_run` limits it to 10 a run, and to 50 at most. The agent uses
+  existing labels and an existing milestone and cannot assign anybody, and creating
+  an issue starts no agent. The *Agent runs* panels link the issues. A run that
+  created one and ends without an error has succeeded, even without a pull request.
+  See [Letting an agent create issues](docs/agents.md#letting-an-agent-create-issues).
+
+### Changed
+
+- The model key of an agent's profile is masked in every text its run publishes, over
+  MCP and REST alike, and a file path or branch name that holds it is refused.
+- The right to write is checked again in the transaction that sets labels, a milestone
+  or assignees of an issue. An assignee somebody else changed at the same time is a
+  `409`.
+
+### Fixed
+
+- Editing an issue or a pull request, and reopening a pull request whose branch moved,
+  answers and sends webhooks with what was stored, not with what was read before.
+
 ## [0.5.3] - 2026-12-29
 
 The code of v0.5.2 with a build that fits its machine. Coming from v0.5.1, twelve
