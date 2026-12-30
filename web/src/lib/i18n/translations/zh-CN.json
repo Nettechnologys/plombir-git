@@ -2741,6 +2741,8 @@
       "mfa_enabled": "双重验证已启用",
       "mfa_replaced": "第二验证因素已更换",
       "mfa_disabled": "双重验证已停用",
+      "account_locked": "账户已暂时锁定",
+      "backup_code_used": "恢复代码已使用",
       "backup_codes_regenerated": "恢复代码已重新生成",
       "password_changed": "密码已更改",
       "password_reset": "密码已重置",

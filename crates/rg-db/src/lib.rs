@@ -709,13 +709,9 @@ async fn connect_mysql(
     use sea_orm::sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
     use sea_orm::SqlxMySqlConnector;
 
-    let mut conn_opts = MySqlConnectOptions::from_str(db_url)
+    let conn_opts = MySqlConnectOptions::from_str(db_url)
         .with_context(|| format!("invalid mysql url: {}", redact_database_url(db_url)))?;
-    if conn_opts.get_collation().is_none() {
-        // Every server knows it. The default of the server is another one on MySQL
-        // than on MariaDB, and changes between their versions.
-        conn_opts = conn_opts.collation("utf8mb4_unicode_ci");
-    }
+    let conn_opts = with_sqlx_08_collation(conn_opts);
     let pool = MySqlPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(1)
@@ -732,6 +728,23 @@ async fn connect_mysql(
         })?;
     tracing::info!("Connected to MySQL");
     Ok(SqlxMySqlConnector::from_sqlx_mysql_pool(pool))
+}
+
+/// Name the session collation SQLx 0.8 chose when the URL names none.
+///
+/// SQLx 0.9 leaves it to the server. Triggers keep the session collation they
+/// were created under, and string literals compare under it, so an install
+/// created now has to behave and dump like an upgraded one. For every other
+/// charset SQLx 0.8 chose what the server chooses by itself.
+fn with_sqlx_08_collation(
+    options: sea_orm::sqlx::mysql::MySqlConnectOptions,
+) -> sea_orm::sqlx::mysql::MySqlConnectOptions {
+    let collation = match (options.get_collation(), options.get_charset()) {
+        (None, "utf8mb4") => "utf8mb4_unicode_ci",
+        (None, "utf8") => "utf8_unicode_ci",
+        _ => return options,
+    };
+    options.collation(collation)
 }
 
 /// Let a transaction write a row that has changed since it read it.
@@ -1059,6 +1072,33 @@ mod tests {
     fn a_handle_with_no_pool_has_no_identity() {
         // Nothing to identify, and no queries to cache the answers of either.
         assert_eq!(instance_id(&DatabaseConnection::default()), None);
+    }
+
+    #[test]
+    fn a_mysql_url_gets_the_collation_sqlx_08_gave_it() {
+        for (query, charset, collation) in [
+            ("", "utf8mb4", Some("utf8mb4_unicode_ci")),
+            ("?ssl-mode=required", "utf8mb4", Some("utf8mb4_unicode_ci")),
+            ("?charset=utf8mb4", "utf8mb4", Some("utf8mb4_unicode_ci")),
+            ("?charset=utf8", "utf8", Some("utf8_unicode_ci")),
+            // Left to the server, whose default is what SQLx 0.8 named.
+            ("?charset=latin1", "latin1", None),
+            // A collation the URL names wins, with or without a charset.
+            ("?collation=utf8mb4_bin", "utf8mb4", Some("utf8mb4_bin")),
+            (
+                "?charset=utf8mb4&collation=utf8mb4_bin",
+                "utf8mb4",
+                Some("utf8mb4_bin"),
+            ),
+        ] {
+            let options = with_sqlx_08_collation(
+                format!("mysql://u:p@db/plombir{query}")
+                    .parse()
+                    .expect("a valid url"),
+            );
+            assert_eq!(options.get_charset(), charset, "{query}");
+            assert_eq!(options.get_collation(), collation, "{query}");
+        }
     }
 
     #[test]

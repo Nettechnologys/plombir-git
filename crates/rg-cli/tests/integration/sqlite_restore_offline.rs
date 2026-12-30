@@ -312,3 +312,402 @@ async fn restore_refuses_a_live_sqlite_pool_without_touching_any_database_file()
         "restored"
     );
 }
+
+#[cfg(unix)]
+const HOLD_SHM_LOCK_PATH: &str = "PLOMBIR_TEST_HOLD_SHM_LOCK_PATH";
+
+#[cfg(unix)]
+const HOLD_SHM_LOCK_READY: &str = "PLOMBIR_TEST_HOLD_SHM_LOCK_READY";
+
+#[cfg(unix)]
+#[test]
+fn hold_shm_lock_child() {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    let Some(path) = std::env::var_os(HOLD_SHM_LOCK_PATH) else {
+        return;
+    };
+    let ready_path = std::env::var_os(HOLD_SHM_LOCK_READY)
+        .expect("ready marker path must be set for lock holder helper");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|error| panic!("open SHM sidecar {path:?}: {error}"));
+    // Zero-initialize so platform-specific fields on libc::flock stay portable.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = 120;
+    lock.l_len = 1;
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) };
+    assert_eq!(
+        rc,
+        0,
+        "acquire POSIX write lock on {path:?}: {}",
+        std::io::Error::last_os_error()
+    );
+    std::fs::write(&ready_path, b"ready")
+        .unwrap_or_else(|error| panic!("write ready marker {ready_path:?}: {error}"));
+
+    // Wait for parent stdin EOF, bounded by a 60s lifetime cap so the helper
+    // can never linger as an orphan even if the parent dies unexpectedly.
+    // Only a clean stdin EOF exits with status 0; poll errors or hitting the
+    // lifetime cap fail loudly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 64];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "SHM lock holder helper hit 60s lifetime cap without stdin EOF"
+        );
+        let timeout_ms = remaining.as_millis().min(1000) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll(STDIN_FILENO) failed in SHM lock holder helper: {error}");
+        }
+        if ready == 0 {
+            continue;
+        }
+        assert!(
+            pfd.revents & (libc::POLLERR | libc::POLLNVAL) == 0,
+            "unexpected poll error revents={:#x} on stdin in SHM lock holder helper",
+            pfd.revents
+        );
+        if pfd.revents & libc::POLLIN != 0 {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    panic!("read(STDIN_FILENO) failed in SHM lock holder helper: {error}")
+                }
+            }
+        } else if pfd.revents & libc::POLLHUP != 0 {
+            break;
+        }
+    }
+    drop(file);
+}
+
+#[cfg(unix)]
+struct HeldShmLock {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    _ready_dir: tempfile::TempDir,
+    reaped: bool,
+}
+
+#[cfg(unix)]
+impl HeldShmLock {
+    fn acquire(shm_path: &Path) -> Self {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let ready_dir = tempfile::tempdir().expect("create private ready-marker directory");
+        let ready_path = ready_dir.path().join("ready");
+        let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", "sqlite_restore_offline::hold_shm_lock_child"])
+            .env(HOLD_SHM_LOCK_PATH, shm_path)
+            .env(HOLD_SHM_LOCK_READY, &ready_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn SHM lock holder helper");
+
+        let stdin = child.stdin.take();
+        let mut guard = Self {
+            child,
+            stdin,
+            _ready_dir: ready_dir,
+            reaped: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if ready_path.exists() {
+                return guard;
+            }
+            match guard.child.try_wait() {
+                Ok(Some(status)) => {
+                    guard.reaped = true;
+                    panic!("SHM lock holder helper exited before acquiring lock: {status}");
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    panic!("timed out waiting for SHM lock holder helper to acquire lock");
+                }
+                Err(error) => {
+                    panic!("failed to inspect SHM lock holder helper: {error}");
+                }
+            }
+        }
+    }
+
+    fn wait_after_eof(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        drop(self.stdin.take());
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.child.try_wait()? {
+                Some(status) => {
+                    self.reaped = true;
+                    return Ok(Some(status));
+                }
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn release(mut self) {
+        let status = self
+            .wait_after_eof(std::time::Duration::from_secs(10))
+            .expect("wait for SHM lock holder helper after EOF")
+            .expect("SHM lock holder helper did not exit within 10s after stdin EOF");
+        assert!(
+            status.success(),
+            "SHM lock holder helper exited with {status}"
+        );
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldShmLock {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        std::mem::drop(self.wait_after_eof(std::time::Duration::from_secs(5)));
+    }
+}
+
+#[cfg(unix)]
+async fn seed_live_database_with_closed_wal(database_path: &Path) -> (PathBuf, PathBuf) {
+    let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
+    let wal_path = PathBuf::from(format!("{}-wal", database_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", database_path.display()));
+
+    let live = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .unwrap();
+    live.execute_unprepared("CREATE TABLE marker (value TEXT NOT NULL)")
+        .await
+        .unwrap();
+    live.execute_unprepared("INSERT INTO marker (value) VALUES ('live')")
+        .await
+        .unwrap();
+    let seeded_wal = bytes(&wal_path);
+    let seeded_shm = bytes(&shm_path);
+    live.close().await.unwrap();
+    let open_lock =
+        std::fs::File::open(format!("{}.open.plombir-git.lock", database_path.display())).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while open_lock.try_lock().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the closed pool still holds its lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    drop(open_lock);
+    std::fs::write(&wal_path, &seeded_wal).unwrap();
+    std::fs::write(&shm_path, &seeded_shm).unwrap();
+    (wal_path, shm_path)
+}
+
+#[cfg(unix)]
+async fn seed_restored_backup(backup_path: &Path) {
+    let backup_url = format!("sqlite://{}?mode=rwc", backup_path.display());
+    let backup = rg_db::connect_with_pool(&backup_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .unwrap();
+    // `restore-db` takes only a database of this project.
+    rg_db::run_migrations(&backup).await.unwrap();
+    backup
+        .execute_unprepared("CREATE TABLE marker (value TEXT NOT NULL)")
+        .await
+        .unwrap();
+    backup
+        .execute_unprepared("INSERT INTO marker (value) VALUES ('restored')")
+        .await
+        .unwrap();
+    backup.close().await.unwrap();
+}
+
+#[cfg(unix)]
+fn restoring_entries_in(dir: &Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .expect("list target directory")
+        .filter_map(|entry| {
+            let name = entry.expect("read directory entry").file_name();
+            name.to_string_lossy()
+                .contains(".restoring-")
+                .then_some(name)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_locked_shm_refuses_without_touching_files(
+    restore_url: &str,
+    real_db: &Path,
+    real_wal: &Path,
+    real_shm: &Path,
+    backup_path: &Path,
+) {
+    let target_dir = real_db.parent().expect("target database parent directory");
+    assert!(
+        restoring_entries_in(target_dir).is_empty(),
+        "unexpected pre-existing .restoring-* files in target directory"
+    );
+
+    let holder = HeldShmLock::acquire(real_shm);
+    let before = [
+        bytes(real_db),
+        bytes(real_wal),
+        bytes(real_shm),
+        bytes(backup_path),
+    ];
+    let refused = run_restore(restore_url, backup_path);
+    let refused_output = command_output(&refused);
+    holder.release();
+
+    assert!(!refused.status.success(), "{refused_output}");
+    assert!(
+        refused_output.contains("active process") && refused_output.contains("-shm"),
+        "{refused_output}"
+    );
+    assert_eq!(bytes(real_db), before[0], "live database changed");
+    assert_eq!(bytes(real_wal), before[1], "active WAL deleted");
+    assert_eq!(bytes(real_shm), before[2], "active SHM deleted");
+    assert_eq!(bytes(backup_path), before[3], "backup input changed");
+    assert!(
+        restoring_entries_in(target_dir).is_empty(),
+        "refused restore left a .restoring-* staged file behind"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_with_force_refuses_an_active_unleased_wal_without_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup_path = dir.path().join("backup.db");
+    let database_path = dir.path().join("plombir-git.db");
+    let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
+
+    seed_restored_backup(&backup_path).await;
+    // Seed the target database, then close Plombir Git's own pool so neither
+    // `.plombir-git.lock` nor `.open.plombir-git.lock` is held. A separate
+    // helper process then holds a WAL write lock on `-shm` (byte 120, len 1),
+    // just as an external SQLite process (sqlite3, a script, an older binary)
+    // would.
+    let (wal_path, shm_path) = seed_live_database_with_closed_wal(&database_path).await;
+    assert_locked_shm_refuses_without_touching_files(
+        &database_url,
+        &database_path,
+        &wal_path,
+        &shm_path,
+        &backup_path,
+    );
+
+    let restored = run_restore(&database_url, &backup_path);
+    let restored_output = command_output(&restored);
+    assert!(restored.status.success(), "{restored_output}");
+    let reopened = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .unwrap();
+    let restored_row = reopened
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT value FROM marker".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored_row.try_get::<String>("", "value").unwrap(),
+        "restored"
+    );
+}
+
+/// On Linux (where directories accept arbitrary non-UTF-8 byte names), prove
+/// end-to-end that a UTF-8 symlink pointing into a non-UTF-8 directory still
+/// inspects the real target's `-shm` sidecar before staging, refuses because
+/// of the active `-shm` lock (not a later SQLite UTF-8 path error), leaves no
+/// `.restoring-*` file behind, and preserves the symlink itself.
+///
+/// Post-unlock restore is not asserted here: `sqlx-sqlite` requires UTF-8
+/// filenames when `open_file_for_inspection` opens the staged copy in that
+/// directory.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn restore_with_force_refuses_an_active_unleased_wal_through_utf8_symlink_to_non_utf8_dir() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backup_path = dir.path().join("backup.db");
+    let seed_db = dir.path().join("seed.db");
+    seed_restored_backup(&backup_path).await;
+    let (seed_wal, seed_shm) = seed_live_database_with_closed_wal(&seed_db).await;
+
+    let non_utf8_dir = dir.path().join(OsStr::from_bytes(b"non-utf8-\xff"));
+    std::fs::create_dir(&non_utf8_dir).unwrap();
+    let real_db = non_utf8_dir.join("plombir-git.db");
+    let beside = |base: &Path, suffix: &str| -> PathBuf {
+        let mut raw = OsString::from(base.as_os_str());
+        raw.push(suffix);
+        PathBuf::from(raw)
+    };
+    let real_wal = beside(&real_db, "-wal");
+    let real_shm = beside(&real_db, "-shm");
+    std::fs::copy(&seed_db, &real_db).unwrap();
+    std::fs::copy(&seed_wal, &real_wal).unwrap();
+    std::fs::copy(&seed_shm, &real_shm).unwrap();
+
+    let link_db = dir.path().join("link.db");
+    symlink(&real_db, &link_db).unwrap();
+    let link_url = format!("sqlite://{}?mode=rwc", link_db.display());
+
+    assert_locked_shm_refuses_without_touching_files(
+        &link_url,
+        &real_db,
+        &real_wal,
+        &real_shm,
+        &backup_path,
+    );
+    assert!(
+        std::fs::symlink_metadata(&link_db)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "restore replaced the symlink instead of its target"
+    );
+    assert_eq!(
+        std::fs::read_link(&link_db).unwrap(),
+        real_db,
+        "symlink target changed during restore"
+    );
+}

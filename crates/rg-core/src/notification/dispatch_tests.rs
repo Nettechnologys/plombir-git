@@ -42,8 +42,12 @@ fn config(smtp: bool) -> Config<'static> {
     }
 }
 async fn fixture() -> (DatabaseConnection, user::Model) {
+    fixture_at("sqlite::memory:").await
+}
+
+async fn fixture_at(url: &str) -> (DatabaseConnection, user::Model) {
     let db = rg_db::connect_with_pool(
-        "sqlite::memory:",
+        url,
         rg_db::TEST_CONNECT_TIMEOUT_SECS,
         rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
         rg_db::DEFAULT_MAX_CONNECTIONS,
@@ -261,6 +265,256 @@ async fn ordinary_jobs_are_cancelled_for_changed_recipient_or_preference() {
 }
 
 #[tokio::test]
+async fn deleted_account_still_delivers_the_previous_confirmed_destination_warning() {
+    use rg_db::entities::retired_notification_warning as warning;
+    let url = std::env::var("PLOMBIR_GIT_TEST_NOTIFICATION_DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite::memory:".into());
+    let (db, user) = fixture_at(&url).await;
+    queue::confirm_telegram(&db, user.id, 1).await.unwrap();
+    let mut verified: user::ActiveModel = user.clone().into();
+    verified.email_verified_at = Set(Some(chrono::Utc::now()));
+    verified.update(&db).await.unwrap();
+    settings::save(
+        &db,
+        user.id,
+        &settings::Patch {
+            telegram: Some(settings::TelegramChange::Remove),
+            ..Default::default()
+        },
+        &settings::SaveContext {
+            encryption_secret: KEY,
+            smtp_available: true,
+            metadata: Metadata::default(),
+        },
+        |_, _| Ok(()),
+    )
+    .await
+    .unwrap();
+    enqueue(&db, user.id, Event::NewDevice).await;
+    let email = notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::PreviousDestinationEncrypted.is_not_null())
+        .filter(notification_delivery::Column::Channel.eq("email"))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = queue::claim(&db, email.id).await.unwrap().unwrap();
+    assert!(rg_db::ops::user_ops::delete_by_id(&db, user.id)
+        .await
+        .unwrap());
+    let retained = warning::Entity::find_by_id(email.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.expires_at, email.expires_at);
+    assert_eq!(retained.lease_token, held.lease_token);
+    assert!(retired::claim(&db, email.id).await.unwrap().is_none());
+    // An email worker already accepted by SMTP acknowledges after deletion.
+    queue::finish(&db, &held, "sent", None, None).await.unwrap();
+    assert!(warning::Entity::find_by_id(email.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .is_none());
+
+    let report = crate::auth::rekey::rekey(&db, KEY, "rotated-fixture-key", false)
+        .await
+        .unwrap();
+    for column in [
+        "retired_notification_warnings.destination_encrypted",
+        "retired_notification_warnings.token_encrypted",
+    ] {
+        assert!(report
+            .columns
+            .iter()
+            .any(|c| c.column == column && c.rewritten == 1));
+    }
+    let out = Recorder::default();
+    let rotated = Config {
+        encryption_key: "rotated-fixture-key",
+        ..config(true)
+    };
+    pass(&db, &rotated, &out).await.unwrap();
+    assert!(warning::Entity::find().all(&db).await.unwrap().is_empty());
+    let sent = out.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "telegram:-1001234:Some(42)");
+}
+
+#[tokio::test]
+async fn deletion_after_claim_returns_the_attempt_before_detached_delivery() {
+    use rg_db::entities::retired_notification_warning as warning;
+    let (db, user) = fixture().await;
+    let prior = previous_telegram_warning(&db, user.id).await;
+    let held = queue::claim(&db, prior.id).await.unwrap().unwrap();
+    assert!(rg_db::ops::user_ops::delete_by_id(&db, user.id)
+        .await
+        .unwrap());
+    let out = Recorder::default();
+    assert!(matches!(
+        prepare(&db, &held, &config(false)).await.unwrap(),
+        Prepared::Release
+    ));
+    assert!(settle(&db, held, &config(false), &out).await.unwrap());
+    assert!(out.sent.lock().unwrap().is_empty());
+    let released = warning::Entity::find_by_id(prior.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(released.attempts, prior.attempts);
+    assert!(released.lease_token.is_none());
+    assert!(released.next_attempt_at > chrono::Utc::now());
+    assert_eq!(released.expires_at, prior.expires_at);
+    let mut due: warning::ActiveModel = released.into();
+    due.next_attempt_at = Set(chrono::Utc::now());
+    due.update(&db).await.unwrap();
+    assert_eq!(pass(&db, &config(false), &out).await.unwrap(), 1);
+    assert_eq!(pass(&db, &config(false), &out).await.unwrap(), 0);
+    assert_eq!(out.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_deactivated_account_discards_its_prior_warning() {
+    use rg_db::entities::retired_notification_warning as warning;
+    let (db, user) = fixture().await;
+    let prior = previous_telegram_warning(&db, user.id).await;
+    let mut disabled: user::ActiveModel = user.into();
+    disabled.is_active = Set(false);
+    disabled.update(&db).await.unwrap();
+    assert!(rg_db::ops::user_ops::delete_by_id(&db, prior.user_id)
+        .await
+        .unwrap());
+    assert!(warning::Entity::find_by_id(prior.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .is_none());
+    let out = Recorder::default();
+    assert_eq!(pass(&db, &config(false), &out).await.unwrap(), 0);
+    assert!(out.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn expired_retired_warning_erases_both_encrypted_fields_without_sending() {
+    use rg_db::entities::retired_notification_warning as warning;
+    let (db, user) = fixture().await;
+    queue::confirm_telegram(&db, user.id, 1).await.unwrap();
+    settings::save(
+        &db,
+        user.id,
+        &settings::Patch {
+            telegram: Some(settings::TelegramChange::Remove),
+            ..Default::default()
+        },
+        &settings::SaveContext {
+            encryption_secret: KEY,
+            smtp_available: false,
+            metadata: Metadata::default(),
+        },
+        |_, _| Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(rg_db::ops::user_ops::delete_by_id(&db, user.id)
+        .await
+        .unwrap());
+    let old = warning::Entity::find().one(&db).await.unwrap().unwrap();
+    assert!(!old.destination_encrypted.is_empty() && old.token_encrypted.is_some());
+    let mut expired: warning::ActiveModel = old.into();
+    expired.expires_at = Set(chrono::Utc::now() - chrono::Duration::seconds(1));
+    expired.update(&db).await.unwrap();
+    let out = Recorder::default();
+    pass(&db, &config(true), &out).await.unwrap();
+    assert!(out.sent.lock().unwrap().is_empty());
+    assert!(warning::Entity::find().all(&db).await.unwrap().is_empty());
+}
+
+async fn previous_telegram_warning(
+    db: &DatabaseConnection,
+    user_id: i64,
+) -> notification_delivery::Model {
+    queue::confirm_telegram(db, user_id, 1).await.unwrap();
+    settings::save(
+        db,
+        user_id,
+        &settings::Patch {
+            telegram: Some(settings::TelegramChange::Remove),
+            ..Default::default()
+        },
+        &settings::SaveContext {
+            encryption_secret: KEY,
+            smtp_available: false,
+            metadata: Metadata::default(),
+        },
+        |_, _| Ok(()),
+    )
+    .await
+    .unwrap();
+    notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::UserId.eq(user_id))
+        .filter(notification_delivery::Column::PreviousTokenEncrypted.is_not_null())
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unreadable_saved_token_releases_the_warning_until_the_key_is_available() {
+    let (db, user) = fixture().await;
+    let original = previous_telegram_warning(&db, user.id).await;
+    crate::auth::rekey::rekey(&db, KEY, "other-fixture-key", false)
+        .await
+        .unwrap();
+    let mut changed: notification_delivery::ActiveModel =
+        notification_delivery::Entity::find_by_id(original.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    // Only the saved token remains under the other key.
+    changed.previous_destination_encrypted = Set(original.previous_destination_encrypted.clone());
+    let changed = changed.update(&db).await.unwrap();
+    assert_ne!(
+        changed.previous_token_encrypted,
+        original.previous_token_encrypted
+    );
+    let out = Recorder::default();
+    assert!(deliver_one(&db, changed.id, &config(false), &out)
+        .await
+        .unwrap());
+    let pending = notification_delivery::Entity::find_by_id(changed.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, "queued");
+    assert_eq!(pending.attempts, original.attempts);
+    assert_eq!(
+        pending.previous_destination_encrypted,
+        original.previous_destination_encrypted
+    );
+    assert_eq!(
+        pending.previous_token_encrypted,
+        changed.previous_token_encrypted
+    );
+    assert_eq!(pending.expires_at, original.expires_at);
+    assert!(pending.next_attempt_at > chrono::Utc::now());
+    assert!(out.sent.lock().unwrap().is_empty());
+    let mut due: notification_delivery::ActiveModel = pending.into();
+    due.previous_token_encrypted = Set(original.previous_token_encrypted);
+    due.next_attempt_at = Set(chrono::Utc::now());
+    due.update(&db).await.unwrap();
+    assert!(deliver_one(&db, changed.id, &config(false), &out)
+        .await
+        .unwrap());
+    assert_eq!(out.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn old_confirmed_destination_survives_mute_locale_change_and_logout_but_is_minimal() {
     let (db, user) = fixture().await;
     queue::confirm_telegram(&db, user.id, 1).await.unwrap();
@@ -289,7 +543,39 @@ async fn old_confirmed_destination_survives_mute_locale_change_and_logout_but_is
     let mut logout: user::ActiveModel = user.clone().into();
     logout.session_version = Set(user.session_version + 1);
     logout.update(&db).await.unwrap();
+    let warning = notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::PreviousTokenEncrypted.is_not_null())
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
     let out = Recorder::default();
+    let stale = Config {
+        encryption_key: "stale-fixture-key",
+        ..config(false)
+    };
+    deliver_one(&db, warning.id, &stale, &out).await.unwrap();
+    let pending = notification_delivery::Entity::find_by_id(warning.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.status, "queued");
+    assert_eq!(pending.attempts, warning.attempts);
+    assert_eq!(
+        pending.previous_destination_encrypted,
+        warning.previous_destination_encrypted
+    );
+    assert_eq!(
+        pending.previous_token_encrypted,
+        warning.previous_token_encrypted
+    );
+    assert_eq!(pending.expires_at, warning.expires_at);
+    assert!(pending.next_attempt_at > chrono::Utc::now());
+    assert!(out.sent.lock().unwrap().is_empty());
+    let mut due: notification_delivery::ActiveModel = pending.into();
+    due.next_attempt_at = Set(chrono::Utc::now());
+    due.update(&db).await.unwrap();
     pass(&db, &config(false), &out).await.unwrap();
     {
         let sent = out.sent.lock().unwrap();
@@ -344,7 +630,8 @@ async fn retry_after_respects_backoff_fixed_expiry_and_six_attempt_limit() {
     let mut synthetic = held.clone();
     for seconds in [u32::MAX as u64, u64::MAX] {
         assert!(retry_at(
-            &synthetic,
+            synthetic.attempts,
+            synthetic.expires_at,
             Failure {
                 code: "fixture",
                 retry_after: Some(Duration::from_secs(seconds))
@@ -353,16 +640,22 @@ async fn retry_after_respects_backoff_fixed_expiry_and_six_attempt_limit() {
         )
         .is_none());
     }
-    let retry = retry_at(&synthetic, Failure::from(telegram::Error::Network), before).unwrap();
+    let retry = retry_at(
+        synthetic.attempts,
+        synthetic.expires_at,
+        Failure::from(telegram::Error::Network),
+        before,
+    )
+    .unwrap();
     assert!(retry >= before + chrono::Duration::seconds(60));
     synthetic.attempts = 6;
-    assert!(retry_at(&synthetic, error, before).is_none());
+    assert!(retry_at(synthetic.attempts, synthetic.expires_at, error, before).is_none());
     for error in [
         telegram::Error::Unauthorized,
         telegram::Error::Forbidden,
         telegram::Error::InvalidDestination,
     ] {
-        assert!(retry_at(&held, Failure::from(error), before).is_none());
+        assert!(retry_at(held.attempts, held.expires_at, Failure::from(error), before).is_none());
     }
     let mut due: notification_delivery::ActiveModel = held.into();
     due.next_attempt_at = Set(before);

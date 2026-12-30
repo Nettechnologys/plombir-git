@@ -20,17 +20,6 @@ pub async fn org_owners(db: &impl ConnectionTrait, org_id: i64) -> Result<Vec<i6
         .collect())
 }
 
-/// Who owns `repo_id`: the person, or the owners of its organization.
-pub async fn repo_owners(db: &impl ConnectionTrait, repo_id: i64) -> Result<Vec<i64>> {
-    let Some(repo) = repository::Entity::find_by_id(repo_id).one(db).await? else {
-        return Ok(Vec::new());
-    };
-    match repo.org_id {
-        Some(org_id) => org_owners(db, org_id).await,
-        None => Ok(vec![repo.owner_id]),
-    }
-}
-
 pub async fn repo_event(
     db: &impl ConnectionTrait,
     repo_id: i64,
@@ -53,6 +42,25 @@ pub async fn repo_event_with_history(
     let Some(repo) = repository::Entity::find_by_id(repo_id).one(db).await? else {
         return Ok(());
     };
+    let (name, owners) = repo_name_and_owners(db, &repo).await?;
+    emit(
+        db,
+        event,
+        &name,
+        action,
+        owners,
+        Some(repo_id),
+        None,
+        affected,
+        historical_name,
+    )
+    .await
+}
+
+pub(super) async fn repo_name_and_owners(
+    db: &impl ConnectionTrait,
+    repo: &repository::Model,
+) -> Result<(String, Vec<i64>)> {
     let (namespace, owners) = if let Some(org_id) = repo.org_id {
         (
             organization::Entity::find_by_id(org_id)
@@ -72,18 +80,7 @@ pub async fn repo_event_with_history(
             vec![repo.owner_id],
         )
     };
-    emit(
-        db,
-        event,
-        &format!("{namespace}/{}", repo.name),
-        action,
-        owners,
-        Some(repo_id),
-        None,
-        affected,
-        historical_name,
-    )
-    .await
+    Ok((format!("{namespace}/{}", repo.name), owners))
 }
 
 pub async fn org_event(

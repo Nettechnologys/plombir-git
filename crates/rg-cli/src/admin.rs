@@ -140,7 +140,6 @@ async fn write_backup_snapshot(
     partial: &Path,
 ) -> anyhow::Result<()> {
     use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
     let partial_str = partial
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("backup output path is not valid UTF-8"))?;
@@ -220,6 +219,18 @@ pub(crate) async fn restore_sqlite_db(
     input: &Path,
     force: bool,
 ) -> anyhow::Result<()> {
+    restore_sqlite_db_with_sidecar_check(db_url, input, force, refuse_locked_sqlite_sidecars).await
+}
+
+async fn restore_sqlite_db_with_sidecar_check<F>(
+    db_url: &str,
+    input: &Path,
+    force: bool,
+    mut check_sidecars: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(&Path) -> anyhow::Result<()>,
+{
     let target = sqlite_db_path_from_url(db_url)?;
     // Until the lease is held another restore may be changing what is here, so
     // this can only refuse, and prepare a directory nothing is in yet. With an
@@ -257,6 +268,7 @@ pub(crate) async fn restore_sqlite_db(
         );
     }
     let installed_at = resolve_restore_target(&target)?;
+    check_sidecars(&installed_at)?;
 
     // Restoring onto a machine that has no database yet is the whole point of
     // the command, so a target that is not there cannot be refused the way
@@ -275,6 +287,10 @@ pub(crate) async fn restore_sqlite_db(
     // then what gets installed.
     let staged = name_for_the_copy(&installed_at);
     if let Err(error) = stage_restored_database(input, &staged).await {
+        rg_core::platform::fs::discard_file("staged copy of the backup", &staged);
+        return Err(error);
+    }
+    if let Err(error) = check_sidecars(&installed_at) {
         rg_core::platform::fs::discard_file("staged copy of the backup", &staged);
         return Err(error);
     }
@@ -371,6 +387,79 @@ fn sidecar_with_content(database: &Path) -> anyhow::Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+fn refuse_locked_sqlite_sidecars(installed_at: &Path) -> anyhow::Result<()> {
+    for path in existing_sqlite_sidecars(installed_at)? {
+        if sqlite_sidecar_is_locked(&path)? {
+            anyhow::bail!(
+                "refusing to restore: SQLite journal sidecar `{}` is locked by an active \
+                 process; stop every process using `{}` before overwriting it",
+                path.display(),
+                installed_at.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    beside(db_path, suffix)
+}
+
+fn existing_sqlite_sidecars(db_path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    ["-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| sqlite_sidecar_path(db_path, suffix))
+        .filter_map(|path| match path.try_exists() {
+            Ok(true) => Some(Ok(path)),
+            Ok(false) => None,
+            Err(error) => {
+                Some(Err(error).with_context(|| format!("failed to inspect {}", path.display())))
+            }
+        })
+        .collect()
+}
+
+/// Whether another process holds a POSIX lock anywhere on a SQLite WAL/SHM
+/// sidecar. A WAL-mode connection in an active transaction holds a lock on
+/// `-shm`, while a crashed connection leaves an unlocked journal — including
+/// a process that opened SQLite directly and never took Plombir Git's
+/// `.plombir-git.lock` lease. On non-Unix hosts the OS already refuses to
+/// unlink a sidecar another process holds open without delete sharing.
+#[cfg(unix)]
+fn sqlite_sidecar_is_locked(path: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to open SQLite sidecar {} to check for an active process",
+                    path.display()
+                )
+            });
+        }
+    };
+    let mut probe: libc::flock = unsafe { std::mem::zeroed() };
+    probe.l_type = libc::F_WRLCK as _;
+    probe.l_whence = libc::SEEK_SET as _;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) } == -1 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to check POSIX locks on {}", path.display()));
+    }
+    Ok(i64::from(probe.l_type) != i64::from(libc::F_UNLCK))
+}
+
+#[cfg(not(unix))]
+fn sqlite_sidecar_is_locked(_path: &Path) -> anyhow::Result<bool> {
+    Ok(false)
 }
 
 /// Where the database file really is.
@@ -768,5 +857,156 @@ mod jwt_secret_tests {
         assert_ne!(secret, generate_jwt_secret());
         // The generated secret passes validation.
         assert!(validate_jwt_secret(&secret, "test").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod restore_sidecar_tests {
+    use std::path::Path;
+
+    use rg_db::sea_orm::ConnectionTrait;
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_sidecar_path_preserves_non_utf8_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+
+        let database = PathBuf::from(OsStr::from_bytes(b"/tmp/dir-\xff/plombir-git.db"));
+        assert_eq!(
+            super::sqlite_sidecar_path(&database, "-wal")
+                .as_os_str()
+                .as_bytes(),
+            b"/tmp/dir-\xff/plombir-git.db-wal"
+        );
+        assert_eq!(
+            super::sqlite_sidecar_path(&database, "-shm")
+                .as_os_str()
+                .as_bytes(),
+            b"/tmp/dir-\xff/plombir-git.db-shm"
+        );
+    }
+
+    fn restoring_entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_string_lossy()
+                    .contains(".restoring-")
+                    .then_some(name)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn late_sidecar_lock_refuses_before_replace_and_discards_staged_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_path = dir.path().join("backup.db");
+        let backup_url = format!("sqlite://{}?mode=rwc", backup_path.display());
+        let backup = rg_db::connect_with_pool(&backup_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .unwrap();
+        rg_db::run_migrations(&backup).await.unwrap();
+        backup
+            .execute_unprepared("CREATE TABLE marker (v TEXT NOT NULL)")
+            .await
+            .unwrap();
+        backup
+            .execute_unprepared("INSERT INTO marker (v) VALUES ('restored')")
+            .await
+            .unwrap();
+        backup.close().await.unwrap();
+
+        let live_path = dir.path().join("plombir-git.db");
+        let live_url = format!("sqlite://{}?mode=rwc", live_path.display());
+        let wal_path = crate::restore_swap::beside(&live_path, "-wal");
+        let shm_path = crate::restore_swap::beside(&live_path, "-shm");
+        let live = rg_db::connect_with_pool(&live_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .unwrap();
+        live.execute_unprepared("CREATE TABLE marker (v TEXT NOT NULL)")
+            .await
+            .unwrap();
+        live.execute_unprepared("INSERT INTO marker (v) VALUES ('live')")
+            .await
+            .unwrap();
+        let seeded_wal = std::fs::read(&wal_path).unwrap();
+        let seeded_shm = std::fs::read(&shm_path).unwrap();
+        live.close().await.unwrap();
+        let open_lock =
+            std::fs::File::open(format!("{}.open.plombir-git.lock", live_path.display())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while open_lock.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the closed pool still holds its lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(open_lock);
+        std::fs::write(&wal_path, &seeded_wal).unwrap();
+        std::fs::write(&shm_path, &seeded_shm).unwrap();
+
+        let before = [
+            std::fs::read(&live_path).unwrap(),
+            std::fs::read(&wal_path).unwrap(),
+            std::fs::read(&shm_path).unwrap(),
+            std::fs::read(&backup_path).unwrap(),
+        ];
+
+        let mut calls = 0usize;
+        let mut saw_staged = false;
+        let result =
+            super::restore_sqlite_db_with_sidecar_check(&live_url, &backup_path, true, |target| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(
+                        restoring_entries(dir.path()).is_empty(),
+                        "early check must run before staging"
+                    );
+                    Ok(())
+                } else {
+                    saw_staged = restoring_entries(dir.path()).len() == 1;
+                    anyhow::bail!(
+                        "refusing to restore: SQLite journal sidecar `{}` is locked by an active \
+                         process",
+                        crate::restore_swap::beside(target, "-shm").display()
+                    );
+                }
+            })
+            .await;
+
+        let error = result.expect_err("late sidecar lock must refuse before replace_database");
+        assert_eq!(
+            calls, 2,
+            "sidecar check must run both early and before replace"
+        );
+        assert!(
+            saw_staged,
+            "second sidecar check must observe the verified staged copy"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("active process") && message.contains("-shm"),
+            "{message}"
+        );
+        assert!(
+            restoring_entries(dir.path()).is_empty(),
+            "late refusal must remove its own staged copy"
+        );
+        assert_eq!(
+            std::fs::read(&live_path).unwrap(),
+            before[0],
+            "live DB changed"
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), before[1], "WAL changed");
+        assert_eq!(std::fs::read(&shm_path).unwrap(), before[2], "SHM changed");
+        assert_eq!(
+            std::fs::read(&backup_path).unwrap(),
+            before[3],
+            "backup changed"
+        );
     }
 }

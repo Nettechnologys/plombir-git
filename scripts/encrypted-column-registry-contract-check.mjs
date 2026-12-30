@@ -70,7 +70,7 @@ const CIPHERTEXT_PRODUCERS = [
   {
     file: 'crates/rg-core/src/notification/settings.rs',
     sites: 2,
-    writes: ['notification_profiles.telegram_token_encrypted', 'notification_deliveries.previous_token_encrypted', 'notification_deliveries.previous_destination_encrypted'],
+    writes: ['notification_profiles.telegram_token_encrypted', 'notification_deliveries.previous_token_encrypted', 'notification_deliveries.previous_destination_encrypted', 'retired_notification_warnings.destination_encrypted', 'retired_notification_warnings.token_encrypted'],
     why: 'personal Telegram token is sealed at replacement; its ciphertext is also retained for the mandatory previous-destination warning, whose recipient snapshot is separately encrypted; both retained columns must rekey before retry',
   },
   {

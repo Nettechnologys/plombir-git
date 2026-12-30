@@ -337,8 +337,8 @@ async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64
         .await
         .context("db: begin user retirement")?;
     // Pending notifications stay queued: the dispatcher does not touch an
-    // account being retired, an aborted retirement delivers them, and a
-    // completed one removes them with the account (ON DELETE CASCADE).
+    // account being retired. Aborting resumes delivery. On deletion, eligible
+    // mandatory warnings move to the retired queue before the rest cascade.
     // Cancelling here let a deletion that was made to fail erase a pending
     // security warning while the account lived on.
     txn.commit().await?;
@@ -2171,52 +2171,72 @@ pub async fn record_failed_login(
     user_id: i64,
     max_attempts: i32,
 ) -> Result<bool> {
-    let now = chrono::Utc::now();
     let threshold = Ord::max(max_attempts, 1);
-    let locked_until = now + chrono::Duration::minutes(15);
-    // A statement of its own: MySQL reads what an UPDATE has assigned already,
-    // so one that clears the lock could not tell afterwards that there was one.
-    // Strikes that arrive together clear it once, and each of them counts.
-    UserEntity::update_many()
-        .col_expr(user::Column::LoginAttempts, Expr::value(0))
-        .col_expr(
-            user::Column::LockedUntil,
-            Expr::value(None::<chrono::DateTime<chrono::Utc>>),
-        )
-        .filter(user::Column::Id.eq(user_id))
-        .filter(user::Column::LockedUntil.lte(now))
-        .exec(db)
-        .await
-        .context("db: clear a login lock that is over")?;
-    UserEntity::update_many()
-        // Keep this assignment before LoginAttempts. MySQL evaluates UPDATE
-        // assignments left-to-right, while PostgreSQL/SQLite use the old row;
-        // this ordering therefore makes the threshold expression portable.
-        .col_expr(
-            user::Column::LockedUntil,
-            Expr::case(
-                Expr::col(user::Column::LoginAttempts).gte(threshold - 1),
-                Expr::value(locked_until),
+    crate::contention::retry_transaction("record failed login", || async {
+        let txn = db.begin().await?;
+        let now = chrono::Utc::now();
+        let locked_until = now + chrono::Duration::minutes(15);
+        // A statement of its own: MySQL reads what an UPDATE has assigned already,
+        // so one that clears the lock could not tell afterwards that there was one.
+        // Strikes that arrive together clear it once, and each of them counts.
+        UserEntity::update_many()
+            .col_expr(user::Column::LoginAttempts, Expr::value(0))
+            .col_expr(
+                user::Column::LockedUntil,
+                Expr::value(None::<chrono::DateTime<chrono::Utc>>),
             )
-            .finally(Expr::col(user::Column::LockedUntil))
-            .into(),
-        )
-        .col_expr(
-            user::Column::LoginAttempts,
-            Expr::col(user::Column::LoginAttempts).add(1),
-        )
-        .col_expr(user::Column::UpdatedAt, Expr::value(now))
-        .filter(user::Column::Id.eq(user_id))
-        .filter(user::Column::LockedUntil.is_null())
-        .exec(db)
-        .await
-        .context("db: atomically record failed login")?;
-    let updated = find_by_id(db, user_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("user {} not found", user_id))?;
-    Ok(updated
-        .locked_until
-        .is_some_and(|locked_until| locked_until > now))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::LockedUntil.lte(now))
+            .exec(&txn)
+            .await
+            .context("db: clear a login lock that is over")?;
+        let struck = UserEntity::update_many()
+            // Keep this assignment before LoginAttempts. MySQL evaluates UPDATE
+            // assignments left-to-right, while PostgreSQL/SQLite use the old row;
+            // this ordering therefore makes the threshold expression portable.
+            .col_expr(
+                user::Column::LockedUntil,
+                Expr::case(
+                    Expr::col(user::Column::LoginAttempts).gte(threshold - 1),
+                    Expr::value(locked_until),
+                )
+                .finally(Expr::col(user::Column::LockedUntil))
+                .into(),
+            )
+            .col_expr(
+                user::Column::LoginAttempts,
+                Expr::col(user::Column::LoginAttempts).add(1),
+            )
+            .col_expr(user::Column::UpdatedAt, Expr::value(now))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::LockedUntil.is_null())
+            .exec(&txn)
+            .await
+            .context("db: atomically record failed login")?;
+        let updated = UserEntity::find_by_id(user_id)
+            .one(&txn)
+            .await
+            .context("db: read user after failed login update")?
+            .ok_or_else(|| {
+                anyhow::anyhow!("user {} not found after failed login update", user_id)
+            })?;
+        let locked = updated
+            .locked_until
+            .is_some_and(|locked_until| locked_until > now);
+        // Only the writer whose strike opened a new window owns the account row
+        // and owes the account a notice.
+        if struck.rows_affected != 0 && locked {
+            super::notification_delivery_ops::enqueue_login_notice(
+                &txn,
+                user_id,
+                crate::notification::Event::AccountLocked,
+            )
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(locked)
+    })
+    .await
 }
 
 /// Delete a user by ID, returning whether a row existed. Refused with
@@ -2307,6 +2327,10 @@ where
         let starred = crate::ops::repo_star_ops::list_starred_repo_ids(&transaction, id).await?;
         after_read().await?;
 
+        // Match dispatcher eligibility before detaching a prior destination.
+        if model.is_active && !model.is_bot() {
+            super::retired_notification_warning_ops::preserve(&transaction, id).await?;
+        }
         crate::serialized_user_grants::remove_user(&transaction, id).await?;
         let bot_owner = model.is_bot().then_some(model.bot_owner_id).flatten();
         let bot_name = model.username.clone();
@@ -2353,8 +2377,10 @@ where
 /// longer exists. `None` covers that, and an account that is gone or retiring.
 ///
 /// In the same commit: every bearer session issued before is revoked
-/// (`session_version`), any reset link still in a mailbox stops working, and
-/// the requirement to change an administrator-chosen password is met.
+/// (`session_version`), any reset link still in a mailbox stops working, the
+/// requirement to change an administrator-chosen password is met, and the
+/// account's known browsers are forgotten, so each alerts again at its next
+/// login.
 /// Personal access tokens and SSH keys survive, as they survive a reset — see
 /// [`invalidate_sessions`].
 pub async fn change_password(
@@ -2379,9 +2405,9 @@ pub async fn change_password(
 /// to replace before it opens a session.
 ///
 /// Local accounts only: a directory or identity-provider account has no
-/// password here to set. Revokes the account's sessions and reset links in the
-/// same commit. `None` when there is no such local, open account. `by` as in
-/// [`begin_on_instance`].
+/// password here to set. Revokes the account's sessions and reset links and
+/// forgets its known browsers in the same commit. `None` when there is no such
+/// local, open account. `by` as in [`begin_on_instance`].
 pub async fn set_password_by_administrator(
     db: &DatabaseConnection,
     by: Option<i64>,
@@ -2448,6 +2474,7 @@ async fn write_password(
                 .await
                 .with_context(|| format!("db: invalidate reset links on {what}"))?;
             super::email_confirmation_ops::invalidate_email_changes(&transaction, user_id).await?;
+            super::notification_delivery_ops::forget_known_browsers(&transaction, user_id).await?;
             UserEntity::find_by_id(user_id)
                 .one(&transaction)
                 .await

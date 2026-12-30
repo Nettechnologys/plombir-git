@@ -24,6 +24,7 @@ events! {
     DeployKeyAdded => "deploy_key_added", DeployKeyRemoved => "deploy_key_removed",
     PasskeyAdded => "passkey_added", PasskeyRemoved => "passkey_removed",
     MfaEnabled => "mfa_enabled", MfaReplaced => "mfa_replaced", MfaDisabled => "mfa_disabled",
+    AccountLocked => "account_locked", BackupCodeUsed => "backup_code_used",
     BackupCodesRegenerated => "backup_codes_regenerated", PasswordChanged => "password_changed",
     PasswordReset => "password_reset", EmailChanged => "email_changed",
     ExternalLoginLinked => "external_login_linked", ExternalLoginUnlinked => "external_login_unlinked",
@@ -83,6 +84,7 @@ impl Event {
             | Self::MfaEnabled
             | Self::MfaReplaced
             | Self::MfaDisabled
+            | Self::BackupCodeUsed
             | Self::BackupCodesRegenerated
             | Self::PasswordChanged
             | Self::PasswordReset
@@ -95,7 +97,9 @@ impl Event {
             // Security of shared resources: other members can cause these for
             // the recipient (adding them to an organization, managing a bot,
             // a deploy key or a runner of a repository they share).
-            Self::AgentTokenCreated
+            // A failed login can lock another account without its credentials.
+            Self::AccountLocked
+            | Self::AgentTokenCreated
             | Self::AgentTokenRevoked
             | Self::DeployKeyAdded
             | Self::DeployKeyRemoved
@@ -214,6 +218,29 @@ pub struct Metadata {
     /// `notification_delivery_ops::take_suppressed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_codes: Option<u64>,
+}
+
+/// Whether `c` is dropped from the names a notice quotes, which other people
+/// type: a control character, a line or paragraph separator, a character that
+/// changes the direction of the text around it, or an invisible format one.
+/// U+200C and U+200D stay: Persian and joined emoji are spelled with them.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Line and paragraph separators.
+            '\u{2028}' | '\u{2029}'
+                // Direction marks, embeddings, overrides and isolates.
+                | '\u{061C}' | '\u{200E}' | '\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                // Invisible format characters, the deprecated format controls
+                // and the tags that can spell a hidden text.
+                | '\u{00AD}' | '\u{180E}' | '\u{200B}' | '\u{2060}'..='\u{2064}'
+                | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+        )
 }
 
 impl Metadata {
@@ -229,7 +256,11 @@ impl Metadata {
         .into_iter()
         .flatten()
         {
-            *text = text.chars().filter(|c| !c.is_control()).take(256).collect();
+            *text = text
+                .chars()
+                .filter(|c| !is_deceptive(*c))
+                .take(256)
+                .collect();
         }
         self.ip = self
             .ip
@@ -285,4 +316,66 @@ pub(crate) fn db_error(error: anyhow::Error) -> sea_orm::DbErr {
     error
         .downcast::<sea_orm::DbErr>()
         .unwrap_or_else(|_| sea_orm::DbErr::Custom("notification enqueue failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metadata;
+
+    #[test]
+    fn a_quoted_name_loses_the_characters_that_disguise_it() {
+        let deceptive = [
+            '\n'..='\n',
+            '\u{00AD}'..='\u{00AD}',
+            '\u{061C}'..='\u{061C}',
+            '\u{180E}'..='\u{180E}',
+            '\u{200B}'..='\u{200B}',
+            '\u{200E}'..='\u{200F}',
+            '\u{2028}'..='\u{2029}',
+            '\u{202A}'..='\u{202E}',
+            '\u{2060}'..='\u{2064}',
+            '\u{2066}'..='\u{2069}',
+            '\u{206A}'..='\u{206F}',
+            '\u{FEFF}'..='\u{FEFF}',
+            '\u{FFF9}'..='\u{FFFB}',
+            '\u{E0001}'..='\u{E0001}',
+            '\u{E0020}'..='\u{E007F}',
+        ];
+        for c in deceptive.into_iter().flatten() {
+            let text = Some(format!("deploy{c}key"));
+            let bounded = Metadata {
+                actor: text.clone(),
+                name: text.clone(),
+                fingerprint: text.clone(),
+                device: text.clone(),
+                method: text.clone(),
+                subject: text,
+                ..Default::default()
+            }
+            .bounded();
+            for field in [
+                &bounded.actor,
+                &bounded.name,
+                &bounded.fingerprint,
+                &bounded.device,
+                &bounded.method,
+                &bounded.subject,
+            ] {
+                assert_eq!(field.as_deref(), Some("deploykey"), "{c:?} got through");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quoted_name_keeps_the_joiners_its_script_needs() {
+        let names = ["می\u{200C}خواهم", "👩\u{200D}💻", "שלום", "ключ — 部署"];
+        for name in names {
+            let bounded = Metadata {
+                name: Some(name.into()),
+                ..Default::default()
+            }
+            .bounded();
+            assert_eq!(bounded.name.as_deref(), Some(name));
+        }
+    }
 }

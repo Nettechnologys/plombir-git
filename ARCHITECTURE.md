@@ -65,7 +65,7 @@ technology choices, and the design of the core subsystems.
 | HTTP framework | axum 0.8 on hyper 1 | tokio-native, strong ecosystem |
 | SSH server | russh 0.51 | Pure-Rust SSH2, server-side support |
 | Git objects | gix (gitoxide) 0.84 + `git` CLI gateway | Pure Rust where available; a `GitCommandGateway` covers pack / rebase / archive / some diff & GPG paths not yet in gix |
-| ORM | SeaORM 1.1 | Async, built-in migrations; SQLite / PostgreSQL / MySQL selected at runtime by the `database_url` scheme |
+| ORM | SeaORM 2 | Async, built-in migrations; SQLite / PostgreSQL / MySQL selected at runtime by the `database_url` scheme |
 | Auth | argon2 + jsonwebtoken | Password hashing + JWT; PAT / MFA / SSO on top |
 | TLS | rustls + tokio-rustls | No OpenSSL dependency |
 | Serialization | serde (json / toml) | — |

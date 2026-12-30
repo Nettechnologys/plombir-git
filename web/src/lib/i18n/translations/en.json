@@ -2741,6 +2741,8 @@
       "mfa_enabled": "Two-factor authentication enabled",
       "mfa_replaced": "Second factor replaced",
       "mfa_disabled": "Two-factor authentication disabled",
+      "account_locked": "Account temporarily locked",
+      "backup_code_used": "Recovery code used",
       "backup_codes_regenerated": "Recovery codes replaced",
       "password_changed": "Password changed",
       "password_reset": "Password reset",

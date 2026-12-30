@@ -33,7 +33,9 @@ pub fn choices(
         .map(|event| {
             let inherited = matches!(
                 event,
-                Event::RepositoryAccessChanged
+                Event::AccountLocked
+                    | Event::BackupCodeUsed
+                    | Event::RepositoryAccessChanged
                     | Event::OrganizationAccessChanged
                     | Event::RepositorySecurityChanged
                     | Event::OrganizationSecurityChanged
@@ -86,6 +88,23 @@ pub async fn lock_account(db: &impl ConnectionTrait, user_id: i64) -> Result<Opt
         .one(db)
         .await?
         .filter(|user| user.is_usable() && !user.is_bot()))
+}
+
+/// Forget every browser `user_id` has completed a login from, so the next
+/// completed login from any of them alerts as a new device again.
+///
+/// Runs inside a password change or reset, after the account row was written:
+/// whoever made a browser known before may be the reason for the change, and
+/// their next login with a new password must not pass silently. Logout and
+/// "sign out everywhere" deliberately keep the list, or every login after one
+/// would be a new device.
+pub async fn forget_known_browsers(db: &impl ConnectionTrait, user_id: i64) -> Result<()> {
+    crate::entities::known_browser::Entity::delete_many()
+        .filter(crate::entities::known_browser::Column::UserId.eq(user_id))
+        .exec(db)
+        .await
+        .context("db: forget known browsers")?;
+    Ok(())
 }
 
 pub async fn put_profile(
@@ -450,6 +469,63 @@ pub async fn insert(db: &impl ConnectionTrait, row: delivery::ActiveModel) -> Re
     Ok(())
 }
 
+/// A delivery error must not undo the lock or make a spent code reusable.
+pub(super) async fn enqueue_login_notice(
+    txn: &DatabaseTransaction,
+    user_id: i64,
+    event: Event,
+) -> Result<()> {
+    use crate::entities::mfa_backup_code as code;
+    let savepoint = txn.begin().await?;
+    let result = async {
+        // The lock-opening UPDATE already owns the account row. Prior deliveries
+        // (including terminal rows) are retained for 30 days across channels.
+        if event == Event::AccountLocked
+            && delivery::Entity::find()
+                .select_only()
+                .column(delivery::Column::Id)
+                .filter(delivery::Column::UserId.eq(user_id))
+                .filter(delivery::Column::EventKey.eq(event.key()))
+                .filter(delivery::Column::IsTest.eq(false))
+                .filter(
+                    delivery::Column::CreatedAt
+                        .gt(chrono::Utc::now() - chrono::Duration::hours(24)),
+                )
+                .into_tuple::<i64>()
+                .one(&savepoint)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let mut note = QueueEvent::security(user_id, event, None);
+        if event == Event::BackupCodeUsed {
+            note.metadata.remaining_codes = Some(
+                code::Entity::find()
+                    .filter(code::Column::UserId.eq(user_id))
+                    .filter(code::Column::Used.eq(false))
+                    .count(&savepoint)
+                    .await?,
+            );
+        }
+        enqueue(&savepoint, &note).await
+    }
+    .await;
+    match result {
+        Ok(()) => savepoint.commit().await?,
+        Err(error) if crate::is_retryable_transaction_error_anyhow(&error) => return Err(error),
+        Err(_) => {
+            savepoint.rollback().await?;
+            tracing::warn!(
+                user_id,
+                event = event.key(),
+                "could not queue login security notice"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn enqueue(db: &impl ConnectionTrait, event: &QueueEvent) -> Result<()> {
     let Some(user) = user::Entity::find_by_id(event.user_id)
         .one(db)
@@ -616,7 +692,7 @@ pub async fn test_allowed(db: &impl ConnectionTrait, user_id: i64, event: Event)
 /// Rows of an account whose retirement has begun are left alone: delivering
 /// would write to a closing account, cancelling would let a retirement that is
 /// then aborted erase a pending security warning. A completed retirement
-/// removes them with the account; an aborted one makes them due again.
+/// transfers mandatory warnings before the cascade; an aborted one makes them due again.
 fn not_retiring() -> sea_orm::sea_query::SimpleExpr {
     use sea_orm::sea_query::Query;
     delivery::Column::UserId.not_in_subquery(
@@ -640,6 +716,14 @@ fn claimable(now: chrono::DateTime<chrono::Utc>) -> Condition {
 
 /// Atomic lease acquisition, including recovery of a dead worker's lease.
 pub async fn claim(db: &impl ConnectionTrait, id: i64) -> Result<Option<delivery::Model>> {
+    claim_with_after_update(db, id, std::future::ready(())).await
+}
+
+async fn claim_with_after_update(
+    db: &impl ConnectionTrait,
+    id: i64,
+    after_update: impl std::future::Future<Output = ()>,
+) -> Result<Option<delivery::Model>> {
     let now = chrono::Utc::now();
     let lease = uuid::Uuid::new_v4().to_string();
     let changed = delivery::Entity::update_many()
@@ -664,10 +748,17 @@ pub async fn claim(db: &impl ConnectionTrait, id: i64) -> Result<Option<delivery
     if changed.rows_affected != 1 {
         return Ok(None);
     }
-    Ok(delivery::Entity::find_by_id(id)
-        .filter(delivery::Column::LeaseToken.eq(lease))
+    after_update.await;
+    let held = delivery::Entity::find_by_id(id)
+        .filter(delivery::Column::LeaseToken.eq(&lease))
         .one(db)
-        .await?)
+        .await?;
+    if held.is_none() {
+        // Retirement can move the lease between UPDATE and SELECT. No send
+        // was attempted, so return this claim to the detached queue.
+        super::retired_notification_warning_ops::settle(db, id, &lease, Some(now), true).await?;
+    }
+    Ok(held)
 }
 
 /// Rows one recipient may take in a page of class 0 or 1.
@@ -817,17 +908,20 @@ pub async fn finish(
             Expr::value(chrono::Utc::now()),
         );
     }
-    update
+    let result = update
         .filter(delivery::Column::Id.eq(held.id))
         .filter(delivery::Column::LeaseToken.eq(lease))
         .exec(db)
         .await?;
+    if result.rows_affected == 0 && held.previous_destination_encrypted.is_some() {
+        super::retired_notification_warning_ops::settle(db, held.id, lease, retry_at, false)
+            .await?;
+    }
     Ok(())
 }
 
-/// Hand a claimed row back untouched: its account began retiring after the
-/// claim. The attempt the claim counted is returned too, so retirements that
-/// start and abort around a pending warning cannot spend its six attempts.
+/// Hand back a row whose preparation is temporarily blocked by retirement or
+/// an unavailable decryption key. Only attempted sends spend its six attempts.
 /// Compare-and-set on the lease, like [`finish`].
 pub async fn release(
     db: &impl ConnectionTrait,
@@ -837,7 +931,7 @@ pub async fn release(
     let Some(lease) = held.lease_token.as_deref() else {
         anyhow::bail!("notification delivery has no lease");
     };
-    delivery::Entity::update_many()
+    let result = delivery::Entity::update_many()
         .col_expr(delivery::Column::Status, Expr::value("queued"))
         .col_expr(
             delivery::Column::Attempts,
@@ -856,6 +950,10 @@ pub async fn release(
         .filter(delivery::Column::LeaseToken.eq(lease))
         .exec(db)
         .await?;
+    if result.rows_affected == 0 && held.previous_destination_encrypted.is_some() {
+        super::retired_notification_warning_ops::settle(db, held.id, lease, Some(retry_at), true)
+            .await?;
+    }
     Ok(())
 }
 
@@ -928,6 +1026,7 @@ pub async fn cancel_superseded_thread_rows(
 }
 
 pub async fn cleanup(db: &impl ConnectionTrait) -> Result<()> {
+    super::retired_notification_warning_ops::cleanup(db).await?;
     let now = chrono::Utc::now();
     clear_payload(delivery::Entity::update_many())
         .col_expr(delivery::Column::Status, Expr::value("failed"))
@@ -978,6 +1077,48 @@ pub async fn confirm_telegram(
         .exec(db)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::ops::{retired_notification_warning_ops, user_ops};
+
+    #[tokio::test]
+    async fn moving_a_warning_during_claim_preserves_its_last_send_attempt() {
+        let db =
+            crate::connect_with_pool("sqlite::memory:", crate::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+                .await
+                .unwrap();
+        crate::run_migrations(&db).await.unwrap();
+        let user = user_ops::create_user(&db, "lease", "lease@example.invalid", "fixture", "Lease")
+            .await
+            .unwrap();
+        let note = QueueEvent::security(user.id, Event::NotificationSettingsChanged, None);
+        let mut warning =
+            row(&note, &user, &profile(&db, user.id).await.unwrap(), "email").unwrap();
+        warning.previous_destination_encrypted = Set(Some("opaque-test-destination".into()));
+        warning.attempts = Set(5);
+        insert(&db, warning).await.unwrap();
+        let id = event_rows(&db, user.id, &note.id).await.unwrap()[0].id;
+
+        let claimed = claim_with_after_update(&db, id, async {
+            assert!(user_ops::delete_by_id(&db, user.id).await.unwrap());
+        })
+        .await
+        .unwrap();
+        assert!(claimed.is_none());
+        cleanup(&db).await.unwrap();
+        let held = retired_notification_warning_ops::claim(&db, id)
+            .await
+            .unwrap()
+            .expect("the detached sender still has a sixth attempt");
+        assert_eq!(held.attempts, 6);
+        assert!(retired_notification_warning_ops::claim(&db, id)
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[cfg(test)]

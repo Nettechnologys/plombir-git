@@ -103,7 +103,7 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
         "notification_deliveries",
         "user_id",
         "CASCADE",
-        "recipient-owned jobs and encrypted previous destinations must not survive deletion",
+        "recipient jobs cascade after eligible pending mandatory warnings are detached until delivery, terminal failure or expiry",
     ),
     (
         "notification_settings",

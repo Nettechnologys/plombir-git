@@ -6,8 +6,10 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
-Two migrations run on the first start: one for the labels of pull requests, one for
-the issues an agent creates.
+Three migrations run on the first start: one for the labels of pull requests, one for
+the issues an agent creates, and one (`m20261229_000001_retired_notification_warnings`)
+that creates a table with two indexes for pending previous-destination warnings that
+outlive account deletion.
 
 ### Added
 
@@ -20,6 +22,10 @@ the issues an agent creates.
   an issue starts no agent. The *Agent runs* panels link the issues. A run that
   created one and ends without an error has succeeded, even without a pull request.
   See [Letting an agent create issues](docs/agents.md#letting-an-agent-create-issues).
+- Accounts can receive email and Telegram alerts when a lockout starts and
+  when a recovery code is spent, including the remaining code count. Lockout
+  alerts are limited to one per account every 24 hours across all channels.
+  A queue error is logged and the lock or code spend still takes effect.
 
 ### Changed
 
@@ -33,6 +39,32 @@ the issues an agent creates.
 
 - Editing an issue or a pull request, and reopening a pull request whose branch moved,
   answers and sends webhooks with what was stored, not with what was read before.
+- Deleting an active account keeps pending mandatory warnings to previously
+  confirmed destinations until delivery, terminal failure or their original
+  expiry. Deleting a deactivated account discards its pending warnings.
+- When someone with repository administration access adds or removes a deploy
+  key, the repository or organization owners receive its title, fingerprint,
+  repository name and whether it allows push.
+- A worker that cannot decrypt a previous destination or its saved token
+  logs `encryption_unavailable` and keeps the warning for retry with the
+  correct key until its original expiry.
+- `restore-db` on SQLite refuses to overwrite the database when another process
+  holds a POSIX lock on an existing `-wal` or `-shm` sidecar, even without a
+  `.plombir-git.lock` lease.
+- A MySQL URL with a `charset` other than `utf8mb4` and no `collation` no longer has
+  `utf8mb4_unicode_ci` sent with it: `utf8` gets `utf8_unicode_ci`, and any other
+  character set is left to the default of the server.
+
+### Security
+
+- A password change or reset — the holder's own, through a reset link or by
+  an administrator — forgets the browsers the account has logged in from, so
+  the next completed login from each sends a new-device alert again. Whoever
+  had logged in before the change no longer comes back unannounced with the
+  new password. Logout and signing out everywhere keep the list.
+- Security notices drop invisible format characters, line separators and
+  characters that change the direction of text from the names they quote, such
+  as the title of a key.
 
 ## [0.5.3] - 2026-12-29
 

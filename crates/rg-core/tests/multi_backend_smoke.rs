@@ -3180,6 +3180,76 @@ async fn exercise_release_asset_mutation_contract(
     );
 }
 
+/// SQLx 0.9 stopped choosing the MySQL session collation and leaves it to the
+/// server; rg-db keeps SQLx 0.8's. Every trigger an upgraded install has was
+/// created under it, so a fresh install must create its triggers the same way.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn mysql_sessions_and_triggers_keep_the_upgraded_collation() {
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    if db.get_database_backend() != DatabaseBackend::MySql {
+        return;
+    }
+
+    let session = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::MySql,
+            "SELECT @@collation_connection AS c",
+        ))
+        .await
+        .expect("read the session collation")
+        .expect("one row");
+    assert_eq!(
+        session.try_get::<String>("", "c").expect("decode"),
+        "utf8mb4_unicode_ci"
+    );
+
+    let separator = if database_url.contains('?') { '&' } else { '?' };
+    for (query, collation) in [
+        ("charset=utf8mb4", "utf8mb4_unicode_ci"),
+        // The server's own name for `utf8` is `utf8mb3`.
+        ("charset=utf8", "utf8mb3_unicode_ci"),
+        ("charset=latin1", "latin1_swedish_ci"),
+        ("collation=utf8mb4_bin", "utf8mb4_bin"),
+    ] {
+        let url = format!("{database_url}{separator}{query}");
+        let session = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .expect("connect with a url of its own")
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::MySql,
+                "SELECT @@collation_connection AS c",
+            ))
+            .await
+            .expect("read the session collation")
+            .expect("one row");
+        assert_eq!(
+            session.try_get::<String>("", "c").expect("decode"),
+            collation,
+            "{query}"
+        );
+    }
+
+    let triggers = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::MySql,
+            "SELECT DISTINCT COLLATION_CONNECTION AS c FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = DATABASE()",
+        ))
+        .await
+        .expect("read the trigger collations");
+    let collations: Vec<String> = triggers
+        .iter()
+        .map(|row| row.try_get::<String>("", "c").expect("decode"))
+        .collect();
+    assert_eq!(collations, ["utf8mb4_unicode_ci"]);
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn ci_secret_conditional_update_is_portable() {
@@ -6194,6 +6264,158 @@ async fn credential_change_links_and_factor_reset_are_portable() {
     );
 }
 
+/// A security notice the queue refuses must not undo what it reports. Only
+/// PostgreSQL proves the savepoint behind that: there one failed INSERT aborts
+/// the whole transaction, while SQLite and MySQL undo the statement alone.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn a_refused_notice_keeps_the_lock_and_the_spent_code() {
+    use rg_db::ops::{mfa_backup_code_ops as codes, user_ops};
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 5)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &suffix[..10];
+    let name = format!("notice-{suffix}");
+    let user_id = user_ops::create_user(
+        &db,
+        &name,
+        &format!("{name}@example.test"),
+        "unused",
+        "Notice",
+    )
+    .await
+    .unwrap()
+    .id;
+    let backup_codes = [format!("first-{suffix}"), format!("second-{suffix}")];
+    codes::set_codes(&db, user_id, &backup_codes).await.unwrap();
+
+    let trigger = format!("refuse_notice_{suffix}");
+    // A task of its own, so that a failed assertion still drops the trigger.
+    let refused = tokio::spawn({
+        let (db, trigger, code) = (db.clone(), trigger.clone(), backup_codes[0].clone());
+        async move {
+            refuse_notices_of(&db, &trigger, user_id).await;
+
+            assert!(codes::verify_and_consume(&db, user_id, &code)
+                .await
+                .unwrap());
+            assert!(
+                !codes::verify_and_consume(&db, user_id, &code)
+                    .await
+                    .unwrap(),
+                "the refused notice gave the spent code back"
+            );
+
+            assert!(user_ops::record_failed_login(&db, user_id, 1)
+                .await
+                .unwrap());
+            let locked = user_ops::find_by_id(&db, user_id).await.unwrap().unwrap();
+            assert_eq!(locked.login_attempts, 1);
+            assert!(
+                locked
+                    .locked_until
+                    .is_some_and(|until| until > chrono::Utc::now()),
+                "the refused notice undid the lock"
+            );
+            assert_eq!(notices_of(&db, user_id).await, [""; 0]);
+        }
+    })
+    .await;
+    stop_refusing_notices(&db, &trigger).await;
+    if let Err(error) = refused {
+        std::panic::resume_unwind(error.into_panic());
+    }
+
+    // The same account gets its notice once the queue takes it, so the trigger
+    // is what refused the two above.
+    assert!(codes::verify_and_consume(&db, user_id, &backup_codes[1])
+        .await
+        .unwrap());
+    assert_eq!(notices_of(&db, user_id).await, ["backup_code_used"]);
+
+    // Expire the refused lock and race five contenders that each qualify to
+    // open a new window: only the winner queues one account_locked notice.
+    let mut expired: rg_db::entities::user::ActiveModel = user_ops::find_by_id(&db, user_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    expired.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    expired.update(&db).await.unwrap();
+    let (a, b, c, d, e) = tokio::join!(
+        user_ops::record_failed_login(&db, user_id, 1),
+        user_ops::record_failed_login(&db, user_id, 1),
+        user_ops::record_failed_login(&db, user_id, 1),
+        user_ops::record_failed_login(&db, user_id, 1),
+        user_ops::record_failed_login(&db, user_id, 1),
+    );
+    for result in [a, b, c, d, e] {
+        assert!(result.expect("concurrent failed login after expiry"));
+    }
+    let mut keys = notices_of(&db, user_id).await;
+    keys.sort();
+    assert_eq!(keys, ["account_locked", "backup_code_used"]);
+}
+
+async fn notices_of(db: &DatabaseConnection, user_id: i64) -> Vec<String> {
+    use rg_db::entities::notification_delivery as delivery;
+    delivery::Entity::find()
+        .filter(delivery::Column::UserId.eq(user_id))
+        .all(db)
+        .await
+        .expect("read the notices of the account")
+        .into_iter()
+        .map(|row| row.event_key)
+        .collect()
+}
+
+/// Refuse the notices of one account and nobody else's: the database is shared
+/// with the tests that run beside this one.
+async fn refuse_notices_of(db: &DatabaseConnection, trigger: &str, user_id: i64) {
+    let statements = match db.get_database_backend() {
+        DatabaseBackend::Postgres => vec![
+            format!(
+                "CREATE FUNCTION {trigger}_fn() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'fixture notice refused'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON notification_deliveries \
+                 FOR EACH ROW WHEN (NEW.user_id = {user_id}) EXECUTE FUNCTION {trigger}_fn()"
+            ),
+        ],
+        DatabaseBackend::MySql => vec![format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON notification_deliveries FOR EACH ROW \
+             BEGIN IF NEW.user_id = {user_id} THEN \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture notice refused'; \
+             END IF; END"
+        )],
+        other => panic!("expected a server database, got {other:?}"),
+    };
+    for statement in statements {
+        db.execute_unprepared(&statement)
+            .await
+            .expect("install the refusing trigger");
+    }
+}
+
+async fn stop_refusing_notices(db: &DatabaseConnection, trigger: &str) {
+    let statements = match db.get_database_backend() {
+        DatabaseBackend::Postgres => vec![
+            format!("DROP TRIGGER IF EXISTS {trigger} ON notification_deliveries"),
+            format!("DROP FUNCTION IF EXISTS {trigger}_fn()"),
+        ],
+        _ => vec![format!("DROP TRIGGER IF EXISTS {trigger}")],
+    };
+    for statement in statements {
+        db.execute_unprepared(&statement)
+            .await
+            .expect("drop the refusing trigger");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn audited_account_and_organization_policy_transitions_are_portable() {
@@ -7428,9 +7650,48 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .await
         .expect("read locked user")
         .expect("locked user exists");
+    use rg_db::entities::notification_delivery as delivery;
+    use sea_orm::PaginatorTrait;
+    let notices = || {
+        delivery::Entity::find()
+            .filter(delivery::Column::UserId.eq(user.id))
+            .filter(delivery::Column::EventKey.eq("account_locked"))
+            .filter(delivery::Column::Channel.eq("email"))
+    };
+    assert_eq!(notices().count(&db).await.unwrap(), 1);
     assert_eq!(locked_user.login_attempts, 5);
     assert!(locked_user.locked_until.is_some());
-    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &locked_user)
+    // Shorten the lock so extending it is visible even on a seconds-only DB.
+    let mut shortened: rg_db::entities::user::ActiveModel = locked_user.into();
+    shortened.locked_until = Set(chrono::DateTime::from_timestamp(
+        chrono::Utc::now().timestamp() + 60,
+        0,
+    ));
+    let locked_user = shortened.update(&db).await.expect("shorten lock window");
+    assert!(rg_db::ops::user_ops::record_failed_login(&db, user.id, 5)
+        .await
+        .expect("record failed login inside standing lock"));
+    let still_locked = rg_db::ops::user_ops::find_by_id(&db, user.id)
+        .await
+        .expect("read still-locked user")
+        .expect("still-locked user exists");
+    assert_eq!(
+        still_locked.locked_until, locked_user.locked_until,
+        "a failure inside the lock moved its end"
+    );
+    assert_eq!(still_locked.login_attempts, 5);
+    let mut expired: rg_db::entities::user::ActiveModel = still_locked.into();
+    expired.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    expired.update(&db).await.unwrap();
+    assert!(rg_db::ops::user_ops::record_failed_login(&db, user.id, 1)
+        .await
+        .unwrap());
+    assert_eq!(notices().count(&db).await.unwrap(), 1);
+    let relocked = rg_db::ops::user_ops::find_by_id(&db, user.id)
+        .await
+        .expect("read relocked user")
+        .expect("relocked user exists");
+    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &relocked)
         .await
         .expect("reset failed logins")
         .expect("locked user remains open");

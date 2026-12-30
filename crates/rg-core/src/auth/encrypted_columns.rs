@@ -38,6 +38,10 @@ macro_rules! with_encrypted_columns {
                 "notification_deliveries.previous_destination_encrypted", optional;
             notification_delivery, PreviousTokenEncrypted, previous_token_encrypted,
                 "notification_deliveries.previous_token_encrypted", optional;
+            retired_notification_warning, DestinationEncrypted, destination_encrypted,
+                "retired_notification_warnings.destination_encrypted", required;
+            retired_notification_warning, TokenEncrypted, token_encrypted,
+                "retired_notification_warnings.token_encrypted", optional;
             user, TotpSecret, totp_secret,
                 "users.totp_secret", optional;
             // The same secret one step earlier: `POST /users/mfa/setup` seals
