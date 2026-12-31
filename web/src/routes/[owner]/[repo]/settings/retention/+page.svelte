@@ -1,11 +1,14 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { ciRetention, type CiRetentionPolicy } from '#lib/api/client.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
+  import { createConfirmer } from '#lib/confirm.svelte';
   import { createT } from '#lib/i18n';
 
   const t = createT();
+  const confirmer = createConfirmer();
 
   const owner = $derived(page.params.owner!);
   const repo = $derived(page.params.repo!);
@@ -114,6 +117,19 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
+    if (!(await confirmer.ask({
+      title: t('settings.retention.cleanup_title'),
+      message: t('settings.retention.cleanup_confirm'),
+      confirmLabel: t('settings.retention.cleanup_accept'),
+      details: {
+        title: t('settings.retention.cleanup_what'),
+        lines: [
+          t('settings.retention.cleanup_artifacts'),
+          t('settings.retention.cleanup_caches'),
+          t('settings.retention.cleanup_logs'),
+        ],
+      },
+    })) || busy || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
     try {
       busy = true;
       error = '';
@@ -162,4 +178,6 @@
     </form>
   {/if}
 </div>
+
+<ConfirmModal {confirmer} />
 <style>.settings-page{max-width:760px}header{margin-bottom:24px}header p{color:var(--text-secondary)}form{display:grid;gap:10px;max-width:520px}input{padding:8px 10px}small{color:var(--text-secondary)}.actions{display:flex;gap:8px;margin-top:8px}.message{padding:12px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius)}</style>

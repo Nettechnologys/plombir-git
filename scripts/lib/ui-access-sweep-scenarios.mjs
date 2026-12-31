@@ -1448,6 +1448,7 @@ const repoRetention = privileged(
     await context.fill('#log-days', '90');
     await context.clickByText('form button', 'Save policy');
     await context.clickByText('form button', 'Clean expired storage now');
+    await context.click('.confirm-modal-accept');
   },
   (context) => requestSequence(context, [
     [settingsApi(context, '/actions/retention')],

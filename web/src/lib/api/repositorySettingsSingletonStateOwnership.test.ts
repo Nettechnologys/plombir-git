@@ -278,6 +278,11 @@ describe('repository settings singleton state ownership', () => {
 		expect(days().value).toBe('');
 
 		await click(button(rendered.container, 'Clean expired storage now'));
+		expect(document.querySelectorAll('.confirm-modal-details li')).toHaveLength(3);
+		await answerConfirm(false);
+		expect(ciRetention.cleanup).not.toHaveBeenCalled();
+		await click(button(rendered.container, 'Clean expired storage now'));
+		await answerConfirm();
 		expect(rendered.container.textContent).toContain('the logs of 3 job(s)');
 	});
 

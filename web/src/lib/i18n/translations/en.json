@@ -1794,7 +1794,14 @@
       "cleanup": "Clean expired storage now",
       "saved": "Retention policy saved. New uploads use the updated lifetime; for logs it holds at once.",
       "cleaned": "Deleted {artifacts} artifact(s), {caches} cache entry(s) and the logs of {logs} job(s).",
-      "cleanup_failures": "{count} item(s) could not be safely removed."
+      "cleanup_failures": "{count} item(s) could not be safely removed.",
+      "cleanup_title": "Clean expired storage",
+      "cleanup_confirm": "Everything past its saved lifetime is deleted now and cannot be brought back. Changes of this form that are not saved do not count.",
+      "cleanup_what": "This deletes, of this repository:",
+      "cleanup_artifacts": "expired artifacts",
+      "cleanup_caches": "caches that nothing has used for too long",
+      "cleanup_logs": "the logs of jobs that ended too long ago, unless logs are kept for good",
+      "cleanup_accept": "Delete expired data"
     },
     "label_color_swatch": "Color {color}",
     "confirm_delete_title": "Confirm Delete",
