@@ -100,12 +100,13 @@ does one by anybody whose change it is:
 | **Everybody who pushed** a branch to a commit that is in the pull request now | yes — not only the last to push; on any branch of the repository the head is in, or of the base; by `git push`, forced or not, the branches API, the web editor or an applied suggestion | the server's own record of the push |
 | The **author** and the **committer** named in such a commit | yes, by the e-mail of their account, in any case of letters | the commit |
 | The owner of a **bot** that did any of the above | yes, also after the bot is deleted | the bot's account when it pushed |
+| Whoever **added the deploy key** a branch was pushed with | yes, while the account exists when the key pushes | the key when it pushed |
 | Whoever **started the agent run** that opened the pull request, worked on it or pushed to it | yes — by assigning the issue or by a mention | the run |
 | Somebody in a **`Co-authored-by:`** line | **no** | — |
 
 The refused merge names each approval that did not count and says why.
 
-Three of these deserve a reason:
+Some of these deserve a reason:
 
 - **The push decides, not the e-mail.** The names in a commit are whatever the
   committer's configuration says, so they prove nothing. They only ever take an
@@ -119,6 +120,11 @@ Three of these deserve a reason:
 - **A co-author stays a reviewer.** Anyone writes that line about anyone, and
   this server writes the reviewer's name there when their suggestion is applied.
   Counting it would take away the approval of whoever reviews with suggestions.
+- **A deploy key that can write is a shared secret.** The server knows who added it, not
+  who has it, so the approval of somebody else who pushed with it counts. Where approvals
+  are required, give a robot an account of its own rather than a key: a bot has an owner,
+  who is held to what it pushes. Do not keep such a key where people who may approve can
+  read it, as in the secrets of a repository they can write workflows for.
 - **A deleted account still pushed.** It cannot approve any more, and nobody
   else's approval is mistaken for its own.
 

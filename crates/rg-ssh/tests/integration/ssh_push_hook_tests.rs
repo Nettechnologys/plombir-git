@@ -500,6 +500,8 @@ async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_ho
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_push_webhook_names_the_account_behind_the_ssh_key() {
     use rg_core::webhook::service::{self, CreateWebhookRequest};
+    use rg_db::entities::branch_push;
+    use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
 
     let fixture = crate::ssh_failure_semantics_tests::fixture_with(|config| {
         config.post_push = Some(Arc::new(rg_core::push_hooks::PostPushContext {
@@ -613,6 +615,21 @@ async fn the_push_webhook_names_the_account_behind_the_ssh_key() {
         assert!(pushed.success(), "{branch}: {}", pushed.stderr_str());
 
         let refname = format!("refs/heads/{branch}");
+        let recorded = branch_push::Entity::find()
+            .filter(branch_push::Column::RefName.eq(&refname))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("the push is on record");
+        // The key is no account's, and the record says who added it.
+        let (pusher, owner) = match sender {
+            Some(_) => (Some(repo.owner_id), None),
+            None => (None, Some(repo.owner_id)),
+        };
+        assert_eq!(
+            (recorded.pusher_id, recorded.pusher_owner_id),
+            (pusher, owner)
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let sent = loop {
             let sent = service::list_deliveries(db, hook.id)

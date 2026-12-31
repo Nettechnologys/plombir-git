@@ -671,6 +671,7 @@ async fn current_git_push_policy(
         &state.db_pools(),
         repo_id,
         actor_id,
+        None,
         token_kept_off_protected,
         grant.and_then(|grant| grant.write_ref_prefix()),
         grant.and_then(|grant| grant.agent_run_attempt_id()),

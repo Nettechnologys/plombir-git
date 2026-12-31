@@ -3801,6 +3801,7 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
             &db,
             repository,
             Some(bot.id),
+            None,
             false,
             None,
             None,

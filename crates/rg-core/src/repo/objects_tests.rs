@@ -98,6 +98,7 @@ impl Fixture {
             &self.db,
             self.repository.id,
             Some(self.owner.id),
+            None,
             false,
             None,
             None,

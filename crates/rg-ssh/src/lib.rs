@@ -1426,7 +1426,7 @@ impl OpenPush {
         if self.shared.instance_settings.get(db).await.maintenance_mode {
             return Err(GitServiceError::NotOffered(PUSH_UNDER_MAINTENANCE));
         }
-        load_push_policy(&self.shared, repo.id, self.identity.user_id()).await
+        load_push_policy(&self.shared, repo.id, &self.identity).await
     }
 }
 
@@ -1566,6 +1566,13 @@ impl AuthenticatedIdentity {
         match self {
             Self::User { user_id, .. } => Some(*user_id),
             Self::DeployKey { .. } => None,
+        }
+    }
+
+    fn deploy_key_id(&self) -> Option<i64> {
+        match self {
+            Self::User { .. } => None,
+            Self::DeployKey { key_id } => Some(*key_id),
         }
     }
 }
@@ -3182,7 +3189,7 @@ async fn load_receive_pack_context(
     let actor_id = identity.user_id();
 
     Ok(ReceivePackContext {
-        policy: load_push_policy(shared, repo_id, actor_id).await?,
+        policy: load_push_policy(shared, repo_id, identity).await?,
         open: OpenPush {
             shared: shared.clone(),
             identity: identity.clone(),
@@ -3195,7 +3202,7 @@ async fn load_receive_pack_context(
     })
 }
 
-/// The policy a push of `actor_id` meets at this moment.
+/// The policy a push of `identity` meets at this moment.
 ///
 /// A rule whose stored allow-list does not decode refuses the push as a server
 /// failure: rejecting the ref instead would blame the pusher for a broken row,
@@ -3204,12 +3211,13 @@ async fn load_receive_pack_context(
 async fn load_push_policy(
     shared: &SharedState,
     repo_id: i64,
-    actor_id: Option<i64>,
+    identity: &AuthenticatedIdentity,
 ) -> std::result::Result<PushPolicy, GitServiceError> {
     rg_core::branch_protection::push_rules::load_receive_pack_policy(
         &rg_core::db::Db::new(shared.db.as_ref().clone(), shared.db_write.as_ref().clone()),
         repo_id,
-        actor_id,
+        identity.user_id(),
+        identity.deploy_key_id(),
         false,
         None,
         None,

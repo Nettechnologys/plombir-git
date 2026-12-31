@@ -84,6 +84,7 @@ impl ServerSideCommitPolicy {
             db,
             repo_id,
             Some(actor_id),
+            None,
             crate::auth::credential_context::current()
                 .and_then(|context| context.agent_run_attempt_id),
         )

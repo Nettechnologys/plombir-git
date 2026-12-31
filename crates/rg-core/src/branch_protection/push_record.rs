@@ -43,7 +43,7 @@ use std::pin::Pin;
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
-use rg_db::ops::{branch_push_ops, pull_request_ops, user_ops};
+use rg_db::ops::{branch_push_ops, deploy_key_ops, pull_request_ops, user_ops};
 use rg_git::protocol::receive_pack::{BeforePublish, HeldWhilePublishing, RefUpdate};
 
 use crate::db::DbPools;
@@ -55,22 +55,24 @@ pub(super) struct PushRecord {
     db: DatabaseConnection,
     repo_id: i64,
     pusher_id: Option<i64>,
-    /// Whose bot the pusher is. Read here and not when the row is written:
-    /// the bot can be deleted while its push is still being received.
+    /// Whose bot the pusher is, or who added the deploy key. Read here and not when
+    /// the row is written: either can be deleted while the push is still being
+    /// received.
     pusher_owner_id: Option<i64>,
     agent_run_attempt_id: Option<i64>,
 }
 
 impl PushRecord {
-    /// `pusher_id` is `None` for a deploy key, which is no account's.
+    /// `pusher_id` is `None` for a push with `deploy_key_id`, which is no account's.
     pub(super) async fn load(
         db: &impl DbPools,
         repo_id: i64,
         pusher_id: Option<i64>,
+        deploy_key_id: Option<i64>,
         agent_run_attempt_id: Option<i64>,
     ) -> Result<Self> {
-        let pusher_owner_id = match pusher_id {
-            Some(id) => {
+        let pusher_owner_id = match (pusher_id, deploy_key_id) {
+            (Some(id), _) => {
                 user_ops::find_by_id(db.read(), id)
                     .await?
                     // An account deleted since it signed in: its owner, if it
@@ -78,7 +80,14 @@ impl PushRecord {
                     .with_context(|| format!("account {id}, which is pushing, is gone"))?
                     .bot_owner_id
             }
-            None => None,
+            // `None` once that account has been deleted.
+            (None, Some(id)) => {
+                deploy_key_ops::find_by_id(db.read(), id)
+                    .await?
+                    .with_context(|| format!("deploy key {id}, which is pushing, is gone"))?
+                    .created_by_id
+            }
+            (None, None) => None,
         };
         Ok(Self {
             db: db.write().clone(),

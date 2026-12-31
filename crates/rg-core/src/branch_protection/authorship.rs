@@ -222,7 +222,7 @@ impl ChangeAuthors {
         } else if self.pushers.contains(&person.id) {
             "pushed commits that are in it"
         } else if self.pusher_owners.contains(&person.id) {
-            "owns the bot that pushed commits in it"
+            "owns the bot, or added the deploy key, that pushed commits in it"
         } else if self.run_starters.contains(&person.id) {
             "started the agent run that worked on it"
         } else if self.merged_openers.contains(&person.id) {
@@ -839,12 +839,14 @@ mod tests {
     /// brings more than are read.
     #[tokio::test]
     async fn an_author_only_a_merged_pull_request_names_is_known_or_nobody_is() {
+        use super::super::push_record::PushRecord;
+        use rg_db::entities::deploy_key;
         use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
         let db = crate::test_support::migrated_memory_database().await;
         let root = tempfile::tempdir().unwrap();
         let mut people = Vec::new();
-        for name in ["alice", "bob", "carol", "eve"] {
+        for name in ["alice", "bob", "carol", "eve", "dave"] {
             let email = format!("{name}@example.test");
             people.push(
                 user_ops::create_user(&db, name, &email, "", name)
@@ -852,7 +854,7 @@ mod tests {
                     .unwrap(),
             );
         }
-        let [alice, bob, carol, eve] = people.try_into().unwrap();
+        let [alice, bob, carol, eve, dave] = people.try_into().unwrap();
         let now = chrono::Utc::now();
         let base = repo_ops::create(
             &db,
@@ -935,6 +937,32 @@ mod tests {
             authors.part_of(&db, &carol).await.unwrap(),
             Some("is the author or committer of commits in it")
         );
+
+        // Whoever added a deploy key answers for what is pushed with it, while that is
+        // known.
+        for added_by in [None, Some(alice.id)] {
+            let key = deploy_key::ActiveModel {
+                repo_id: Set(base.id),
+                created_by_id: Set(added_by),
+                title: Set("robot".into()),
+                public_key: Set(format!("ssh-ed25519 {added_by:?}")),
+                fingerprint: Set(format!("SHA256:{added_by:?}")),
+                read_only: Set(false),
+                created_at: Set(now),
+                ..Default::default()
+            };
+            let key = key.insert(&db).await.unwrap();
+            let push = PushRecord::load(&db, base.id, None, Some(key.id), None);
+            let push = push.await.unwrap();
+            push.write("refs/heads/develop", &squash).await.unwrap();
+
+            let authors = made_by(1, 2).await.unwrap().expect("all of it is read");
+            let part = added_by
+                .map(|_| "owns the bot, or added the deploy key, that pushed commits in it");
+            assert_eq!(authors.part_of(&db, &alice).await.unwrap(), part);
+            assert_eq!(authors.part_of(&db, &dave).await.unwrap(), None);
+        }
+
         for (pull_requests, commits) in [(0, 2), (1, 1)] {
             assert_eq!(
                 made_by(pull_requests, commits).await.unwrap().err(),
@@ -946,10 +974,13 @@ mod tests {
         }
         let own_commits = 0;
         assert_eq!(
-            made_within(Limits { own_commits, ..LIMITS })
-                .await
-                .unwrap()
-                .err(),
+            made_within(Limits {
+                own_commits,
+                ..LIMITS
+            })
+            .await
+            .unwrap()
+            .err(),
             Some(Untold::TooManyCommits(own_commits))
         );
         for gone in [Some("b".repeat(40)), None] {

@@ -123,7 +123,7 @@ pub async fn refs_held_from_agent_run(
 }
 
 /// Everything `receive-pack` must hold one push to in `repo_id`, for the
-/// account `actor_id` (`None` for a deploy key).
+/// account `actor_id`, or for `deploy_key_id`, which acts for no account.
 ///
 /// `token_kept_off_protected` is the credential's own narrowing — a personal
 /// access token kept off protected branches is refused every one of them
@@ -149,11 +149,13 @@ pub async fn load_receive_pack_policy(
     db: &impl DbPools,
     repo_id: i64,
     actor_id: Option<i64>,
+    deploy_key_id: Option<i64>,
     token_kept_off_protected: bool,
     write_ref_prefix: Option<&str>,
     agent_run_attempt_id: Option<i64>,
 ) -> Result<PushPolicy> {
-    let record = PushRecord::load(db, repo_id, actor_id, agent_run_attempt_id).await?;
+    let record =
+        PushRecord::load(db, repo_id, actor_id, deploy_key_id, agent_run_attempt_id).await?;
     let db = db.read();
     let mut rejected_refs = Vec::new();
     if let Some(reason) = crate::mirror::write_guard::read_only_reason(db, repo_id).await? {
