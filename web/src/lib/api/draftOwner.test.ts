@@ -211,10 +211,19 @@ describe.each([
 		await edit(11, 'Put better');
 		await readAgain();
 		expect(element<HTMLTextAreaElement>(shown(), '.comment-edit-input').value).toBe('Put better');
-		api.get.mockRejectedValueOnce(new ApiError('not found', 404));
+		api.get.mockRejectedValueOnce(new ApiError('not found', 404, 'NOT_FOUND'));
 		await readAgain();
 		expect(shown().querySelector('.comment-edit-input')).toBeNull();
 		await retry();
+		expect(element<HTMLTextAreaElement>(shown(), '.comment-edit-input').value).toBe('Put better');
+	});
+
+	it.each([401, 403, 404])('stays through a %i that is not the answer of the server', async (status) => {
+		rendered = await renderComponent(page);
+		await edit(11, 'Put better');
+		api.get.mockRejectedValueOnce(new ApiError(`HTTP ${status} [server: nginx]`, status));
+		await readAgain();
+		expect(shown().textContent).toContain('[server: nginx]');
 		expect(element<HTMLTextAreaElement>(shown(), '.comment-edit-input').value).toBe('Put better');
 	});
 

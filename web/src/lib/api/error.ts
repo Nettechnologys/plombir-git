@@ -29,10 +29,11 @@ export class ApiError extends Error {
 /**
  * Whether the server said that what was asked for is not there, or not there for
  * this reader: what a page still shows of it is to go. A server that is away or
- * broken says nothing of the kind.
+ * broken says nothing of the kind, and neither does a proxy in front of it, whose
+ * refusal has no `code`.
  */
 export function isGone(error: unknown): boolean {
-  return error instanceof ApiError && [401, 403, 404].includes(error.status);
+  return error instanceof ApiError && error.code !== null && [401, 403, 404].includes(error.status);
 }
 
 /** Whether the server refused because nobody is signed in: the session of the page has ended. */
