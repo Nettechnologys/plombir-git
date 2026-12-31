@@ -41,13 +41,15 @@ fn a_tree_of_any_depth_is_deleted() {
     let kept = temp.path().join("kept");
     std::fs::write(&kept, "kept").unwrap();
 
-    let few = |level: usize| match level {
-        1 => Some(0o555),
-        200 => Some(0),
-        270 => Some(0o111),
-        _ => None,
+    let few = |level: usize| -> Option<RawMode> {
+        match level {
+            1 => Some(0o555),
+            200 => Some(0),
+            270 => Some(0o111),
+            _ => None,
+        }
     };
-    let every = |level: usize| Some([0, 0o555, 0o111, 0o300][level % 4]);
+    let every = |level: usize| -> Option<RawMode> { Some([0, 0o555, 0o111, 0o300][level % 4]) };
     let deep = temp.path().join("deep");
     for (depth, mode) in [
         (270, &few as &dyn Fn(usize) -> Option<RawMode>),
