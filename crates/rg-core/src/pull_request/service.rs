@@ -160,7 +160,8 @@ pub async fn create_pr(
                 .ok_or_else(|| {
                     crate::error::forbidden("the agent run this token was issued for is gone")
                 })?;
-            if run.result_pull_request_id.is_some() {
+            // A round of review works on the one it was started for.
+            if run.result_pull_request_id.or(run.pull_request_id).is_some() {
                 return Err(crate::error::conflict(
                     "this agent run already has its pull request",
                 ));

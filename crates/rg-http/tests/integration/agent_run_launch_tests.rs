@@ -5919,6 +5919,50 @@ async fn an_iterations_token_writes_its_pull_requests_branch_and_no_other() {
     }
 }
 
+/// A round of review goes on with the pull request it was started for, and opens no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_of_review_opens_no_pull_request() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.line_comment(&f.alice, pr.number, "@alice-agent again")
+        .await;
+    let round = f.runs_by_id().await.remove(1);
+    let attempt = f.attempts(round.id).await.remove(0);
+    let branch = round.write_ref_prefix.clone().unwrap();
+    let issued = f.issue_run_token(attempt.id, &branch).await.unwrap();
+
+    let listed = f
+        .http
+        .post(format!("{}/api/v1/mcp", f.base))
+        .bearer_auth(&issued.raw)
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(listed.contains("\"write_file\""), "{listed}");
+    assert!(!listed.contains("\"create_pr\""), "{listed}");
+
+    let refused = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
+        .bearer_auth(&issued.raw)
+        .json(&serde_json::json!({
+            "title": "Another", "head": pr.head_branch, "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409, "{}", refused.text().await.unwrap());
+    let pulls = rg_db::entities::pull_request::Entity::find()
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert_eq!(pulls.len(), 1);
+}
+
 /// A reader's mention starts nothing and gets no answer: the bot does not
 /// talk to strangers. The refusal is in the audit log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
