@@ -1498,7 +1498,7 @@ jobs:
           # A here-string, not `printf | grep -q`: on a long file list grep
           # stops at the first match, printf dies of SIGPIPE, and pipefail
           # turns "an input changed" into a skipped image build.
-          if grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|web/|scripts/openapi-interface-smoke\.mjs|\.github/workflows/regression\.yml)' <<<"${changed}"; then
+          if grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|web/|LICENSE|NOTICE|scripts/build-version\.rs|scripts/openapi-interface-smoke\.mjs|\.github/workflows/regression\.yml)' <<<"${changed}"; then
             echo "build=true" >>"${GITHUB_OUTPUT}"
             echo "An input of the image build changed — building."
           else

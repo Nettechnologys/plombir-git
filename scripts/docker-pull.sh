@@ -19,7 +19,30 @@ fi
 
 PAUSES=(5 15 45)
 # A connection that hangs would otherwise take the whole time of the job.
-ATTEMPT_SECS=300
+ATTEMPT_SECS="${DOCKER_PULL_ATTEMPT_SECS:-300}"
+
+# Run a command, and end it when it takes longer than so many seconds. `timeout` is of
+# GNU coreutils, which macOS does not come with.
+within() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${secs}" "$@"
+    return
+  fi
+  "$@" &
+  local running=$!
+  local deadline=$((SECONDS + secs))
+  while kill -0 "${running}" 2>/dev/null; do
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      kill "${running}" 2>/dev/null || true
+      wait "${running}" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+  done
+  wait "${running}"
+}
 
 for image in "$@"; do
   if [ -z "${image}" ]; then
@@ -30,7 +53,7 @@ for image in "$@"; do
     continue
   fi
   attempt=0
-  until timeout "${ATTEMPT_SECS}" docker pull --quiet "${image}" >&2; do
+  until within "${ATTEMPT_SECS}" docker pull --quiet "${image}" >&2; do
     if [ "${attempt}" -eq "${#PAUSES[@]}" ]; then
       echo "❌ ${image} could not be pulled in $((attempt + 1)) attempts. The reason docker gives is above; nothing was started from the image." >&2
       exit 1

@@ -234,6 +234,13 @@ fixture(
   null,
 );
 
+fixture(
+  'an input of the image that its build is not run for is red',
+  '.github/workflows/regression.yml',
+  (source) => source.replace('scripts/build-version\\.rs|', ''),
+  'Dockerfile copies `scripts/build-version.rs`',
+);
+
 if (failures > 0) {
   console.error(`\n${failures} fixture(s) did not behave — the CI image pins check has stopped asserting what it claims.`);
   process.exit(1);

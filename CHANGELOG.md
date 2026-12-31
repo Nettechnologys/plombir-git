@@ -60,6 +60,8 @@ outlive account deletion.
 - The merge queue merges onto the commit of the base branch that the merge group was
   checked on. When the branch has moved since, the group is built and checked again on
   the new tip, by whichever strategy the pull request is merged.
+- `scripts/docker-pull.sh`, which the checks that start a container use, works on a
+  machine without `timeout`, as macOS, and ends a pull that hangs there too.
 
 ### Security
 

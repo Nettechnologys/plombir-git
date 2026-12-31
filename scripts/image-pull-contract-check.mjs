@@ -11,7 +11,8 @@
 // What is asserted, by running the real files against a `docker` that fails on
 // demand:
 //   1. `scripts/docker-pull.sh` waits out a short outage, names the image after
-//      a long one, asks for nothing the daemon has, and is silent on stdout;
+//      a long one, asks for nothing the daemon has, and is silent on stdout. It
+//      ends a pull that hangs, on a machine without `timeout` (macOS) as well;
 //   2. the step of regression.yml that runs the live import tests, taken from
 //      the workflow as the runner would take it, goes on after one failed pull,
 //      and stops before the test when the server could not be started;
@@ -20,9 +21,9 @@
 //      when the command inside it failed.
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { scratchDir } from './lib/scratch-dir.mjs';
@@ -38,13 +39,15 @@ function expect(condition, message, output = '') {
 
 // ── The stand: programs that write down what they were asked ──
 
-// `docker pull` of an image holding $FAIL_IMAGE fails $FAIL_TIMES times.
+// `docker pull` of an image holding $FAIL_IMAGE fails $FAIL_TIMES times, and one of
+// $HANG_IMAGE does not end by itself.
 const DOCKER = `#!/usr/bin/env bash
 echo "docker $*" >>"$STAND/calls"
 case "$1" in
   image) grep -qxF "$3" "$STAND/present" 2>/dev/null; exit ;;
   pull)
     image="\${!#}"
+    if [ "$image" = "$HANG_IMAGE" ]; then exec /bin/sleep 60; fi
     if [ -n "$FAIL_IMAGE" ] && [[ "$image" == *"$FAIL_IMAGE"* ]]; then
       failed="$(cat "$STAND/failed" 2>/dev/null || echo 0)"
       if [ "$failed" -lt "$FAIL_TIMES" ]; then
@@ -79,7 +82,17 @@ echo "sleep $*" >>"$STAND/calls"
 `;
 const NOTHING = '#!/usr/bin/env bash\n';
 
-function stand() {
+// What `scripts/docker-pull.sh` and the programs above need of the machine.
+const TOOLS = ['bash', 'cat', 'grep'];
+
+function onPath(name) {
+  const found = process.env.PATH.split(delimiter).map((at) => join(at, name)).find((file) => existsSync(file));
+  if (!found) throw new Error(`${name} is not on the PATH`);
+  return found;
+}
+
+// Without `timeout` there is nothing on the PATH but the stand and TOOLS.
+function stand({ hasTimeout = true } = {}) {
   const directory = scratchDir(join(tmpdir(), 'plombir-git-image-pull-'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
@@ -88,22 +101,27 @@ function stand() {
     writeFileSync(join(bin, name), body);
     chmodSync(join(bin, name), 0o755);
   }
+  if (!hasTimeout) {
+    for (const name of TOOLS) symlinkSync(onPath(name), join(bin, name));
+  }
   return {
     has(image) {
       writeFileSync(join(directory, 'present'), `${image}\n`);
     },
-    run(args, { failImage = '', failTimes = 0, failRun = '' } = {}) {
+    run(args, { failImage = '', failTimes = 0, failRun = '', hangImage = '' } = {}) {
       const result = spawnSync('bash', args, {
         cwd: root,
         encoding: 'utf8',
         timeout: 60_000,
         env: {
           ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
+          PATH: hasTimeout ? `${bin}:${process.env.PATH}` : bin,
           STAND: directory,
           FAIL_IMAGE: failImage,
           FAIL_TIMES: String(failTimes),
           FAIL_RUN: failRun,
+          HANG_IMAGE: hangImage,
+          DOCKER_PULL_ATTEMPT_SECS: hangImage ? '1' : '',
           GITEA_LIVE_IMAGE: '',
         },
       });
@@ -123,27 +141,36 @@ const count = (calls, start) => calls.filter((call) => call.startsWith(start)).l
 // ── 1. The helper ──
 const PULL = 'scripts/docker-pull.sh';
 const IMAGE = 'registry.example/forge:1';
-{
-  const once = stand().run([PULL, IMAGE], { failImage: IMAGE, failTimes: 1 });
-  expect(once.status === 0, `${PULL} gives up after one failed pull`, once.output);
-  expect(count(once.calls, 'docker pull') === 2, `${PULL} does not pull again after one failure`, once.calls.join('\n'));
-  expect(count(once.calls, 'sleep') === 1, `${PULL} asks again without waiting`, once.calls.join('\n'));
-  expect(once.stdout === '', `${PULL} writes to stdout, which its callers evaluate`, once.stdout);
+for (const [hasTimeout, where] of [[true, ''], [false, ' without `timeout`']]) {
+  const helper = `${PULL}${where}`;
+  const once = stand({ hasTimeout }).run([PULL, IMAGE], { failImage: IMAGE, failTimes: 1 });
+  expect(once.status === 0, `${helper} gives up after one failed pull`, once.output);
+  expect(count(once.calls, 'docker pull') === 2, `${helper} does not pull again after one failure`, once.calls.join('\n'));
+  // The pause, not the seconds in which a pull is looked at.
+  expect(count(once.calls, 'sleep 5') === 1, `${helper} asks again without waiting`, once.calls.join('\n'));
+  expect(once.stdout === '', `${helper} writes to stdout, which its callers evaluate`, once.stdout);
 
-  const never = stand().run([PULL, IMAGE, 'other:1'], { failImage: IMAGE, failTimes: 1000 });
-  expect(never.status === 1, `${PULL} succeeds without the image (exit ${never.status})`, never.output);
+  const never = stand({ hasTimeout }).run([PULL, IMAGE, 'other:1'], { failImage: IMAGE, failTimes: 1000 });
+  expect(never.status === 1, `${helper} succeeds without the image (exit ${never.status})`, never.output);
   expect(
     never.output.includes(`${IMAGE} could not be pulled`) && never.output.includes('TLS handshake timeout'),
-    `${PULL} does not name the image and what docker said of it`,
+    `${helper} does not name the image and what docker said of it`,
     never.output,
   );
 
-  const local = stand();
+  const hangs = stand({ hasTimeout }).run([PULL, IMAGE], { hangImage: IMAGE });
+  expect(
+    hangs.status === 1 && count(hangs.calls, 'docker pull') === 4 && hangs.output.includes(`${IMAGE} could not be pulled`),
+    `${helper} does not end a pull that hangs (exit ${hangs.status})`,
+    hangs.output,
+  );
+
+  const local = stand({ hasTimeout });
   local.has(IMAGE);
   const kept = local.run([PULL, IMAGE], { failImage: IMAGE, failTimes: 1000 });
   expect(
     kept.status === 0 && count(kept.calls, 'docker pull') === 0,
-    `${PULL} asks the registry for an image the daemon has`,
+    `${helper} asks the registry for an image the daemon has`,
     kept.output,
   );
 }
