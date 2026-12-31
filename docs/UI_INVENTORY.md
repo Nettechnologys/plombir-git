@@ -1658,7 +1658,7 @@ CI runners, and webhooks. A browser test cannot cover these routes.
 | POST | `/api/v1/repos/{owner}/{name}/packages/npm/publish` | `RepoWrite` | rust |
 | GET | `/api/v1/repos/{owner}/{name}/packages/npm/list` | `RepoRead` | rust |
 | GET | `/api/v1/repos/{owner}/{name}/packages/npm/-/npm/v1/attestations/{package_spec}` | `RepoRead` | rust |
-| GET | `/api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}` | `RepoRead` | rust+web+smoke |
+| GET | `/api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}` | `RepoRead` | rust+smoke |
 | PUT | `/api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}` | `RepoWrite` | rust |
 | PUT | `/api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}/-rev/{revision}` | `RepoWrite` | **—** |
 | DELETE | `/api/v1/repos/{owner}/{name}/packages/npm/{pkg_name}/-rev/{revision}` | `RepoWrite` | **—** |
