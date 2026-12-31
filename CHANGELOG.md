@@ -34,6 +34,9 @@ outlive account deletion.
 - The right to write is checked again in the transaction that sets labels, a milestone
   or assignees of an issue. An assignee somebody else changed at the same time is a
   `409`.
+- In a job with an `image:`, a step gets a secret only when the workflow names it for
+  that step, as in a job on the host. A script that reads one the step does not name
+  finds it empty: name it in the step's `env:`, or in the job's `env:` for every step.
 
 ### Fixed
 

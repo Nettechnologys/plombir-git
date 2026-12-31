@@ -4224,13 +4224,14 @@ pub async fn run_job_steps(
         .map(|notice| format!("[plombir-git-runner] {notice}\n"))
         .unwrap_or_default();
     let home = support.container_home(job_env);
+    let shared_env = shared_by_the_steps(job_env, secrets);
     let job = crate::docker_job::JobContainer {
         name: image.name,
         image: image.image,
         script: "",
         workspace,
         user,
-        variables: job_env,
+        variables: &shared_env,
         limits: image.limits,
         temp: Some(&directory.temp),
         actions: Some(&directory.actions),
@@ -4317,6 +4318,20 @@ fn with_unset_secrets(
         }
     }
     env
+}
+
+/// The variables of the job's container: those every step gets. A secret is given to the
+/// steps that name it ([`step_environment`]). A job that does not say which of its
+/// variables are secrets keeps them all.
+fn shared_by_the_steps(
+    job_env: &[(String, String)],
+    secrets: Option<&BTreeSet<String>>,
+) -> Vec<(String, String)> {
+    job_env
+        .iter()
+        .filter(|(name, _)| secrets.is_none_or(|secrets| !secrets.contains(name)))
+        .cloned()
+        .collect()
 }
 
 fn failed_job(exit_code: i32, log: String) -> JobRun {

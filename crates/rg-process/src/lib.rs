@@ -31,6 +31,8 @@ pub mod held_directory;
 #[cfg(all(test, unix))]
 mod image_entrypoint_tests;
 pub mod image_reference;
+#[cfg(all(test, unix))]
+mod job_container_tests;
 pub mod job_directory;
 #[cfg(all(test, unix))]
 mod job_directory_tests;

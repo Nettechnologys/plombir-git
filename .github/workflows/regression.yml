@@ -314,6 +314,7 @@ jobs:
           cargo nextest run -p rg-process --run-ignored only
           -E 'test(ci_steps::tests::steps_share_one_container_and_a_timeout_spares_it)
           | test(ci_steps::tests::a_container_job_writes_to_its_workspace_on_any_daemon)
+          | test(job_container_tests::a_step_in_a_real_container_reads_the_secrets_it_names)
           | test(job_directory_tests::a_container_shares_only_the_files_of_its_steps)
           | test(node_step_tests::an_action_gets_its_inputs_and_is_stopped_whatever_shell_the_image_has)
           | test(node_step_tests::tar_unpacks_the_files_of_another_owner)
