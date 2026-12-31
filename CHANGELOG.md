@@ -66,6 +66,9 @@ outlive account deletion.
 - When Docker refuses to remove the container of a job of steps, the runner tries again
   and does not report the end of the job, or delete its workspace, beside a container
   that may still be at work.
+- Turning on auto-merge for a pull request in the merge queue cancels the pipeline of
+  its merge group and deletes the ref of the group, as taking it out of the queue does,
+  and the timeline says so.
 - Artifacts that a job uploads at the same time cannot take it past its limit of 128.
 - `scripts/docker-pull.sh`, which the checks that start a container use, works on a
   machine without `timeout`, as macOS, and ends a pull that hangs there too.

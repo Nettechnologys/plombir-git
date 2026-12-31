@@ -446,6 +446,65 @@ async fn a_cancellation_compensates_even_when_its_timeline_write_fails() {
     );
 }
 
+/// Turning auto-merge on takes a pull request out of the queue, and that is a
+/// cancellation like any other: its pipeline and its ref go, and it is told of.
+#[tokio::test]
+async fn auto_merge_cleans_up_after_the_queue_entry_it_takes_the_place_of() {
+    let owner = "queue-to-auto-owner";
+    let fixture = QueueFixture::build(owner, "to-auto").await;
+    let queue_url = fixture.queue_url(owner, "to-auto");
+    let queued = reqwest::Client::new()
+        .put(&queue_url)
+        .bearer_auth(&fixture.token)
+        .json(&merge_of(&queue_url, &fixture.token).await)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+    let entry = fixture.entry().await;
+    let pipeline_id = entry
+        .merge_group_pipeline_id
+        .expect("the queue pass must own a merge-group pipeline");
+    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let group_ref_is_there = || {
+        git.run(&["rev-parse", "--verify", &group_ref], Some(&fixture.bare))
+            .unwrap()
+            .success()
+    };
+    assert!(group_ref_is_there(), "the queue pass publishes its group");
+
+    let account = rg_db::ops::user_ops::find_by_username(&fixture.db, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let head = fixture.pull_request().await.head_sha;
+    let enabled = rg_core::pull_request::enable_auto_merge(
+        &fixture.db,
+        &fixture.state.repo_root,
+        fixture.repo_id,
+        1,
+        rg_core::pull_request::MergeStrategy::Merge,
+        account.id,
+        head.as_deref(),
+    )
+    .await
+    .expect("enable auto-merge");
+    assert!(enabled.auto_merge_enabled);
+
+    assert_eq!(fixture.entry().await.status, "canceled");
+    assert_eq!(fixture.pipeline_status(pipeline_id).await, "canceled");
+    assert!(!group_ref_is_there(), "the ref outlived the entry");
+    let told: Vec<_> = rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, fixture.pr_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_type == "merge_queue_canceled")
+        .map(|event| event.actor_id)
+        .collect();
+    assert_eq!(told, [Some(account.id)]);
+}
+
 /// A merge-group pipeline outlives its reason when the PR's head moves under
 /// it: the queue builds a new group commit and the old run keeps its jobs, which
 /// real runners pick up and spend real minutes on for a merge nobody will make.
@@ -2037,6 +2096,7 @@ async fn waiting_auto_merge(owner: &str) -> (QueueFixture, rg_http::AppState) {
     let head = fixture.pull_request().await.head_sha;
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
+        &fixture.state.repo_root,
         fixture.repo_id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -2773,6 +2833,7 @@ async fn a_pipeline_with_a_job_its_group_canceled_is_no_success() {
     let head = fixture.pull_request().await.head_sha;
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
+        &fixture.state.repo_root,
         fixture.repo_id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,

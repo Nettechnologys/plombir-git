@@ -185,6 +185,7 @@ async fn enable_auto_merge(fixture: &Fixture) {
 async fn enable_auto_merge_of(fixture: &Fixture, head: &str) {
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
+        &fixture.repo_root,
         fixture.repo.id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -367,6 +368,7 @@ async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
     let other = lose_the_base(&fixture, 1);
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
+        &fixture.repo_root,
         fixture.repo.id,
         1,
         rg_core::pull_request::MergeStrategy::Rebase,
@@ -685,6 +687,7 @@ async fn a_request_that_names_no_commit_stays_with_the_head_it_began_with() {
     let auto_merge = || {
         enable_auto_merge(
             db,
+            &fixture.repo_root,
             fixture.repo.id,
             1,
             MergeStrategy::Merge,
@@ -975,6 +978,7 @@ pub(crate) mod fork_auto_merge_approval_tests {
 
         rg_core::pull_request::enable_auto_merge(
             &f.db,
+            &f.repo_root,
             f.repo.id,
             1,
             rg_core::pull_request::MergeStrategy::Squash,

@@ -881,6 +881,7 @@ async fn assert_broken_enqueue_event_is_best_effort(event_type: &str, auto_merge
     if auto_merge_enabled {
         rg_core::pull_request::enable_auto_merge(
             &db,
+            &repo_root,
             repo_id,
             1,
             rg_core::pull_request::MergeStrategy::Merge,
@@ -1039,6 +1040,7 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
         let head = crate::common::head_of(&pull, &jwt).await;
         rg_core::pull_request::enable_auto_merge(
             &db,
+            &repo_root,
             repo_id,
             1,
             rg_core::pull_request::MergeStrategy::Merge,

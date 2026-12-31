@@ -5595,9 +5595,10 @@ pub(super) fn check_same_head(
 }
 
 /// Merge the pull request once its rules allow it. `seen_head` is the commit
-/// `actor_id` looked at ([`check_same_head`]).
+/// `actor_id` looked at ([`check_same_head`]). It leaves the merge queue for that.
 pub async fn enable_auto_merge(
     db: &DatabaseConnection,
+    repo_root: &std::path::Path,
     repo_id: i64,
     number: i64,
     strategy: MergeStrategy,
@@ -5605,7 +5606,7 @@ pub async fn enable_auto_merge(
     seen_head: Option<&str>,
 ) -> Result<PullRequest> {
     let pr = get_pr(db, repo_id, number).await?;
-    let updated = rg_db::contention::retry_transaction(
+    let (updated, left_queue) = rg_db::contention::retry_transaction(
         "handoff PR from merge queue to auto-merge",
         || async {
             let transaction = db
@@ -5676,10 +5677,15 @@ pub async fn enable_auto_merge(
                 .commit()
                 .await
                 .context("db: commit merge-queue to auto-merge handoff")?;
-            Ok(updated)
+            Ok((updated, canceled))
         },
     )
     .await?;
+    if let Some(entry) = left_queue {
+        let details = serde_json::json!({});
+        super::merge_queue::after_cancel(db, repo_root, &updated, &entry, Some(actor_id), details)
+            .await;
+    }
     if let Err(error) = rg_db::ops::pr_event_ops::record(
         db,
         updated.repo_id,

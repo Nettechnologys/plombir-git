@@ -325,6 +325,7 @@ async fn an_auto_merge_that_was_cut_short_is_made_after_all() {
     let pr = pull_request(&f).await;
     rg_core::pull_request::enable_auto_merge(
         &f.db,
+        &f.repo_root,
         f.repo.id,
         1,
         MergeStrategy::Merge,
@@ -395,6 +396,7 @@ async fn an_auto_merge_called_off_before_its_merge_is_claimed_does_not_take_plac
     let pr = pull_request(&f).await;
     rg_core::pull_request::enable_auto_merge(
         &f.db,
+        &f.repo_root,
         f.repo.id,
         1,
         MergeStrategy::Merge,
