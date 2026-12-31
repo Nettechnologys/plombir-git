@@ -34,7 +34,7 @@ pub fn create(path: &Path) -> io::Result<DirectoryId> {
     std::fs::create_dir(path)?;
     DirectoryId::of(path).inspect_err(|_| {
         // Not known again later, so it goes now. Nothing is in it yet.
-        let _ = std::fs::remove_dir(path);
+        drop(std::fs::remove_dir(path));
     })
 }
 
