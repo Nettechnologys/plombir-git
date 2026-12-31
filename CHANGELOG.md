@@ -114,6 +114,11 @@ outlive account deletion.
 - Artifacts that a job uploads at the same time cannot take it past its limit of 128.
 - A transfer or a rename to an address where a repository is being created or forked at
   that moment is refused with `409`, and both repositories stay as they are.
+- `github.event.pull_request.draft`, `github.event.release.draft` and
+  `github.event.release.prerelease` are booleans, and `github.event.pull_request.number`
+  is a number, in `concurrency:`, in the `with:` of a call and in a matrix, as in an
+  `if:`: `draft && 'a' || 'b'` gives `b` for a pull request that is no draft. A comparison
+  with the text `'true'` no longer holds there; write the name without the comparison.
 - The last owner of an organization who can sign in cannot leave it, give the role up or
   delete the account while the other owners are blocked. Give the role to another member
   first.

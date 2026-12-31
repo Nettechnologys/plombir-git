@@ -2562,7 +2562,8 @@ such a run a group of its own. An input the
 workflow does not declare is refused by name, as in `if:`, and so is an input
 value that holds `${{`. A group may compute its value —
 `deploy-${{ inputs.environment || 'staging' }}` — from these names and the
-`github.*` above.
+`github.*` above. Whether a pull request is a draft is a boolean here, as in an `if:`:
+`${{ github.event.pull_request.draft && 'draft' || 'ready' }}`.
 
 The recipe GitHub gives for cancelling superseded pull-request runs works as
 written:
@@ -2743,7 +2744,10 @@ The rules:
   expression with nothing around it keeps its type, so
   `dry-run: ${{ github.event_name != 'push' }}` is a `boolean`. A variable is a
   text, and `jobs: ${{ fromJSON(vars.JOBS) }}` is how a `number` or a `boolean` is
-  read out of one. When a value of this run is not what the input takes — a
+  read out of one. `github.event.pull_request.number` is a `number`, and
+  `github.event.pull_request.draft`, `github.event.release.draft` and
+  `github.event.release.prerelease` are `boolean`s, as in an `if:`; an input that takes a
+  text gets any of them as one. When a value of this run is not what the input takes — a
   variable nobody set, given to a `number` — every job of that call fails with
   the reason in its log, and the other jobs are not affected.
 - `with: target: ${{ inputs.target }}` hands on an input of the caller, its name in

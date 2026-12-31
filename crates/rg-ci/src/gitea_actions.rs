@@ -868,14 +868,15 @@ pub(crate) fn validate_run_expression(expression: &str) -> std::result::Result<(
 }
 
 /// The value of an expression [`validate_run_expression`] accepts, as a `with:` of
-/// `caller` reads it. The outer `Err` refuses the file, the inner one is what the
+/// `caller` reads it, and whether that is a value `github.*` holds and not one the
+/// expression made. The outer `Err` refuses the file, the inner one is what the
 /// values of this run make of it.
 fn evaluate_run_expression(
     expression: &str,
     caller: &GiteaWorkflow,
     root: &GiteaWorkflow,
     run: &RunValues<'_>,
-) -> std::result::Result<std::result::Result<serde_json::Value, String>, String> {
+) -> std::result::Result<std::result::Result<(serde_json::Value, bool), String>, String> {
     let expression = crate::condition::dotted(expression);
     validate_run_expression(&expression)?;
     let budget = &caller.budget;
@@ -898,7 +899,10 @@ fn evaluate_run_expression(
         None => read,
     };
     Ok(rg_process::ci_condition::evaluate_value(&read, &run.github)
-        .map(|(value, _)| value)
+        .map(|(value, _)| {
+            let is_held = rg_process::ci_condition::hands_on_a_name(&read, &run.github);
+            (value, is_held)
+        })
         .map_err(|error| format!("{error:#}")))
 }
 
@@ -969,7 +973,8 @@ fn resolve_reusable_input_expression(
 /// keeps the type of its value, and one inside a text is written into it.
 ///
 /// What a variable, the name of a branch or a `fromJSON()` comes to is this
-/// run's. When the input cannot be given it, only the call is refused.
+/// run's. When the input cannot be given it, only the call is refused. An input
+/// that takes a text takes the number or the boolean an event says as one.
 fn evaluated_input(
     text: &str,
     caller: &GiteaWorkflow,
@@ -995,9 +1000,13 @@ fn evaluated_input(
     let is_a = |expression: &str, what: &str| {
         HandedOn::Unusable(format!("is a `{wanted}`, and `{expression}` is {what}"))
     };
+    let mut is_held = false;
     let (shown, value) = match whole_expression(text) {
         Some(expression) => match evaluate(expression)? {
-            Ok(value) => (expression, value),
+            Ok((value, held)) => {
+                is_held = held;
+                (expression, value)
+            }
             Err(reason) => return Ok(unreadable(expression, reason)),
         },
         None => {
@@ -1010,7 +1019,7 @@ fn evaluated_input(
                 };
                 let expression = after[..close].trim();
                 out.push_str(&rest[..open]);
-                match evaluate(expression)? {
+                match evaluate(expression)?.map(|(value, _)| value) {
                     Ok(Value::Null) => {}
                     Ok(Value::String(value)) => out.push_str(&value),
                     Ok(value @ (Value::Bool(_) | Value::Number(_))) => {
@@ -1046,6 +1055,10 @@ fn evaluated_input(
     }
     if declared.is_none_or(|declared| input_value_matches_type(&value, declared)) {
         return Ok(HandedOn::Value(value));
+    }
+    let as_text = GiteaInputValue::String(value.as_string());
+    if is_held && declared.is_some_and(|declared| input_value_matches_type(&as_text, declared)) {
+        return Ok(HandedOn::Value(as_text));
     }
     let what = match &value {
         GiteaInputValue::String(text) if text.is_empty() => "empty in this run",
@@ -13010,6 +13023,161 @@ jobs:
             .unwrap();
         let config = workflow.ci_config(&context).unwrap();
         assert!(config.concurrency.is_some());
+    }
+
+    fn event_context(draft: bool) -> WorkflowContext {
+        WorkflowContext {
+            event: "pull_request".into(),
+            event_payload: Some(serde_json::json!({
+                "action": "opened",
+                "pull_request": { "number": 42, "draft": draft },
+            })),
+            ..test_context()
+        }
+    }
+
+    /// `concurrency:` reads the fields of an event in the types an `if:` does.
+    #[test]
+    fn a_concurrency_reads_the_draft_of_a_pull_request_as_a_boolean() {
+        for (draft, group, cancels) in [(true, "pr-42-draft", false), (false, "pr-42-ready", true)]
+        {
+            let context = event_context(draft);
+            assert_eq!(
+                expand_concurrency_group(
+                    "pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}",
+                    &context,
+                    "CI",
+                    &Budget::default(),
+                ),
+                group
+            );
+            for (written, expected) in [
+                ("!github.event.pull_request.draft", cancels),
+                ("github.event.pull_request.draft", draft),
+                ("github.event.pull_request.draft == 'true'", false),
+            ] {
+                let mut workflow = GiteaWorkflow::parse(&format!(
+                    "on: pull_request\nconcurrency:\n  group: ci\n  cancel-in-progress: ${{{{ {written} }}}}\njobs:\n  test:\n    steps:\n      - run: echo test\n"
+                ))
+                .unwrap();
+                workflow.resolve_cancel_in_progress(&context, "CI").unwrap();
+                assert!(
+                    matches!(
+                        workflow.concurrency.as_ref().unwrap().cancel_in_progress,
+                        Some(CancelInProgress::Is(cancels)) if cancels == expected
+                    ),
+                    "{written} of draft={draft}"
+                );
+            }
+        }
+    }
+
+    /// The `with:` of a call hands a field of the event on in its type, and as text
+    /// to an input that takes one. What an expression makes itself stays what it is.
+    #[test]
+    fn a_call_hands_on_the_fields_of_an_event() {
+        let workflow = GiteaWorkflow::parse(
+            "on: pull_request\njobs:\n  test:\n    steps:\n      - run: echo test\n",
+        )
+        .unwrap();
+        let text = |value: &str| Ok(GiteaInputValue::String(value.into()));
+        let number = |value: i64| Ok(GiteaInputValue::Number(value.into()));
+        let number_of = "github.event.pull_request.number";
+        let draft_of = "github.event.pull_request.draft";
+        for (written, declared, expected) in [
+            (
+                format!("${{{{ {number_of} }}}}"),
+                GiteaInputType::Number,
+                number(42),
+            ),
+            (
+                format!("${{{{ {number_of} }}}}"),
+                GiteaInputType::String,
+                text("42"),
+            ),
+            (
+                format!("${{{{ {number_of} }}}}"),
+                GiteaInputType::Choice,
+                text("42"),
+            ),
+            (
+                format!("${{{{ {number_of} }}}}"),
+                GiteaInputType::Environment,
+                text("42"),
+            ),
+            (
+                format!("${{{{ {number_of} || 'none' }}}}"),
+                GiteaInputType::String,
+                text("42"),
+            ),
+            (
+                format!("PR-${{{{ {number_of} }}}}"),
+                GiteaInputType::String,
+                text("PR-42"),
+            ),
+            (
+                format!("${{{{ {draft_of} }}}}"),
+                GiteaInputType::Boolean,
+                Ok(GiteaInputValue::Boolean(false)),
+            ),
+            (
+                format!("${{{{ {draft_of} }}}}"),
+                GiteaInputType::String,
+                text("false"),
+            ),
+            (
+                format!("${{{{ {draft_of} && 'a' || 'b' }}}}"),
+                GiteaInputType::String,
+                text("b"),
+            ),
+            (
+                format!("${{{{ {number_of} == 42 }}}}"),
+                GiteaInputType::String,
+                Err("true or false"),
+            ),
+            (
+                "${{ fromJSON('5') }}".to_string(),
+                GiteaInputType::String,
+                Err("a number"),
+            ),
+            (
+                format!("${{{{ {draft_of} }}}}"),
+                GiteaInputType::Number,
+                Err("true or false"),
+            ),
+            (
+                "${{ github.event.release.prerelease }}".to_string(),
+                GiteaInputType::Boolean,
+                Err("empty in this run"),
+            ),
+        ] {
+            let run = RunValues {
+                vars: None,
+                github: actions_condition_context(&event_context(false), &HashMap::new()),
+            };
+            let handed_on = resolve_reusable_input_expression(
+                &GiteaInputValue::String(written.clone()),
+                &workflow,
+                &workflow,
+                Some(&declared),
+                &run,
+            )
+            .unwrap();
+            match (handed_on, expected) {
+                (HandedOn::Value(value), Ok(expected)) => {
+                    assert_eq!(value, expected, "{written} for {declared:?}");
+                }
+                (HandedOn::Unusable(reason), Err(expected)) => {
+                    assert!(reason.contains(expected), "{written}: {reason}");
+                }
+                (HandedOn::Value(value), Err(_)) => {
+                    panic!("{written} for {declared:?} gave {value:?}")
+                }
+                (HandedOn::Nothing(reason) | HandedOn::Unusable(reason), _) => {
+                    panic!("{written} for {declared:?}: {reason}")
+                }
+            }
+        }
     }
 
     #[test]
