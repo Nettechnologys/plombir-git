@@ -141,16 +141,16 @@ async fn a_publication_that_lost_leaves_the_tag_to_the_one_that_won() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if fixture.tag().is_none() {
-            refs::create_tag(
-                &fixture.db,
-                &fixture.repo_path,
-                fixture.repo_id,
-                Some(fixture.owner_id),
-                TAG,
-                "main",
-            )
-            .await
-            .expect("the winner's tag");
+            // By git itself: the server's own way waits for the writer held here.
+            let tagged = rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .expect("git gateway")
+                .run(
+                    &["update-ref", &format!("refs/tags/{TAG}"), &fixture.commit],
+                    Some(&fixture.repo_path),
+                )
+                .expect("run git");
+            assert!(tagged.success(), "{}", tagged.stderr_str());
         }
         winning.commit().await.expect("commit the winner");
     });
