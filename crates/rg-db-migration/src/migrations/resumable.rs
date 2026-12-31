@@ -324,6 +324,47 @@ where
         .await
 }
 
+/// Drop the index `name` of `table`, unless it is gone. For a `down`, which starts
+/// again from its first line as well when it was cut off.
+pub(super) async fn drop_index_if_present<T>(
+    manager: &SchemaManager<'_>,
+    table: T,
+    name: &str,
+) -> Result<(), DbErr>
+where
+    T: IntoIden,
+{
+    let table = table.into_iden();
+    if !manager.has_index(table.to_string(), name).await? {
+        return Ok(());
+    }
+    manager
+        .drop_index(Index::drop().name(name).table(table).to_owned())
+        .await
+}
+
+/// [`drop_index_if_present`] for the `column` of `table`.
+pub(super) async fn drop_column_if_present<T, C>(
+    manager: &SchemaManager<'_>,
+    table: T,
+    column: C,
+) -> Result<(), DbErr>
+where
+    T: IntoIden,
+    C: IntoIden,
+{
+    let (table, column) = (table.into_iden(), column.into_iden());
+    if !manager
+        .has_column(table.to_string(), column.to_string())
+        .await?
+    {
+        return Ok(());
+    }
+    manager
+        .alter_table(Table::alter().table(table).drop_column(column).to_owned())
+        .await
+}
+
 /// Whether `table` already has `column`, as defined here. A column of that name
 /// with another definition is an error.
 ///

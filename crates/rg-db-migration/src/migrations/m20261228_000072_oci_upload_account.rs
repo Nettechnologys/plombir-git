@@ -6,7 +6,8 @@
 use sea_orm_migration::prelude::*;
 
 use super::resumable::{
-    add_column_if_absent, create_index_if_absent, has_this_column, has_this_index,
+    add_column_if_absent, create_index_if_absent, drop_column_if_present, drop_index_if_present,
+    has_this_column, has_this_index,
 };
 
 const INDEX: &str = "idx_oci_upload_account_id";
@@ -36,19 +37,8 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if manager.has_index("oci_upload", INDEX).await? {
-            manager
-                .drop_index(Index::drop().name(INDEX).table(OciUpload::Table).to_owned())
-                .await?;
-        }
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(OciUpload::Table)
-                    .drop_column(OciUpload::AccountId)
-                    .to_owned(),
-            )
-            .await
+        drop_index_if_present(manager, OciUpload::Table, INDEX).await?;
+        drop_column_if_present(manager, OciUpload::Table, OciUpload::AccountId).await
     }
 }
 

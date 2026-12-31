@@ -9,7 +9,8 @@
 use sea_orm_migration::prelude::*;
 
 use super::resumable::{
-    add_column_if_absent, create_index_if_absent, has_this_column, has_this_index,
+    add_column_if_absent, create_index_if_absent, drop_column_if_present, drop_index_if_present,
+    has_this_column, has_this_index,
 };
 
 const INDEX: &str = "idx_pipeline_jobs_repo_log_end";
@@ -43,30 +44,14 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .drop_index(
-                Index::drop()
-                    .name(INDEX)
-                    .table(PipelineJobs::Table)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(PipelineJobs::Table)
-                    .drop_column(PipelineJobs::LogRemovedAt)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(CiRetentionPolicies::Table)
-                    .drop_column(CiRetentionPolicies::LogRetentionDays)
-                    .to_owned(),
-            )
-            .await
+        drop_index_if_present(manager, PipelineJobs::Table, INDEX).await?;
+        drop_column_if_present(manager, PipelineJobs::Table, PipelineJobs::LogRemovedAt).await?;
+        drop_column_if_present(
+            manager,
+            CiRetentionPolicies::Table,
+            CiRetentionPolicies::LogRetentionDays,
+        )
+        .await
     }
 }
 

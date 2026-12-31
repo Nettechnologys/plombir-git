@@ -1,6 +1,8 @@
 mod fts_safety;
 pub(crate) mod ghost_author;
 #[cfg(test)]
+mod interrupted_down_tests;
+#[cfg(test)]
 mod interrupted_start_tests;
 pub mod m20260424_000001_create_users;
 pub mod m20260424_000002_create_repositories;
