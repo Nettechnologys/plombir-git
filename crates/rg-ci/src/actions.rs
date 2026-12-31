@@ -2890,7 +2890,7 @@ impl ActionLoader for RepositoryActionLoader<'_> {
                     }
                     return Err(ActionLoadError::Refused(reason));
                 }
-                self.load_from_upstream(owner, repo, path, git_ref)
+                self.load_shown_from_upstream(owner, repo, path, git_ref)
             }
         }
     }
@@ -2954,16 +2954,16 @@ impl RepositoryActionLoader<'_> {
         })
     }
 
-    /// [`Self::fetch_from_upstream`], whose errors quote git and name what it
+    /// [`Self::load_from_upstream`], whose errors quote git and name what it
     /// was asked for: they are told with [`ActionsPolicy::shown`].
-    fn load_from_upstream(
+    fn load_shown_from_upstream(
         &self,
         owner: &str,
         repo: &str,
         path: &str,
         git_ref: &str,
     ) -> Result<LoadedAction, ActionLoadError> {
-        self.fetch_from_upstream(owner, repo, path, git_ref)
+        self.load_from_upstream(owner, repo, path, git_ref)
             .map_err(|error| match error {
                 ActionLoadError::Refused(reason) => {
                     ActionLoadError::Refused(self.policy.shown(&reason))
@@ -2980,7 +2980,7 @@ impl RepositoryActionLoader<'_> {
             })
     }
 
-    fn fetch_from_upstream(
+    fn load_from_upstream(
         &self,
         owner: &str,
         repo: &str,
