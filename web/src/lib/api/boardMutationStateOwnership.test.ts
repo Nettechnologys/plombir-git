@@ -5,6 +5,7 @@ import { fetchUser, logout } from '../stores/auth.svelte';
 import { setTestPage } from '../test/app';
 import { auth, boards, issues, repos, resetTestClient } from '../test/client';
 import {
+	answerConfirm,
 	change,
 	click,
 	input,
@@ -130,6 +131,29 @@ function required<T extends Element>(selector: string, parent: ParentNode = rend
 }
 
 describe('board mutation state ownership', () => {
+	it('asks before a card or a column is deleted', async () => {
+		boards.deleteColumn.mockResolvedValue(undefined);
+		const deleteCard = () => click(required('button[title="Delete"]', cardWith('First card')));
+		await deleteCard();
+		expect(await answerConfirm(false)).toContain('First card');
+		expect(boards.deleteCard).not.toHaveBeenCalled();
+		await deleteCard();
+		await answerConfirm();
+		expect(boards.deleteCard).toHaveBeenCalledWith('alice', 'demo', board.id, cards[0].id);
+		expect(rendered!.container.textContent).not.toContain('First card');
+
+		const deleteColumn = () => click(required('.col-header > button[title="Delete"]'));
+		await deleteColumn();
+		const question = await answerConfirm(false);
+		expect(question).toContain('Todo');
+		expect(question).toContain('1');
+		expect(boards.deleteColumn).not.toHaveBeenCalled();
+		await deleteColumn();
+		await answerConfirm();
+		expect(boards.deleteColumn).toHaveBeenCalledWith('alice', 'demo', board.id, firstColumn.id);
+		expect(rendered!.container.textContent).not.toContain('Second card');
+	});
+
 	it('blocks move and delete while a reorder owns the board', async () => {
 		const reorder = deferred<{ status: string }>();
 		boards.reorderCards.mockReturnValueOnce(reorder.promise);

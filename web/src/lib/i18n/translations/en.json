@@ -2135,7 +2135,11 @@
     "page_title": "Board",
     "move_card_up": "Move card up",
     "move_card_down": "Move card down",
-    "identity_mismatch": "Board response identity mismatch"
+    "identity_mismatch": "Board response identity mismatch",
+    "deleteColumn": "Delete column",
+    "confirmDeleteColumn": "Delete the column “{name}”? Cards in it that go too: {count}. Linked issues stay.",
+    "deleteCard": "Delete card",
+    "confirmDeleteCard": "Delete the card “{name}”? A linked issue stays."
   },
   "packages": {
     "oci_images": "Container images",

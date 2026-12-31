@@ -307,9 +307,15 @@
     });
   }
 
-  async function deleteColumn(colId: number) {
-    if (!activeBoard) return;
+  async function deleteColumn(column: BoardColumn) {
+    if (!activeBoard || boardControlsBusy) return;
     const boardId = activeBoard.id;
+    const colId = column.id;
+    if (!(await confirmer.ask({
+      title: t('board.deleteColumn'),
+      message: t('board.confirmDeleteColumn', { name: column.name, count: (column.cards || []).length }),
+      confirmLabel: t('common.delete'),
+    }))) return;
     await runBoardMutation(async (route) => {
       await boards.deleteColumn(route.owner, route.repo, boardId, colId);
       if (!isCurrentRoute(route)) return;
@@ -364,9 +370,21 @@
     });
   }
 
-  async function deleteCard(cardId: number, colId: number) {
-    if (!activeBoard) return;
+  /** What a question calls the card: a note may be long. */
+  function cardName(card: BoardCard): string {
+    const name = card.note || card.issue?.title || `#${card.issue_id}`;
+    return name.length > 80 ? `${name.slice(0, 80)}…` : name;
+  }
+
+  async function deleteCard(card: BoardCard, colId: number) {
+    if (!activeBoard || boardControlsBusy) return;
     const boardId = activeBoard.id;
+    const cardId = card.id;
+    if (!(await confirmer.ask({
+      title: t('board.deleteCard'),
+      message: t('board.confirmDeleteCard', { name: cardName(card) }),
+      confirmLabel: t('common.delete'),
+    }))) return;
     await runBoardMutation(async (route) => {
       await boards.deleteCard(route.owner, route.repo, boardId, cardId);
       if (!isCurrentRoute(route)) return;
@@ -654,7 +672,7 @@
                 {/if}
                 <span class="card-count">{(col.cards || []).length}</span>
                 {#if canWrite}
-                  <button class="btn-icon" onclick={() => deleteColumn(col.id)} title={t('common.delete')} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>&times;</button>
+                  <button class="btn-icon" onclick={() => deleteColumn(col)} title={t('common.delete')} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>&times;</button>
                 {/if}
               </div>
 
@@ -684,7 +702,7 @@
                           title={t('board.move_card_down')}
                         >↓</button>
                         <button class="btn-icon btn-icon-sm" onclick={() => startEditCard(card)} title={t('common.edit')} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>✎</button>
-                        <button class="btn-icon btn-icon-sm" onclick={() => deleteCard(card.id, col.id)} title={t('common.delete')} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>&times;</button>
+                        <button class="btn-icon btn-icon-sm" onclick={() => deleteCard(card, col.id)} title={t('common.delete')} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>&times;</button>
                       </div>
                       {/if}
                     </div>

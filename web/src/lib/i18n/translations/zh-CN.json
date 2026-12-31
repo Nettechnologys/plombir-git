@@ -2135,7 +2135,11 @@
     "page_title": "看板",
     "move_card_up": "上移卡片",
     "move_card_down": "下移卡片",
-    "identity_mismatch": "看板响应与请求的看板不一致"
+    "identity_mismatch": "看板响应与请求的看板不一致",
+    "deleteColumn": "删除列",
+    "confirmDeleteColumn": "删除列“{name}”？其中的 {count} 张卡片也会被删除，关联的问题会保留。",
+    "deleteCard": "删除卡片",
+    "confirmDeleteCard": "删除卡片“{name}”？关联的问题会保留。"
   },
   "packages": {
     "oci_images": "容器镜像",
