@@ -7,6 +7,7 @@
 
 use chrono::{Duration, Utc};
 use rg_db::entities::repository;
+use rg_db::ops::artifact_ops::Publication;
 use rg_db::ops::{artifact_ops, pipeline_ops, repo_ops, user_ops};
 use rg_db::sea_orm::{
     ActiveValue::{NotSet, Set},
@@ -312,10 +313,13 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         12,
         None,
         future,
+        128,
     )
     .await
-    .unwrap()
-    .expect("running job at matching attempt must commit");
+    .unwrap();
+    let Publication::Created(live1) = live1 else {
+        panic!("running job at matching attempt must commit: {live1:?}")
+    };
     let live2 = artifact_ops::create_artifact_if_job_running(
         &db,
         job_a1,
@@ -325,14 +329,17 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         12,
         None,
         future,
+        128,
     )
     .await
-    .unwrap()
-    .expect("second upload in same tick must commit");
+    .unwrap();
+    let Publication::Created(live2) = live2 else {
+        panic!("second upload in same tick must commit: {live2:?}")
+    };
     assert_ne!(live1.id, live2.id);
 
     // Wrong attempt is refused without inserting a row.
-    assert!(artifact_ops::create_artifact_if_job_running(
+    let stale = artifact_ops::create_artifact_if_job_running(
         &db,
         job_a1,
         current_attempt - 1,
@@ -341,15 +348,17 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         12,
         None,
         future,
+        128,
     )
     .await
-    .unwrap()
-    .is_none());
+    .unwrap();
+    assert!(matches!(stale, Publication::NotRunning), "{stale:?}");
 
     // Controlled concurrency race: hold the exclusive row lock on `job_a1` in
     // tx1, start `create_artifact_if_job_running` concurrently, transition
     // `job_a1` out of `running` inside tx1 and commit; the waiting artifact
-    // insert must wake up, observe the changed status, and return `Ok(None)`.
+    // insert must wake up, observe the changed status, and return
+    // `NotRunning`.
     let tx_hold = db.begin().await.unwrap();
     let locked = pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(job_a1))
@@ -373,6 +382,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
             12,
             None,
             future,
+            128,
         )
         .await
     });
@@ -384,8 +394,8 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     tx_hold.commit().await.unwrap();
     let raced = racer.await.unwrap().unwrap();
     assert!(
-        raced.is_none(),
-        "late artifact insert must see requeued status and commit no row"
+        matches!(raced, Publication::NotRunning),
+        "late artifact insert must see requeued status and commit no row: {raced:?}"
     );
     assert!(
         !artifact_ops::list_by_pipeline(&db, pipeline_a)
@@ -395,4 +405,48 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
             .any(|row| row.name == "raced-after-requeue"),
         "raced artifact must not exist in pipeline"
     );
+
+    // Two publications for the last place a job has: one takes it. What has
+    // expired takes none.
+    assert!(
+        pipeline_ops::start_job_if_active(&db, job_a2, Some(now.naive_utc()))
+            .await
+            .unwrap()
+    );
+    let attempt = pipeline_ops::attempt_of_job(&db, job_a2).await.unwrap();
+    let most = 128;
+    let mut nth = 0;
+    while artifact_ops::count_by_job(&db, job_a2).await.unwrap() < most - 1 {
+        nth += 1;
+        let (name, path) = (format!("n-{nth}"), format!("artifacts/p1/n-{nth}.tar"));
+        artifact_ops::create_artifact(&db, job_a2, &name, &path, 1, None, future)
+            .await
+            .unwrap();
+    }
+    artifact_ops::create_artifact(&db, job_a2, "old", "artifacts/p1/old.tar", 1, None, past)
+        .await
+        .unwrap();
+    let last = |name: &'static str| {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let path = format!("artifacts/p1/{name}.tar");
+            artifact_ops::create_artifact_if_job_running(
+                &db, job_a2, attempt, name, &path, 1, None, future, most,
+            )
+            .await
+            .unwrap()
+        })
+    };
+    let (one, other) = (last("last-1"), last("last-2"));
+    let came_to = [one.await.unwrap(), other.await.unwrap()];
+    let created = came_to
+        .iter()
+        .filter(|one| matches!(one, Publication::Created(_)))
+        .count();
+    let refused = came_to
+        .iter()
+        .filter(|one| matches!(one, Publication::TooMany))
+        .count();
+    assert_eq!((created, refused), (1, 1), "{came_to:?}");
+    assert_eq!(artifact_ops::count_by_job(&db, job_a2).await.unwrap(), most);
 }

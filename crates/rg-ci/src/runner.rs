@@ -4148,10 +4148,7 @@ impl PipelineRunner {
         // being published, matching the external runner.
         let existing_count = rg_db::ops::artifact_ops::count_by_job(&self.db, job_id).await?;
         if existing_count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 {
-            anyhow::bail!(
-                "job has reached the limit of {} artifacts",
-                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
-            );
+            return Err(rg_core::artifact::TooManyArtifacts.into());
         }
 
         let archive_for_hash = packed.0.clone();

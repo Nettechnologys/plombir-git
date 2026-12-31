@@ -494,11 +494,8 @@ pub async fn upload_artifact(
     match rg_db::ops::artifact_ops::count_by_job(&state.db, job_id).await {
         Ok(count) if count >= rg_core::ci::MAX_ARTIFACTS_PER_JOB as u64 => {
             upload.discard().await;
-            return AppError::bad_request(format!(
-                "job has reached the limit of {} artifacts",
-                rg_core::ci::MAX_ARTIFACTS_PER_JOB
-            ))
-            .into_response();
+            return AppError::bad_request(rg_core::artifact::TooManyArtifacts.to_string())
+                .into_response();
         }
         Ok(_) => {}
         Err(error) => return AppError::from(error).into_response(),
@@ -588,6 +585,12 @@ pub async fn upload_artifact(
                 .is_some() =>
         {
             AppError::conflict("job is no longer active").into_response()
+        }
+        Err(e)
+            if e.downcast_ref::<rg_core::artifact::TooManyArtifacts>()
+                .is_some() =>
+        {
+            AppError::bad_request(e.to_string()).into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
