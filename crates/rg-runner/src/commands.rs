@@ -1579,6 +1579,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             .await;
                             job_outputs = run.outputs;
                             taken = run.taken;
+                            container_is_gone.store(run.container_is_gone, Ordering::Relaxed);
                             (run.exit_code, run.log)
                         } else {
                             held.begun();
@@ -1619,7 +1620,20 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         )
                         .await
                         {
-                            Ok(result) => result,
+                            Ok(result) => {
+                                // Nor is this end told beside a container of the
+                                // steps that Docker did not remove.
+                                if !container_is_gone.load(Ordering::Relaxed) {
+                                    if let Some(name) = &container_name {
+                                        container_is_gone.store(
+                                            remove_job_container(name, CONTAINER_STOP_PATIENCE)
+                                                .await,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                result
+                            }
                             Err(_) => {
                                 held.ended(&JobEnd::failed());
                                 // The end of the job frees its concurrency

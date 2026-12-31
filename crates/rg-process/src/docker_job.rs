@@ -802,6 +802,8 @@ pub struct StepsContainer {
 pub struct StepsContainerFailed {
     pub exit_code: i32,
     pub log: String,
+    /// Docker was asked to start the container.
+    pub may_have_started: bool,
 }
 
 /// Find or pull the image, start the job's container detached, and read its
@@ -812,7 +814,11 @@ pub async fn start_steps_container(
     job: &JobContainer<'_>,
 ) -> Result<StepsContainer, StepsContainerFailed> {
     let program = program.as_ref();
-    let failed = |exit_code, log| StepsContainerFailed { exit_code, log };
+    let failed = |exit_code, log| StepsContainerFailed {
+        exit_code,
+        log,
+        may_have_started: false,
+    };
     let (container, pull_log) =
         create(program, job, true)
             .await
@@ -827,7 +833,11 @@ pub async fn start_steps_container(
             })?;
     if let Err(not_started) = crate::container_start::start(program, &container).await {
         let not_started = after_pull(not_started, &pull_log);
-        return Err(failed(not_started.exit_code, not_started.log));
+        return Err(StepsContainerFailed {
+            exit_code: not_started.exit_code,
+            log: not_started.log,
+            may_have_started: true,
+        });
     }
     let mut probe = client(program);
     probe.args(["exec", job.name, "sh", "-c", "printf %s \"$PATH\""]);
@@ -846,12 +856,14 @@ pub async fn start_steps_container(
                     pull_log,
                     output.docker_log()
                 ),
+                may_have_started: true,
             })
         }
         Err(error) => {
             return Err(StepsContainerFailed {
                 exit_code: -1,
                 log: format!("Failed to run docker exec: {error}"),
+                may_have_started: true,
             })
         }
     };

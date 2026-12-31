@@ -63,6 +63,9 @@ outlive account deletion.
 - The merge queue merges onto the commit of the base branch that the merge group was
   checked on. When the branch has moved since, the group is built and checked again on
   the new tip, by whichever strategy the pull request is merged.
+- When Docker refuses to remove the container of a job of steps, the runner tries again
+  and does not report the end of the job, or delete its workspace, beside a container
+  that may still be at work.
 - `scripts/docker-pull.sh`, which the checks that start a container use, works on a
   machine without `timeout`, as macOS, and ends a pull that hangs there too.
 

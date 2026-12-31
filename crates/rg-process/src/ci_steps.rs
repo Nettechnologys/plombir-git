@@ -4022,6 +4022,9 @@ pub struct JobRun {
     pub log: String,
     pub outputs: BTreeMap<String, String>,
     pub taken: TakenActions,
+    /// `false` while the container of the steps may still be at work: Docker did
+    /// not show that it is gone.
+    pub container_is_gone: bool,
 }
 
 /// The job-level half of a job of steps: what it needs and what it outputs.
@@ -4214,6 +4217,7 @@ pub async fn run_job_steps(
             log: format!("{}{}", mask.mask(&services_log), result.log),
             outputs: result.outputs,
             taken: result.taken,
+            container_is_gone: true,
         };
     };
 
@@ -4243,7 +4247,10 @@ pub async fn run_job_steps(
     let container = match crate::docker_job::start_steps_container(image.program, &job).await {
         Ok(container) => container,
         Err(failed) => {
-            remove_container(image.program, image.name).await;
+            let removed = remove_container(image.program, image.name).await;
+            let container_is_gone = removed
+                || !failed.may_have_started
+                || everything_is_gone(image.program, image.name).await;
             if let Some(services) = services {
                 services.stop().await;
             }
@@ -4252,6 +4259,7 @@ pub async fn run_job_steps(
                 log: mask.mask(&format!("{services_log}{user_notice}{}", failed.log)),
                 outputs: BTreeMap::new(),
                 taken: TakenActions::default(),
+                container_is_gone,
             };
         }
     };
@@ -4291,7 +4299,8 @@ pub async fn run_job_steps(
         reporter,
     ))
     .await;
-    remove_container(image.program, image.name).await;
+    let container_is_gone = remove_container(image.program, image.name).await
+        || everything_is_gone(image.program, image.name).await;
     if let Some(services) = services {
         services.stop().await;
     }
@@ -4301,6 +4310,7 @@ pub async fn run_job_steps(
         log,
         outputs: result.outputs,
         taken: result.taken,
+        container_is_gone,
     }
 }
 
@@ -4340,22 +4350,49 @@ fn failed_job(exit_code: i32, log: String) -> JobRun {
         log,
         outputs: BTreeMap::new(),
         taken: TakenActions::default(),
+        container_is_gone: true,
     }
 }
 
 /// `docker rm -f` a job's container, bounded: a daemon that does not answer
-/// costs a pause, not the job.
-async fn remove_container(program: &std::ffi::OsStr, name: &str) {
+/// costs a pause, not the job. Whether the daemon says that it is gone.
+async fn remove_container(program: &std::ffi::OsStr, name: &str) -> bool {
     let mut command = crate::docker_job::client(program);
     command
         .args(crate::ci_services::REMOVE_CONTAINERS)
         .arg(name);
     match tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(output)) if output.status.success() => return true,
+        Ok(Ok(output)) => {
+            let said = String::from_utf8_lossy(&output.stderr);
+            if said.to_ascii_lowercase().contains("no such container") {
+                return true;
+            }
+            tracing::warn!(
+                container = name,
+                status = ?output.status.code(),
+                stderr = %said.trim(),
+                "failed to remove a job's container"
+            );
+        }
         Ok(Err(error)) => {
             tracing::warn!(container = name, %error, "failed to remove a job's container")
         }
         Err(_) => tracing::warn!(container = name, "`docker rm` did not answer in time"),
+    }
+    false
+}
+
+/// Remove what [`remove_container`] could not, with the services of the job, for as
+/// long as [`crate::ci_services::remove_everything_of`] tries. Whether it is gone.
+async fn everything_is_gone(program: &std::ffi::OsStr, name: &str) -> bool {
+    let owner = [name.to_string()];
+    match crate::ci_services::remove_everything_of(program, &owner, &[]).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(container = name, %error, "a job's container may still be at work");
+            false
+        }
     }
 }
 
