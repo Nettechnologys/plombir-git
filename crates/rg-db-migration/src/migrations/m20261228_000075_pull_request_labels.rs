@@ -19,6 +19,8 @@
 //! `pull_requests.labels` before `pr_labels` is dropped. If any pull request's
 //! serialized label array exceeds the legacy column's capacity, `down` stops
 //! with an error before changing `pull_requests.labels` or dropping `pr_labels`.
+//! A pull request whose labels are still the ones it was imported with keeps the
+//! column as it is.
 //!
 //! # Resumability
 //!
@@ -265,6 +267,14 @@ async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbE
     for row in pr_rows {
         let pr_id: i64 = row.try_get("", "id")?;
         let current_legacy: Option<String> = row.try_get("", "labels")?;
+        let current_names = match current_legacy.as_deref().map(legacy_label_names) {
+            None => Some(Vec::new()),
+            // What cannot be read is no label that is still there.
+            Some(names) => names.ok(),
+        };
+        if current_names.as_ref() == Some(names_by_pr.get(&pr_id).unwrap_or(&Vec::new())) {
+            continue;
+        }
         let desired = match names_by_pr.get(&pr_id) {
             Some(names) if !names.is_empty() => {
                 let json = serde_json::to_string(names).map_err(|error| {
@@ -318,6 +328,20 @@ async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbE
     }
 
     Ok(())
+}
+
+/// The labels in a value of `pull_requests.labels`, each once and in their order.
+fn legacy_label_names(raw: &str) -> Result<Vec<String>, serde_json::Error> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = serde_json::from_str(raw.trim())?;
+    let mut seen = HashSet::new();
+    Ok(names
+        .into_iter()
+        .filter(|name| !name.trim().is_empty())
+        .filter(|name| seen.insert(name.clone()))
+        .collect())
 }
 
 fn truncate_label_name(name: &str) -> String {
@@ -471,23 +495,13 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         let pr_id: i64 = row.try_get("", "id")?;
         let repo_id: i64 = row.try_get("", "repo_id")?;
         let raw: String = row.try_get("", "labels")?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let names: Vec<String> = serde_json::from_str(trimmed).map_err(|error| {
+        let names = legacy_label_names(&raw).map_err(|error| {
             DbErr::Custom(format!(
                 "cannot migrate pull_requests.labels: pull request {pr_id} contains invalid label JSON: {error}"
             ))
         })?;
-        let mut seen_names = HashSet::new();
-        let cleaned: Vec<String> = names
-            .into_iter()
-            .filter(|name| !name.trim().is_empty())
-            .filter(|name| seen_names.insert(name.clone()))
-            .collect();
-        if !cleaned.is_empty() {
-            parsed.push((pr_id, repo_id, cleaned));
+        if !names.is_empty() {
+            parsed.push((pr_id, repo_id, names));
         }
     }
 
@@ -497,13 +511,16 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         // its full original name (exact cache or database-equality lookup).
         // Never truncate before searching so distinct long names on SQLite
         // keep their exact label IDs across initial import and down -> up.
-        let mut resolved_ids: Vec<i64> = Vec::with_capacity(names.len());
+        //
+        // Each id goes to the place its name has: the order of the links is the
+        // order the labels are shown in.
+        let mut resolved_ids: Vec<Option<i64>> = vec![None; names.len()];
         let mut exact_ids_for_pr: HashSet<i64> = HashSet::new();
-        let mut missing_names: Vec<String> = Vec::new();
-        for name in names {
+        let mut missing_names: Vec<(usize, String)> = Vec::new();
+        for (place, name) in names.into_iter().enumerate() {
             if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
                 exact_ids_for_pr.insert(id);
-                resolved_ids.push(id);
+                resolved_ids[place] = Some(id);
             } else if let Some(id) =
                 find_label_id_by_db_equality(db, backend, repo_id, &name).await?
             {
@@ -513,9 +530,9 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                 // the unique constraint.
                 label_ids.insert((repo_id, name), id);
                 exact_ids_for_pr.insert(id);
-                resolved_ids.push(id);
+                resolved_ids[place] = Some(id);
             } else {
-                missing_names.push(name);
+                missing_names.push((place, name));
             }
         }
 
@@ -523,7 +540,7 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         // limit only here and disambiguating any truncation collision instead
         // of silently merging distinct names.
         let mut claimed_for_pr = exact_ids_for_pr.clone();
-        for name in missing_names {
+        for (place, name) in missing_names {
             let label_id = if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
                 id
             } else if name.chars().count() <= MAX_LABEL_NAME_CHARS {
@@ -547,10 +564,10 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                 .await?
             };
             claimed_for_pr.insert(label_id);
-            resolved_ids.push(label_id);
+            resolved_ids[place] = Some(label_id);
         }
 
-        for label_id in resolved_ids {
+        for label_id in resolved_ids.into_iter().flatten() {
             if existing.insert((pr_id, label_id)) {
                 db.execute_raw(Statement::from_sql_and_values(
                     backend,
