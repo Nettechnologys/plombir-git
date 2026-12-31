@@ -1546,7 +1546,11 @@ pub async fn run_import(
             .repo_id
             .context("nothing was imported into")?;
         let held = crate::repo::reading::hold_directory_of(db, repo_root, repo_id).await?;
-        crate::import::receipt::build(db, held.path(), &task.platform, &stats).await
+        let receipt = crate::import::receipt::build(db, held.path(), &task.platform, &stats).await;
+        if !crate::repo::reading::is_still_its_own(db, repo_root, &held, repo_id).await? {
+            return Err(crate::repo::reading::is_moving());
+        }
+        receipt
     };
     match receipt.await {
         Ok(receipt) => stats.receipt = Some(receipt),
