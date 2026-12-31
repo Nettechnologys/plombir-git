@@ -57,6 +57,9 @@ outlive account deletion.
 - A comparison with a fork, the diff of a pull request from one and the opening of
   such a pull request may answer `503` with `Retry-After` when the fork is renamed,
   transferred or deleted meanwhile. Repeat the request.
+- The merge queue merges onto the commit of the base branch that the merge group was
+  checked on. When the branch has moved since, the group is built and checked again on
+  the new tip, by whichever strategy the pull request is merged.
 
 ### Security
 

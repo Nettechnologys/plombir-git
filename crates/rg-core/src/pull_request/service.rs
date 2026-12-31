@@ -6090,6 +6090,7 @@ pub async fn try_auto_merge(
             actor_id,
             strategy,
             pr.head_sha.as_deref(),
+            None,
             Some(&pr),
             storage_limits,
             &lock,
@@ -6350,6 +6351,7 @@ pub async fn merge_pr(
         strategy,
         expected_head_sha,
         None,
+        None,
         delivery_tracker,
         storage_limits,
         &lock,
@@ -6359,6 +6361,9 @@ pub async fn merge_pr(
 
 /// [`merge_pr`] for whoever holds `lock`, the one of this merge, already: the
 /// merge queue for as long as it has the entry, an auto-merge for its attempts.
+///
+/// `expected_base_sha` is the tip of the base branch the merge was checked on. On any
+/// other one it is not made ([`lost_the_base`]).
 ///
 /// `auto_merge` is the row an auto-merge was read from. One that is called off
 /// before the merge is claimed does not take place.
@@ -6371,6 +6376,7 @@ pub(super) async fn merge_pr_holding(
     actor_id: i64,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
@@ -6384,6 +6390,7 @@ pub(super) async fn merge_pr_holding(
         Actor::Away(actor_id),
         strategy,
         expected_head_sha,
+        expected_base_sha,
         auto_merge,
         None,
         storage_limits,
@@ -6404,6 +6411,7 @@ async fn merge_in_place(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
@@ -6419,6 +6427,7 @@ async fn merge_in_place(
         merger,
         strategy,
         expected_head_sha,
+        expected_base_sha,
         auto_merge,
         delivery_tracker,
         storage_limits,
@@ -6438,6 +6447,7 @@ async fn merge_under_lock(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
@@ -6520,6 +6530,7 @@ async fn merge_under_lock(
         merger,
         strategy,
         pinned_head.as_deref(),
+        expected_base_sha,
         delivery_tracker,
         storage_limits,
     );
@@ -6969,6 +6980,7 @@ async fn merge_claimed_pr(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<MergeResult> {
@@ -6987,6 +6999,7 @@ async fn merge_claimed_pr(
         .await
         .context("load the LFS locks other people hold")?;
     let identity = merge_identity(db, &pr, merger.id()).await?;
+    let expected_base_sha = expected_base_sha.map(str::to_owned);
 
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
@@ -7091,6 +7104,7 @@ async fn merge_claimed_pr(
                 &repo_path_for_git,
                 &pr_for_git,
                 &head_sha,
+                expected_base_sha.as_deref(),
                 strategy,
                 &identity,
                 &marks,
@@ -7120,7 +7134,15 @@ async fn merge_claimed_pr(
     let merged = {
         let (pr, marks) = (pr.clone(), marks.clone());
         crate::blocking::change_repository("merging a pull request", move || {
-            merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity, &marks)
+            merge_and_hold(
+                &repo_path,
+                &pr,
+                &head_sha,
+                expected_base_sha.as_deref(),
+                strategy,
+                &identity,
+                &marks,
+            )
         })
         .await?
     };
@@ -7152,16 +7174,23 @@ async fn refuse_locked_paths(
 
 /// [`merge_head_rev`], with the commits the merge is shown from on refs that
 /// keep them before the base branch moves.
+///
+/// Each strategy reads the tip it merges onto by itself, and moves the branch from that
+/// one alone. So that tip is what `expected_base` is compared with.
 fn merge_and_hold(
     repo_path: &std::path::Path,
     pr: &PullRequest,
     head_rev: &str,
+    expected_base: Option<&str>,
     strategy: MergeStrategy,
     identity: &MergeIdentity,
     marks: &MergeMarks,
 ) -> Result<LandedMerge> {
     let held = std::cell::OnceCell::new();
     let hold = |base: &str, merge: &str| -> Result<()> {
+        if expected_base.is_some_and(|expected| expected != base) {
+            return Err(base_moved(BASE_MOVED));
+        }
         super::held_commits::hold_merge(repo_path, pr.id, base, head_rev, merge)?;
         held.get_or_init(|| base.to_string());
         Ok(())

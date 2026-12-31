@@ -1173,8 +1173,8 @@ async fn process_entry(
         Err(error) => return Err(error),
     };
     let judged = judge_entry(db, repo_root, repository, &place, entry, &pr, ci, result);
-    let verified_head_sha = match place.lock.scope(judged).await? {
-        Judged::Ready { head_sha } => head_sha,
+    let verified = match place.lock.scope(judged).await? {
+        Judged::Ready(verified) => verified,
         Judged::Not(step) => return Ok(step),
     };
     // The merge keeps it in place anew, for its own time.
@@ -1213,7 +1213,9 @@ async fn process_entry(
         // merge re-fetches the fork's current tip, so that window is a fetch
         // wide. Pinning the verified commit makes a moved head a `Conflict`
         // the next pass rebuilds the group on (card_758aa42d9d22).
-        Some(&verified_head_sha),
+        Some(&verified.head_sha),
+        // And onto the tip the group was built on, for the same promise.
+        Some(&verified.base_sha),
         None,
         &ci.storage_limits,
         &lock,
@@ -1290,15 +1292,19 @@ async fn process_entry(
     Ok(Step::Next)
 }
 
+/// The merge a merge group stands for: of `head_sha` onto `base_sha`.
+struct Verified {
+    base_sha: String,
+    head_sha: String,
+}
+
 /// What the repository says of an entry before it is claimed.
 enum Judged {
-    /// It may be merged. `head_sha` is the head the verdict is *about*, carried out
-    /// of the check rather than read again before the merge: until then there is a
-    /// claim, a permission re-check and a fork fetch, and any of them is long enough
-    /// for the author to push.
-    Ready {
-        head_sha: String,
-    },
+    /// It may be merged. What the verdict is *about* is carried out of the check
+    /// rather than read again before the merge: until then there is a claim, a
+    /// permission re-check and a fork fetch, and any of them is long enough for
+    /// somebody to push.
+    Ready(Verified),
     Not(Step),
 }
 
@@ -1355,7 +1361,7 @@ async fn judge_entry(
     }
     let group = merge_group_ci(db, repo_root, repository, place, entry, pr, ci);
     Ok(match group.await? {
-        MergeGroupState::Ready { head_sha } => Judged::Ready { head_sha },
+        MergeGroupState::Ready(verified) => Judged::Ready(verified),
         MergeGroupState::Waiting(reason) => {
             result.waiting_reason = Some(reason);
             Judged::Not(Step::Stop)
@@ -1460,13 +1466,11 @@ async fn settle_running_entry(
 }
 
 enum MergeGroupState {
-    /// CI is green for this entry — on the merge group built from `head_sha`,
-    /// carried along because that, and not the branch, is what the verdict is
-    /// about. `process_repository_into` hands it to `service::merge_pr` as the
-    /// commit that may be merged (card_758aa42d9d22).
-    Ready {
-        head_sha: String,
-    },
+    /// CI is green for this entry — on the merge group built from these two
+    /// commits, carried along because they, and not the branches, are what the
+    /// verdict is about. `process_repository_into` hands them to `service::merge_pr`
+    /// as the merge that may be made (card_758aa42d9d22).
+    Ready(Verified),
     Waiting(String),
     /// The fork is being moved, deleted or imported into.
     ForkBusy(String),
@@ -2124,7 +2128,8 @@ async fn ensure_merge_group_ci(
             let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
                 .await?
                 .context("merge-group pipeline not found")?;
-            return merge_group_state(db, repo_root, entry, &pipeline, &head_sha).await;
+            let group = Verified { base_sha, head_sha };
+            return merge_group_state(db, repo_root, entry, &pipeline, group).await;
         }
     }
 
@@ -2262,7 +2267,7 @@ async fn ensure_merge_group_ci(
             cleanup_merge_group_ref(db, repo_root, entry, Some(&group_sha)).await;
             return Ok(MergeGroupState::Abandoned);
         }
-        return Ok(MergeGroupState::Ready { head_sha });
+        return Ok(MergeGroupState::Ready(Verified { base_sha, head_sha }));
     }
     // The pipeline is created before the row that owns it, so the two can
     // disagree: when `set_merge_group` below fails, the entry keeps no trace of
@@ -2332,7 +2337,7 @@ async fn ensure_merge_group_ci(
                         ref_name = %group_ref,
                         "CI config selected no jobs for this merge group"
                     );
-                    return Ok(MergeGroupState::Ready { head_sha });
+                    return Ok(MergeGroupState::Ready(Verified { base_sha, head_sha }));
                 }
                 // Another pass has built the group of this entry anew. The entry is
                 // that one's.
@@ -2504,7 +2509,8 @@ async fn ensure_merge_group_ci(
         );
     }
 
-    merge_group_state(db, repo_root, entry, &pipeline, &head_sha).await
+    let group = Verified { base_sha, head_sha };
+    merge_group_state(db, repo_root, entry, &pipeline, group).await
 }
 
 /// The queue's verdict on a merge-group pipeline — shared by the entry that
@@ -2515,7 +2521,7 @@ async fn merge_group_state(
     repo_root: &Path,
     entry: &merge_queue_entry::Model,
     pipeline: &pipeline::Model,
-    head_sha: &str,
+    group: Verified,
 ) -> Result<MergeGroupState> {
     // A pipeline of an older server is a `success` with every job of it skipped.
     let checked_nothing = pipeline.status == "skipped"
@@ -2530,9 +2536,7 @@ async fn merge_group_state(
         return fail_entry(db, repo_root, entry, reason).await;
     }
     Ok(match pipeline.status.as_str() {
-        "success" => MergeGroupState::Ready {
-            head_sha: head_sha.to_string(),
-        },
+        "success" => MergeGroupState::Ready(group),
         "failed" | "canceled" => {
             if !finish_entry(
                 db,
@@ -3578,7 +3582,7 @@ mod merge_group_config_refusal_tests {
         .expect("a valid no-match outcome is not a queue-run failure");
 
         assert!(
-            matches!(state, MergeGroupState::Ready { .. }),
+            matches!(state, MergeGroupState::Ready(_)),
             "the queue must not wait for a pipeline the config deliberately omitted"
         );
         let (_, total) = rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(
@@ -5515,7 +5519,7 @@ mod merge_group_strategy_fidelity_tests {
         .await
         .expect("a two-parent merge of this fixture is clean");
         assert!(
-            matches!(merged, MergeGroupState::Ready { .. }),
+            matches!(merged, MergeGroupState::Ready(_)),
             "the fixture must merge cleanly, or the rebase verdict proves nothing"
         );
 
@@ -5582,6 +5586,146 @@ mod merge_group_strategy_fidelity_tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/support/repeated_tree.rs"
         ));
+    }
+
+    /// The pipeline of the first merge group is green, and `main` is at `moved` by the
+    /// time that is known. The ones after it stay pending.
+    struct BaseMovesUnderGreenCi {
+        moved: String,
+    }
+
+    impl CiTrigger for BaseMovesUnderGreenCi {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            true
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            use rg_db::ops::pipeline_ops;
+
+            Box::pin(async move {
+                let pipeline = pipeline_ops::create_pipeline(
+                    params.db,
+                    params.repo_id,
+                    params.commit_sha,
+                    params.ref_name,
+                    params.trigger_type,
+                    params.triggered_by,
+                )
+                .await?;
+                let main = ["rev-parse", "refs/heads/main"];
+                let main = git().run(&main, Some(params.repo_path))?;
+                if main.stdout_str().trim() != self.moved {
+                    let (db, id) = (params.db, pipeline.id);
+                    pipeline_ops::update_pipeline_status(db, id, "success", None, None).await?;
+                    let moves = ["update-ref", "refs/heads/main", &self.moved];
+                    git()
+                        .run(&moves, Some(params.repo_path))?
+                        .ensure_success()?;
+                }
+                Ok(pipeline.id)
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    /// CI has checked the merge onto one tip of the base branch. On another tip it is a
+    /// merge nobody has checked, by whichever strategy: the group is built again there.
+    #[tokio::test]
+    async fn a_base_that_moved_after_a_green_pipeline_is_merged_into_once_that_is_checked() {
+        for strategy in ["merge", "squash", "rebase"] {
+            let fixture = fixture(&format!("merge-group-base-moved-{strategy}")).await;
+            let history = History::new(&fixture);
+            let commit = |files: &[(&str, &str)], parent: Option<&str>, message: &str| {
+                history.commit(&history.tree(files), parent, message)
+            };
+            let base = commit(&[("f.txt", "root\n")], None, "root");
+            let head = [("f.txt", "root\n"), ("from-head.txt", "head\n")];
+            let head = commit(&head, Some(&base), "head adds its own file");
+            let moved = [("f.txt", "root\n"), ("from-base.txt", "base\n")];
+            let moved = commit(&moved, Some(&base), "base adds its own file");
+            history.set_ref("refs/heads/main", &base);
+            history.set_ref("refs/heads/feature", &head);
+            let mut active: pull_request::ActiveModel = fixture.pr.clone().into();
+            active.head_sha = Set(Some(head));
+            active.update(&fixture.db).await.expect("set head sha");
+            queued_with_strategy(&fixture, strategy).await;
+            let rev = |name: &str| {
+                let read = git().run(&["rev-parse", "--verify", name], Some(&history.repo_path));
+                let read = read.expect("rev-parse");
+                read.ensure_success().expect("rev-parse");
+                read.stdout_str().trim().to_string()
+            };
+
+            let trigger = BaseMovesUnderGreenCi {
+                moved: moved.clone(),
+            };
+            let pass = || async {
+                let run = process_repository_with_ci(
+                    &fixture.db,
+                    &fixture.repo_root,
+                    &fixture.repository,
+                    &ci(&trigger),
+                )
+                .await;
+                assert!(run.error.is_none(), "{strategy}: {:?}", run.error);
+                run.done
+            };
+            let entry = || async {
+                merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+                    .await
+                    .expect("read the entry")
+                    .expect("the entry is there")
+            };
+
+            let done = pass().await;
+            assert_eq!(
+                rev("refs/heads/main"),
+                moved,
+                "{strategy}: merged unchecked"
+            );
+            assert!(
+                done.merged.is_empty() && done.failed.is_empty(),
+                "{strategy}: {done:?}"
+            );
+            assert!(done.waiting_reason.is_some(), "{strategy}: {done:?}");
+            let waiting = entry().await;
+            assert_eq!(waiting.status, "queued", "{strategy}");
+            assert_eq!(waiting.merge_group_base_sha.as_deref(), Some(&*moved));
+            let group = waiting.merge_group_sha.expect("a merge group");
+            assert_eq!(rev(&format!("{group}^1")), moved, "{strategy}");
+
+            // Checked there as well, it is merged.
+            let pipeline = waiting.merge_group_pipeline_id.expect("a pipeline");
+            rg_db::ops::pipeline_ops::update_pipeline_status(
+                &fixture.db,
+                pipeline,
+                "success",
+                None,
+                None,
+            )
+            .await
+            .expect("the pipeline is green");
+            let done = pass().await;
+            assert_eq!(done.merged, [fixture.pr.id], "{strategy}: {done:?}");
+            assert_eq!(
+                rev("refs/heads/main^{tree}"),
+                rev(&format!("{group}^{{tree}}")),
+                "{strategy}: what is merged is what was checked"
+            );
+        }
     }
 
     /// card_4f3cc56605bf: the size of a merge is looked at for a replay as well.
@@ -5667,7 +5811,7 @@ mod merge_group_strategy_fidelity_tests {
         .await
         .expect("a clean replay builds its merge group");
         assert!(
-            matches!(state, MergeGroupState::Ready { .. }),
+            matches!(state, MergeGroupState::Ready(_)),
             "a replayable head must still reach CI"
         );
 
@@ -6228,6 +6372,7 @@ mod fork_merge_group_approval_tests {
                 f.pr.number,
                 f.owner.id,
                 MergeStrategy::Merge,
+                None,
                 None,
                 None,
                 &Default::default(),
