@@ -26093,7 +26093,7 @@ mod composite_action_tests {
     /// upstream does not answer for.
     #[tokio::test]
     async fn an_upstream_is_named_without_its_user_part() {
-        const USER: &str = "bot:s;e)cret";
+        const USER: &str = "bot:p;a)55w0rd";
         let policy = |sources: &[&str], host: &str| {
             let sources: Vec<String> = sources.iter().map(|source| source.to_string()).collect();
             actions::ActionsPolicy::default()
@@ -26125,7 +26125,7 @@ mod composite_action_tests {
         let steps = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
             .await
             .unwrap();
-        assert!(!format!("{steps:?}").contains("cret"), "{steps:?}");
+        assert!(!format!("{steps:?}").contains("55w0rd"), "{steps:?}");
 
         // Nothing listens on port 1.
         for (sources, host, said) in [
@@ -26143,7 +26143,7 @@ mod composite_action_tests {
                 "{refused}"
             );
             assert!(
-                !refused.contains("cret") && !refused.contains("bot:"),
+                !refused.contains("55w0rd") && !refused.contains("bot:"),
                 "{refused}"
             );
         }
