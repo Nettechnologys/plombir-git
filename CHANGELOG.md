@@ -82,6 +82,8 @@ outlive account deletion.
 - An agent's round of review opens no second pull request: it is refused with `409`, and
   the round is not offered the tool `create_pr`.
 - `label:` in the search finds pull requests as well. It found none.
+- A zip of a commit with a path of more than 65,535 bytes is refused with `413` and a
+  reason. The file that was sent could not be read.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.

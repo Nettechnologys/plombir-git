@@ -83,6 +83,8 @@ impl WalkBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveRefusal {
     TooManyFiles,
+    /// A path is longer than the format of the archive can say.
+    NameTooLong,
     /// See [`crate::archive_text`].
     TooMuchText,
 }
@@ -92,6 +94,10 @@ impl std::fmt::Display for ArchiveRefusal {
         formatter.write_str(match self {
             Self::TooManyFiles => {
                 "this commit has too many files for an archive; clone the repository instead"
+            }
+            Self::NameTooLong => {
+                "this commit has a path that is too long for a zip; download it as .tar.gz or \
+                 clone the repository instead"
             }
             Self::TooMuchText => {
                 "git would write too much text in place of the `$Format:…$` placeholders of the \
@@ -113,11 +119,16 @@ pub enum ArchiveVerdict {
 }
 
 /// Whether the commit `id` is more than an archive may be, and what git does to its
-/// files.
+/// files. A name in the archive has at most `longest_name` bytes, with the slash of a
+/// directory.
 ///
 /// Asked before the first byte of it: past that, the only way to refuse is to
 /// break the archive off. What has no tree is left to git, which says so.
-pub fn judge_archive(repo: &gix::Repository, id: gix::ObjectId) -> Result<ArchiveVerdict> {
+pub fn judge_archive(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    longest_name: usize,
+) -> Result<ArchiveVerdict> {
     let object = repo
         .find_object(id)
         .context("failed to read the commit of an archive")?;
@@ -128,15 +139,20 @@ pub fn judge_archive(repo: &gix::Repository, id: gix::ObjectId) -> Result<Archiv
     let budget = WalkBudget::with_path_bytes(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_PATH_BYTES);
     // All that follows has this one end.
     let until = budget.until;
-    let is_whole = for_each_entry(repo, tree.id, budget, |_, entry| {
+    let mut names_fit = true;
+    let is_whole = for_each_entry(repo, tree.id, budget, |path, entry| {
         // Git reads a link of that name as well: what it points to.
         let is_file = !entry.mode().is_tree() && !entry.mode().is_commit();
+        names_fit &= path.len() + usize::from(!is_file) <= longest_name;
         if is_file && entry.filename() == ".gitattributes" {
             attributes.insert(entry.oid().to_owned());
         }
     })?;
     if !is_whole {
         return Ok(ArchiveVerdict::Refused(ArchiveRefusal::TooManyFiles));
+    }
+    if !names_fit {
+        return Ok(ArchiveVerdict::Refused(ArchiveRefusal::NameTooLong));
     }
     let Some(mut text) = ArchiveText::of(repo, id)? else {
         return Ok(ArchiveVerdict::AsCommitted);
@@ -469,5 +485,45 @@ mod tests {
             path_bytes: 3,
         };
         assert_eq!(size_of_tree(&repo, submodules).unwrap(), expected);
+    }
+
+    /// The length of a name has two bytes in a zip. A directory is there with its slash.
+    #[test]
+    fn a_name_is_as_long_as_the_archive_can_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let blob = repo.write_blob("x").unwrap().detach();
+        let of_one = |kind: EntryKind, name: &str, oid| {
+            let entries = vec![Entry {
+                mode: kind.into(),
+                filename: name.into(),
+                oid,
+            }];
+            repo.write_object(Tree { entries }).unwrap().detach()
+        };
+        let longest = usize::from(u16::MAX);
+        let judged = |tree, longest| judge_archive(&repo, tree, longest).unwrap();
+        let refused = ArchiveVerdict::Refused(ArchiveRefusal::NameTooLong);
+
+        let file = |length: usize| of_one(EntryKind::Blob, &"n".repeat(length), blob);
+        assert_eq!(judged(file(longest), longest), ArchiveVerdict::AsCommitted);
+        assert_eq!(judged(file(longest + 1), longest), refused);
+        let unbounded = judged(file(longest + 1), usize::MAX);
+        assert_eq!(unbounded, ArchiveVerdict::AsCommitted);
+
+        let inner = of_one(EntryKind::Blob, "f", blob);
+        // `n…/f` is as long as `n…/` and one more.
+        for (length, verdict) in [
+            (longest - 2, ArchiveVerdict::AsCommitted),
+            (longest - 1, refused),
+        ] {
+            let directory = of_one(EntryKind::Tree, &"n".repeat(length), inner);
+            assert_eq!(judged(directory, longest), verdict, "{length}");
+        }
+        let submodule = gix::ObjectId::from_hex(&[b'1'; 40]).unwrap();
+        for (length, verdict) in [(longest - 1, ArchiveVerdict::AsCommitted), (longest, refused)] {
+            let directory = of_one(EntryKind::Commit, &"n".repeat(length), submodule);
+            assert_eq!(judged(directory, longest), verdict, "{length}");
+        }
     }
 }

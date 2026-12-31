@@ -351,7 +351,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn archive_refusal(repo: &gix::Repository, id: ObjectId) -> Result<Option<ArchiveRefusal>> {
-        Ok(match judge_archive(repo, id)? {
+        Ok(match judge_archive(repo, id, usize::MAX)? {
             ArchiveVerdict::Refused(refusal) => Some(refusal),
             ArchiveVerdict::AsCommitted | ArchiveVerdict::FilledIn => None,
         })
@@ -494,13 +494,13 @@ mod tests {
         let many = "$Format:%B$".repeat(80);
         let id = commit(&repo, &[("v", many.as_str())], &"x".repeat(1024 * 1024));
         assert_eq!(
-            judge_archive(&repo, id).unwrap(),
+            judge_archive(&repo, id, usize::MAX).unwrap(),
             ArchiveVerdict::AsCommitted
         );
         std::fs::create_dir_all(repo.git_dir().join("info")).unwrap();
         std::fs::write(repo.git_dir().join("info/attributes"), "v export-subst\n").unwrap();
         assert_eq!(
-            judge_archive(&repo, id).unwrap(),
+            judge_archive(&repo, id, usize::MAX).unwrap(),
             ArchiveVerdict::Refused(ArchiveRefusal::TooMuchText)
         );
         // For a tree there is no commit to tell of.

@@ -675,6 +675,16 @@ const ZIP_U32_MAX: u64 = 0xFFFF_FFFF;
 /// discovering too late that it needed 64 bits.
 const ZIP64_ENTRY_THRESHOLD: u64 = 0xFF00_0000;
 
+/// The longest name an entry of a zip can have: its length is written in two bytes.
+pub(crate) const LONGEST_ZIP_NAME: usize = u16::MAX as usize;
+
+/// The length of `name` as a zip says it.
+fn zip_name_length(name: &[u8]) -> io::Result<[u8; 2]> {
+    u16::try_from(name.len())
+        .map(u16::to_le_bytes)
+        .map_err(|_| io::Error::other("a path is too long for a zip"))
+}
+
 enum ZipKind {
     File(u32),
     Directory(u32),
@@ -770,7 +780,7 @@ impl<W: Write> StreamingZip<W> {
         let placeholder: u32 = if zip64 { u32::MAX } else { 0 };
         local.extend_from_slice(&placeholder.to_le_bytes());
         local.extend_from_slice(&placeholder.to_le_bytes());
-        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&zip_name_length(name.as_bytes())?);
         local.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         local.extend_from_slice(name.as_bytes());
         local.extend_from_slice(&extra);
@@ -871,7 +881,7 @@ impl<W: Write> StreamingZip<W> {
         central.extend_from_slice(&record.crc.to_le_bytes());
         central.extend_from_slice(&clamp(record.compressed).to_le_bytes());
         central.extend_from_slice(&clamp(record.uncompressed).to_le_bytes());
-        central.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&zip_name_length(record.name)?);
         central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // comment
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
@@ -1467,6 +1477,21 @@ mod tests {
         let out = zip.finish().unwrap();
         let read = zip::ZipArchive::new(io::Cursor::new(out)).unwrap();
         assert_eq!(read.len(), 70_000);
+    }
+
+    #[test]
+    fn a_name_longer_than_a_zip_can_say_is_refused() {
+        let mut zip = StreamingZip::new(Vec::new(), &std::env::temp_dir());
+        let mut add = |length: usize| {
+            let name = "n".repeat(length);
+            zip.add(&name, ZipKind::Symlink, 0, 1, &mut &b"x"[..])
+        };
+        add(LONGEST_ZIP_NAME).unwrap();
+        assert!(add(LONGEST_ZIP_NAME + 1).is_err());
+        let read = zip::ZipArchive::new(io::Cursor::new(zip.finish().unwrap())).unwrap();
+        assert_eq!(read.len(), 1);
+        let name = read.file_names().next().unwrap();
+        assert_eq!(name.len(), LONGEST_ZIP_NAME);
     }
 
     /// The list of entries stands at the end of a zip, and it is as long as the
