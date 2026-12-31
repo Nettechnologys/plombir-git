@@ -2568,6 +2568,11 @@ pub(crate) struct InstanceRepository {
 pub(crate) type InstanceLookup<'a> =
     dyn Fn(&str, &str) -> anyhow::Result<Option<InstanceRepository>> + Send + Sync + 'a;
 
+/// Whether the directory of that repository is still in place
+/// ([`rg_core::repo::reading::is_still_its_own`]).
+pub(crate) type StillItsOwn<'a> =
+    dyn Fn(&HeldDirectory, i64) -> anyhow::Result<bool> + Send + Sync + 'a;
+
 /// Loads actions for one trigger of one workflow repository.
 pub(crate) struct RepositoryActionLoader<'a> {
     pub policy: &'a ActionsPolicy,
@@ -2580,6 +2585,7 @@ pub(crate) struct RepositoryActionLoader<'a> {
     /// it in [`ACTIONS_CACHE_DIR`].
     pub repo_root: &'a Path,
     pub lookup: &'a InstanceLookup<'a>,
+    pub is_still_its_own: &'a StillItsOwn<'a>,
 }
 
 /// The directory under the repository root that holds the upstream cache.
@@ -2804,7 +2810,14 @@ impl ActionLoader for RepositoryActionLoader<'_> {
                 }
                 let instance = (self.lookup)(owner, repo)?;
                 if let Some(instance) = instance {
-                    return self.load_from_instance(owner, repo, path, git_ref, &instance);
+                    let loaded = self.load_from_instance(owner, repo, path, git_ref, &instance);
+                    // Asked of a refusal as well.
+                    if let Some(held) = &instance.directory.held {
+                        if !(self.is_still_its_own)(held, instance.id)? {
+                            return Err(rg_core::repo::reading::is_moving().into());
+                        }
+                    }
+                    return loaded;
                 }
                 if !self.policy.allows(ActionSource::Upstream) {
                     let mut reason = format!(

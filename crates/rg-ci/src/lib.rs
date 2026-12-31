@@ -58,6 +58,8 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use rg_core::platform::held_directory::HeldDirectory;
+use rg_core::repo::reading::is_still_its_own;
 use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, JobJoining, Joining};
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
@@ -1155,17 +1157,22 @@ async fn trigger_pipeline_sent_by_with_engine(
         let lookup_root = repo_root.clone();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            // The workflow is read on a blocking thread; the one database
-            // question loading an action asks — which repository of this
-            // instance is `owner/repo`, and may it be read — is answered by
-            // handing it back to the runtime this thread was spawned from.
-            let lookup = move |owner: &str, repo: &str| {
+            // The workflow is read on a blocking thread; the two database
+            // questions loading an action asks — which repository of this
+            // instance is `owner/repo`, and may it be read; and whether it is
+            // still in place — are answered by handing them back to the
+            // runtime this thread was spawned from.
+            let lookup = |owner: &str, repo: &str| {
                 runtime.block_on(instance_action_repository(
                     &lookup_db,
                     &lookup_root,
                     owner,
                     repo,
                 ))
+            };
+            let is_still_its_own = |held: &HeldDirectory, repo_id: i64| {
+                let asked = is_still_its_own(&lookup_db, &lookup_root, held, repo_id);
+                runtime.block_on(asked)
             };
             let loader = actions::RepositoryActionLoader {
                 policy: &policy,
@@ -1174,6 +1181,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                 commit_sha: &commit_sha,
                 repo_root: &repo_root,
                 lookup: &lookup,
+                is_still_its_own: &is_still_its_own,
             };
             read_ci_config_with_inputs(
                 &repo_path,
@@ -25928,6 +25936,56 @@ mod composite_action_tests {
         assert_eq!(of(found.directory.path()), tree);
     }
 
+    /// The repository of an action is renamed before its files are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_action_is_read_while_its_repository_is_renamed() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let fixture = fixture(CALLER).await;
+        let (db, root) = (fixture.db.clone(), fixture.temp.path().to_path_buf());
+        let found = instance_action_repository(&db, &root, "tools", "greet").await;
+        let found = found.unwrap().expect("the action is there");
+        let by_name = found.directory.held.as_ref().unwrap().is_by_name();
+
+        for (name, next) in [("greet", "gone"), ("secret", "greet")] {
+            let at = |name: &str| root.join(format!("tools/{name}.git"));
+            std::fs::rename(at(name), at(next)).unwrap();
+            let row = rg_core::repo::service::find_repo_by_owner_name(&db, "tools", name);
+            let mut row: rg_db::entities::repository::ActiveModel =
+                row.await.unwrap().unwrap().into();
+            row.name = Set(next.to_string());
+            row.update(&db).await.unwrap();
+        }
+
+        let runtime = tokio::runtime::Handle::current();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let uses = actions::ActionReference::parse("tools/greet@v1");
+            let loader = actions::RepositoryActionLoader {
+                policy: &actions::ActionsPolicy::default(),
+                workflow_repo: &root,
+                workflow_repo_id: 0,
+                commit_sha: "",
+                repo_root: &root,
+                lookup: &|_, _| Ok(Some(found.clone())),
+                is_still_its_own: &|held, repo_id| {
+                    runtime.block_on(is_still_its_own(&db, &root, held, repo_id))
+                },
+            };
+            actions::ActionLoader::load(&loader, &uses.unwrap().unwrap())
+        });
+        match loaded.await.unwrap() {
+            Ok(loaded) => assert!(!by_name, "{loaded:?}"),
+            Err(actions::ActionLoadError::Failed(error)) => {
+                assert!(
+                    by_name && error.is::<rg_core::error::TryAgain>(),
+                    "{error:#}"
+                );
+            }
+            Err(refused) => panic!("{refused:?}"),
+        }
+    }
+
     /// An action is deleted, or made private, while its directory is waited for. It is
     /// not there then, or as private as it is by now.
     #[tokio::test]
@@ -27598,6 +27656,7 @@ mod javascript_action_tests {
             commit_sha: &"0".repeat(40),
             repo_root: &repo_root,
             lookup: &lookup,
+            is_still_its_own: &|_, _| Ok(true),
         };
         // Fetching and packing block, as they do on the trigger's blocking
         // thread; a test may wait on them in place.
