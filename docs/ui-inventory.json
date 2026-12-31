@@ -4981,6 +4981,7 @@
       "handler": "api::packages::npm_registry_metadata",
       "testedIn": [
         "rust",
+        "web",
         "smoke"
       ],
       "reachedFromUi": false
@@ -7525,7 +7526,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 495,
+          "line": 520,
           "via": null,
           "href": null,
           "handler": "openCreateModal",
@@ -7535,7 +7536,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 517,
+          "line": 542,
           "via": null,
           "href": null,
           "handler": "closeCreateModal",
@@ -7545,7 +7546,7 @@
         {
           "tag": "button",
           "label": "i18n:common.create",
-          "line": 518,
+          "line": 543,
           "via": null,
           "href": null,
           "handler": "createBoard",
@@ -7592,7 +7593,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 530,
+          "line": 555,
           "via": null,
           "href": null,
           "handler": null,
@@ -7602,7 +7603,7 @@
         {
           "tag": "select",
           "label": "# #",
-          "line": 534,
+          "line": 559,
           "via": null,
           "href": null,
           "handler": null,
@@ -7612,7 +7613,7 @@
         {
           "tag": "button",
           "label": "i18n:board.more_issues",
-          "line": 547,
+          "line": 572,
           "via": null,
           "href": null,
           "handler": "loadMoreIssueOptions",
@@ -7637,7 +7638,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 550,
+          "line": 575,
           "via": null,
           "href": null,
           "handler": "() => (editingCard = null)",
@@ -7647,7 +7648,7 @@
         {
           "tag": "button",
           "label": "i18n:common.save",
-          "line": 551,
+          "line": 576,
           "via": null,
           "href": null,
           "handler": "saveCard",
@@ -7689,7 +7690,7 @@
         {
           "tag": "button",
           "label": "&times;",
-          "line": 578,
+          "line": 603,
           "via": null,
           "href": null,
           "handler": "(e) => { e.stopPropagation(); deleteBoard(b.id); }",
@@ -7732,7 +7733,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 608,
+          "line": 633,
           "via": null,
           "href": null,
           "handler": "startEditBoard",
@@ -7742,7 +7743,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 609,
+          "line": 634,
           "via": null,
           "href": null,
           "handler": "openAddColumnForm",
@@ -7752,7 +7753,7 @@
         {
           "tag": "button",
           "label": "i18n:common.save",
-          "line": 620,
+          "line": 645,
           "via": null,
           "href": null,
           "handler": "saveBoard",
@@ -7780,7 +7781,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 621,
+          "line": 646,
           "via": null,
           "href": null,
           "handler": "() => (showEditBoard = false)",
@@ -7790,7 +7791,7 @@
         {
           "tag": "button",
           "label": "i18n:common.add",
-          "line": 628,
+          "line": 653,
           "via": null,
           "href": null,
           "handler": "addColumn",
@@ -7800,7 +7801,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 629,
+          "line": 654,
           "via": null,
           "href": null,
           "handler": "() => (showAddCol = false)",
@@ -7810,7 +7811,7 @@
         {
           "tag": "button",
           "label": "✓",
-          "line": 647,
+          "line": 672,
           "via": null,
           "href": null,
           "handler": "() => saveColumn(col)",
@@ -7820,7 +7821,7 @@
         {
           "tag": "button",
           "label": "×",
-          "line": 648,
+          "line": 673,
           "via": null,
           "href": null,
           "handler": "() => (editingColumnId = null)",
@@ -7830,7 +7831,7 @@
         {
           "tag": "button",
           "label": "✎",
-          "line": 652,
+          "line": 677,
           "via": null,
           "href": null,
           "handler": "() => startEditColumn(col)",
@@ -7840,10 +7841,10 @@
         {
           "tag": "button",
           "label": "&times;",
-          "line": 657,
+          "line": 682,
           "via": null,
           "href": null,
-          "handler": "() => deleteColumn(col.id)",
+          "handler": "() => deleteColumn(col)",
           "calls": [
             {
               "symbol": "boards.deleteColumn",
@@ -7869,7 +7870,7 @@
         {
           "tag": "button",
           "label": "↑",
-          "line": 672,
+          "line": 697,
           "via": null,
           "href": null,
           "handler": "() => reorderCard(col, card.id, cardIndex - 1)",
@@ -7908,7 +7909,7 @@
         {
           "tag": "button",
           "label": "↓",
-          "line": 679,
+          "line": 704,
           "via": null,
           "href": null,
           "handler": "() => reorderCard(col, card.id, cardIndex + 1)",
@@ -7951,7 +7952,7 @@
         {
           "tag": "button",
           "label": "✎",
-          "line": 686,
+          "line": 711,
           "via": null,
           "href": null,
           "handler": "() => startEditCard(card)",
@@ -7961,10 +7962,10 @@
         {
           "tag": "button",
           "label": "&times;",
-          "line": 687,
+          "line": 712,
           "via": null,
           "href": null,
-          "handler": "() => deleteCard(card.id, col.id)",
+          "handler": "() => deleteCard(card, col.id)",
           "calls": [
             {
               "symbol": "boards.deleteCard",
@@ -7990,7 +7991,7 @@
         {
           "tag": "a",
           "label": "#",
-          "line": 692,
+          "line": 717,
           "via": null,
           "href": "`/${owner}/${repo}/issues/${card.issue.number}`",
           "handler": null,
@@ -8000,7 +8001,7 @@
         {
           "tag": "select",
           "label": "i18n:board.moveTo",
-          "line": 698,
+          "line": 723,
           "via": null,
           "href": null,
           "handler": "(e) => moveCard(card.id, col.id, parseInt((e.target as HTMLSelectElement).value)",
@@ -8043,7 +8044,7 @@
         {
           "tag": "button",
           "label": "i18n:common.add",
-          "line": 717,
+          "line": 742,
           "via": null,
           "href": null,
           "handler": "() => addCard(col.id)",
@@ -8072,7 +8073,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 718,
+          "line": 743,
           "via": null,
           "href": null,
           "handler": "() => { showAddCard = null; newCardTitle = ''; }",
@@ -8082,7 +8083,7 @@
         {
           "tag": "button",
           "label": "+",
-          "line": 721,
+          "line": 746,
           "via": null,
           "href": null,
           "handler": "() => openAddCardForm(col.id)",
@@ -10610,7 +10611,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 622,
+          "line": 626,
           "via": null,
           "href": null,
           "handler": "reloadIssue",
@@ -10720,7 +10721,7 @@
         {
           "tag": "a",
           "label": "#",
-          "line": 643,
+          "line": 647,
           "via": null,
           "href": "`/${owner}/${repo}/pulls/${issue.closed_by_pull_number}`",
           "handler": null,
@@ -10730,7 +10731,7 @@
         {
           "tag": "select",
           "label": "i18n:issues.unassigned",
-          "line": 661,
+          "line": 665,
           "via": null,
           "href": null,
           "handler": null,
@@ -10740,7 +10741,7 @@
         {
           "tag": "select",
           "label": "· `, undefined, formatTranslationFallback(milestone.state))}",
-          "line": 670,
+          "line": 674,
           "via": null,
           "href": null,
           "handler": null,
@@ -10750,7 +10751,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 681,
+          "line": 685,
           "via": null,
           "href": null,
           "handler": "saveLinks",
@@ -10874,7 +10875,7 @@
         {
           "tag": "a",
           "label": "i18n:agent_runs.live_log",
-          "line": 713,
+          "line": 717,
           "via": null,
           "href": "agentRunLogHref(`${owner}/${repo}`, run.pipeline_id)",
           "handler": null,
@@ -10884,7 +10885,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 718,
+          "line": 722,
           "via": null,
           "href": "`/${owner}/${repo}/pulls/${run.pull_request_number}`",
           "handler": null,
@@ -10894,7 +10895,7 @@
         {
           "tag": "a",
           "label": "i18n:agent_runs.question_waiting",
-          "line": 724,
+          "line": 728,
           "via": null,
           "href": "`/${owner}/${repo}/issues/${run.issue_number}#comment-${run.question.comment_id}`",
           "handler": null,
@@ -10904,7 +10905,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 734,
+          "line": 738,
           "via": null,
           "href": "`/${owner}/${repo}/issues/${created.number}`",
           "handler": null,
@@ -10914,7 +10915,7 @@
         {
           "tag": "button",
           "label": "i18n:agent_runs.cancelling",
-          "line": 744,
+          "line": 748,
           "via": null,
           "href": null,
           "handler": "() => cancelRun(run)",
@@ -11042,7 +11043,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 782,
+          "line": 786,
           "via": null,
           "href": null,
           "handler": "() => startEdit(comment)",
@@ -11052,7 +11053,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 783,
+          "line": 787,
           "via": null,
           "href": null,
           "handler": "() => askDeleteComment(comment)",
@@ -11062,7 +11063,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 789,
+          "line": 793,
           "via": null,
           "href": null,
           "handler": null,
@@ -11072,7 +11073,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 794,
+          "line": 798,
           "via": null,
           "href": null,
           "handler": "() => saveEdit(comment)",
@@ -11200,7 +11201,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 797,
+          "line": 801,
           "via": null,
           "href": null,
           "handler": "cancelEdit",
@@ -11210,7 +11211,7 @@
         {
           "tag": "form",
           "label": "setIssueState(issue?.state === 'open' ? 'closed' : 'open')} ",
-          "line": 812,
+          "line": 816,
           "via": null,
           "href": null,
           "handler": "handleComment",
@@ -11358,7 +11359,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 813,
+          "line": 817,
           "via": null,
           "href": null,
           "handler": null,
@@ -11368,7 +11369,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.comment",
-          "line": 815,
+          "line": 819,
           "via": null,
           "href": null,
           "handler": null,
@@ -11378,7 +11379,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.close_issue",
-          "line": 817,
+          "line": 821,
           "via": null,
           "href": null,
           "handler": "() => setIssueState(issue?.state === 'open' ? 'closed' : 'open')",
@@ -11506,7 +11507,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.delete.button",
-          "line": 829,
+          "line": 833,
           "via": null,
           "href": null,
           "handler": "() => { issueDeleteOpen = true; issueDeleteError = ''; }",
@@ -11516,7 +11517,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 848,
+          "line": 852,
           "via": null,
           "href": null,
           "handler": "confirmDeleteComment",
@@ -11644,7 +11645,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 851,
+          "line": 855,
           "via": null,
           "href": null,
           "handler": "closeDeleteComment",
@@ -11654,7 +11655,7 @@
         {
           "tag": "button",
           "label": "i18n:common.deleting",
-          "line": 864,
+          "line": 868,
           "via": null,
           "href": null,
           "handler": "confirmDeleteIssue",
@@ -11683,7 +11684,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 867,
+          "line": 871,
           "via": null,
           "href": null,
           "handler": "closeDeleteIssue",
@@ -11982,7 +11983,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 103,
+          "line": 142,
           "via": "AttachmentPanel",
           "href": null,
           "handler": "upload",
@@ -12000,6 +12001,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_issue_attachments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -12007,7 +12022,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 113,
+          "line": 152,
           "via": "AttachmentPanel",
           "href": "item.browser_download_url",
           "handler": null,
@@ -12038,10 +12053,10 @@
         {
           "tag": "button",
           "label": "i18n:attachments.delete",
-          "line": 116,
+          "line": 155,
           "via": "AttachmentPanel",
           "href": null,
-          "handler": "() => remove(item.id)",
+          "handler": "() => remove(item)",
           "calls": [
             {
               "symbol": "attachments.remove",
@@ -12051,6 +12066,20 @@
               "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/assets/{attachment_id}",
               "access": "RepoWrite",
               "handler": "api::attachments::delete_issue_attachment",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_issue_attachments",
               "matched": true,
               "testedIn": [
                 "rust",
@@ -12151,7 +12180,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 103,
+          "line": 142,
           "via": "AttachmentPanel",
           "href": null,
           "handler": "upload",
@@ -12169,6 +12198,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_issue_comment_attachments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -12176,7 +12219,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 113,
+          "line": 152,
           "via": "AttachmentPanel",
           "href": "item.browser_download_url",
           "handler": null,
@@ -12207,10 +12250,10 @@
         {
           "tag": "button",
           "label": "i18n:attachments.delete",
-          "line": 116,
+          "line": 155,
           "via": "AttachmentPanel",
           "href": null,
-          "handler": "() => remove(item.id)",
+          "handler": "() => remove(item)",
           "calls": [
             {
               "symbol": "attachments.remove",
@@ -12220,6 +12263,20 @@
               "routeUrl": "/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}",
               "access": "RepoWrite",
               "handler": "api::attachments::delete_issue_comment_attachment",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/issues/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_issue_comment_attachments",
               "matched": true,
               "testedIn": [
                 "rust",
@@ -12288,34 +12345,6 @@
           "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/{number}/subscription",
           "access": "RepoAuthRead",
           "handler": "api::notifications::get_pull_subscription",
-          "matched": true,
-          "testedIn": [
-            "rust",
-            "web"
-          ]
-        },
-        {
-          "symbol": "attachments.list",
-          "method": "GET",
-          "url": "/api/v1/repos/{owner}/{repo}/issues/{targetId}/assets",
-          "opaque": false,
-          "routeUrl": "/api/v1/repos/{owner}/{name}/issues/{number}/assets",
-          "access": "RepoRead",
-          "handler": "api::attachments::list_issue_attachments",
-          "matched": true,
-          "testedIn": [
-            "rust",
-            "web"
-          ]
-        },
-        {
-          "symbol": "attachments.list",
-          "method": "GET",
-          "url": "/api/v1/repos/{owner}/{repo}/issues/comments/{targetId}/assets",
-          "opaque": false,
-          "routeUrl": "/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets",
-          "access": "RepoRead",
-          "handler": "api::attachments::list_issue_comment_attachments",
           "matched": true,
           "testedIn": [
             "rust",
@@ -20079,7 +20108,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 103,
+          "line": 142,
           "via": "AttachmentPanel",
           "href": null,
           "handler": "upload",
@@ -20097,6 +20126,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/{number}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_pull_request_attachments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -20104,7 +20147,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 113,
+          "line": 152,
           "via": "AttachmentPanel",
           "href": "item.browser_download_url",
           "handler": null,
@@ -20135,10 +20178,10 @@
         {
           "tag": "button",
           "label": "i18n:attachments.delete",
-          "line": 116,
+          "line": 155,
           "via": "AttachmentPanel",
           "href": null,
-          "handler": "() => remove(item.id)",
+          "handler": "() => remove(item)",
           "calls": [
             {
               "symbol": "attachments.remove",
@@ -20148,6 +20191,20 @@
               "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/{number}/assets/{attachment_id}",
               "access": "RepoWrite",
               "handler": "api::attachments::delete_pull_request_attachment",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/{number}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_pull_request_attachments",
               "matched": true,
               "testedIn": [
                 "rust",
@@ -20293,7 +20350,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 103,
+          "line": 142,
           "via": "AttachmentPanel",
           "href": null,
           "handler": "upload",
@@ -20311,6 +20368,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_review_comment_attachments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -20318,7 +20389,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 113,
+          "line": 152,
           "via": "AttachmentPanel",
           "href": "item.browser_download_url",
           "handler": null,
@@ -20349,10 +20420,10 @@
         {
           "tag": "button",
           "label": "i18n:attachments.delete",
-          "line": 116,
+          "line": 155,
           "via": "AttachmentPanel",
           "href": null,
-          "handler": "() => remove(item.id)",
+          "handler": "() => remove(item)",
           "calls": [
             {
               "symbol": "attachments.remove",
@@ -20362,6 +20433,20 @@
               "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets/{attachment_id}",
               "access": "RepoWrite",
               "handler": "api::attachments::delete_review_comment_attachment",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_review_comment_attachments",
               "matched": true,
               "testedIn": [
                 "rust",
@@ -20374,7 +20459,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 103,
+          "line": 142,
           "via": "AttachmentPanel",
           "href": null,
           "handler": "upload",
@@ -20392,6 +20477,20 @@
                 "rust",
                 "web"
               ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_review_comment_attachments",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
             }
           ],
           "unresolved": false
@@ -20399,7 +20498,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 113,
+          "line": 152,
           "via": "AttachmentPanel",
           "href": "item.browser_download_url",
           "handler": null,
@@ -20430,10 +20529,10 @@
         {
           "tag": "button",
           "label": "i18n:attachments.delete",
-          "line": 116,
+          "line": 155,
           "via": "AttachmentPanel",
           "href": null,
-          "handler": "() => remove(item.id)",
+          "handler": "() => remove(item)",
           "calls": [
             {
               "symbol": "attachments.remove",
@@ -20443,6 +20542,20 @@
               "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets/{attachment_id}",
               "access": "RepoWrite",
               "handler": "api::attachments::delete_review_comment_attachment",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "attachments.list",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/pulls/comments/{targetId}/assets",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets",
+              "access": "RepoRead",
+              "handler": "api::attachments::list_review_comment_attachments",
               "matched": true,
               "testedIn": [
                 "rust",
@@ -20592,20 +20705,6 @@
           ]
         },
         {
-          "symbol": "attachments.list",
-          "method": "GET",
-          "url": "/api/v1/repos/{owner}/{repo}/pulls/{targetId}/assets",
-          "opaque": false,
-          "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/{number}/assets",
-          "access": "RepoRead",
-          "handler": "api::attachments::list_pull_request_attachments",
-          "matched": true,
-          "testedIn": [
-            "rust",
-            "web"
-          ]
-        },
-        {
           "symbol": "notifications.subscription",
           "method": "GET",
           "url": "/api/v1/repos/{owner}/{repo}/issues/{number}/subscription",
@@ -20669,20 +20768,6 @@
           "routeUrl": "/api/v1/repos/{owner}/{name}/commits/{sha}/statuses",
           "access": "RepoRead",
           "handler": "api::repos::list_commit_statuses",
-          "matched": true,
-          "testedIn": [
-            "rust",
-            "web"
-          ]
-        },
-        {
-          "symbol": "attachments.list",
-          "method": "GET",
-          "url": "/api/v1/repos/{owner}/{repo}/pulls/comments/{targetId}/assets",
-          "opaque": false,
-          "routeUrl": "/api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/assets",
-          "access": "RepoRead",
-          "handler": "api::attachments::list_review_comment_attachments",
           "matched": true,
           "testedIn": [
             "rust",
@@ -24871,7 +24956,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 146,
+          "line": 162,
           "via": null,
           "href": null,
           "handler": "retry",
@@ -24900,7 +24985,7 @@
         {
           "tag": "form",
           "label": ")}",
-          "line": 148,
+          "line": 164,
           "via": null,
           "href": null,
           "handler": "save",
@@ -24928,7 +25013,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.retention.save",
-          "line": 159,
+          "line": 175,
           "via": null,
           "href": null,
           "handler": null,
@@ -24938,7 +25023,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.retention.cleanup",
-          "line": 160,
+          "line": 176,
           "via": null,
           "href": null,
           "handler": "cleanup",
@@ -24963,6 +25048,36 @@
             }
           ],
           "unresolved": false
+        },
+        {
+          "tag": "input",
+          "label": "",
+          "line": 41,
+          "via": "ConfirmModal",
+          "href": null,
+          "handler": "(event) => confirmer.setOption(event.currentTarget.checked)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "",
+          "line": 50,
+          "via": "ConfirmModal",
+          "href": null,
+          "handler": "() => confirmer.answer(true)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "i18n:common.cancel",
+          "line": 57,
+          "via": "ConfirmModal",
+          "href": null,
+          "handler": "() => confirmer.answer(false)",
+          "calls": [],
+          "unresolved": true
         }
       ],
       "passive": []
@@ -34760,7 +34875,7 @@
       "outsider"
     ],
     "scenarios": 55,
-    "inventoryEntries": 1052,
+    "inventoryEntries": 1058,
     "coveredEntries": 207,
     "coveredRoutes": 197,
     "maxUiRoutesWithoutFrontendTest": 9
