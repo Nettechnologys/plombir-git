@@ -336,8 +336,8 @@ pub async fn register(
 ///
 /// `Some` is a fresh row read in the same transaction as the conditional
 /// update. It is the only source for the MFA decision and session generation.
-/// `None` means retirement, physical deletion or a password change won after
-/// credential proof;
+/// `None` means retirement, physical deletion, a lock or a password change won
+/// after credential proof;
 /// `Err` means the server could not establish either outcome. Neither may be
 /// collapsed into a session.
 pub(crate) fn finalized_login_user(
@@ -349,7 +349,7 @@ pub(crate) fn finalized_login_user(
         Ok(None) => {
             tracing::warn!(
                 user_id,
-                "login: the account retired, or changed its password or sessions, between credential verification and login completion"
+                "login: the account retired, was disabled or locked, or changed its password or sessions, between credential verification and login completion"
             );
             Err(AppError::unauthorized("invalid credentials"))
         }

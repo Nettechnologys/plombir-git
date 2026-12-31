@@ -64,6 +64,7 @@ outlive account deletion.
   deleted meanwhile may be asked to try again: `503` with `Retry-After` for the refs over
   HTTP, and an error of the remote that says so for the rest and over SSH. Repeat the
   command.
+- A login to an account that has been locked or disabled by the time it ends is refused.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.

@@ -7693,10 +7693,17 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .await
         .expect("read relocked user")
         .expect("relocked user exists");
-    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &relocked)
-        .await
-        .expect("reset failed logins")
-        .expect("locked user remains open");
+    assert!(
+        rg_db::ops::user_ops::reset_login_failures_if_open(&db, &relocked)
+            .await
+            .expect("a standing lock is an outcome")
+            .is_none(),
+        "a password that was right lifted a standing lock"
+    );
+    let mut unlocked: rg_db::entities::user::ActiveModel = relocked.into();
+    unlocked.locked_until = Set(None);
+    unlocked.login_attempts = Set(0);
+    unlocked.update(&db).await.expect("lift the lock");
 
     let now = chrono::Utc::now();
     let repo = rg_db::ops::repo_ops::create(

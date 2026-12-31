@@ -1899,12 +1899,6 @@ async fn finalize_authentication_state_if_open(
             };
             let update = if let Some(proved) = proved {
                 let update = update
-                    .filter(user::Column::IsActive.eq(true))
-                    .filter(
-                        sea_orm::Condition::any()
-                            .add(user::Column::LockedUntil.is_null())
-                            .add(user::Column::LockedUntil.lte(now)),
-                    )
                     .filter(user::Column::SessionVersion.eq(proved.session_version))
                     .filter(user::Column::PasswordHash.eq(proved.password_hash.clone()))
                     .filter(user::Column::MfaEnabled.eq(proved.mfa_enabled));
@@ -1919,9 +1913,16 @@ async fn finalize_authentication_state_if_open(
             } else {
                 update
             };
+            // Whoever asks has looked at these before, and both can have changed since.
             let update = update
                 .filter(user::Column::Id.eq(user_id))
                 .filter(user::Column::DeletedAt.is_null())
+                .filter(user::Column::IsActive.eq(true))
+                .filter(
+                    sea_orm::Condition::any()
+                        .add(user::Column::LockedUntil.is_null())
+                        .add(user::Column::LockedUntil.lte(now)),
+                )
                 .exec(&transaction)
                 .await
                 .with_context(|| format!("db: {operation}"))?;
@@ -1930,18 +1931,20 @@ async fn finalize_authentication_state_if_open(
                     .await?;
             // MySQL may report zero changed rows for an unchanged update. Keep
             // that lifecycle classifier, but also classify a lost proof CAS.
-            Ok(updated.filter(|current| match finalization {
-                AuthenticationFinalization::Reauthentication(proved)
-                | AuthenticationFinalization::CompletedFor(proved) => {
-                    current.is_usable()
-                        && current.locked_until.is_none_or(|until| until <= now)
-                        && password_still_stands(current, proved)
-                        && current.mfa_enabled == proved.mfa_enabled
-                        && current.totp_secret == proved.totp_secret
-                }
-                _ => finalization
-                    .checked_password()
-                    .is_none_or(|checked| password_still_stands(current, checked)),
+            Ok(updated.filter(|current| {
+                current.is_usable()
+                    && current.locked_until.is_none_or(|until| until <= now)
+                    && match finalization {
+                        AuthenticationFinalization::Reauthentication(proved)
+                        | AuthenticationFinalization::CompletedFor(proved) => {
+                            password_still_stands(current, proved)
+                                && current.mfa_enabled == proved.mfa_enabled
+                                && current.totp_secret == proved.totp_secret
+                        }
+                        _ => finalization
+                            .checked_password()
+                            .is_none_or(|checked| password_still_stands(current, checked)),
+                    }
             }))
         }
         .await;
@@ -1968,6 +1971,8 @@ async fn finalize_authentication_state_if_open(
 /// Finalize the first factor an identity provider vouched for, while the account
 /// remains open. For a password see [`finalize_password_login`].
 ///
+/// `None` is an account that is closed, disabled or locked by now, and its lock stands.
+///
 /// The MFA flag is read by the same conditional UPDATE which resets the
 /// failures. A non-MFA account records a completed login; an MFA account does
 /// not advance `last_login_at` until its second factor succeeds. The returned
@@ -1983,8 +1988,9 @@ pub async fn finalize_primary_login(db: &DatabaseConnection, user_id: i64) -> Re
 
 /// [`finalize_primary_login`] for a password that was checked against `checked`.
 ///
-/// `None` is also an account whose password or session generation is another one
-/// by now: the session would be born after the change that was to end it.
+/// `None` is also an account whose password or session generation is another one by
+/// now, besides what it is for [`finalize_primary_login`]: the session would be born
+/// after the change that was to end it.
 pub async fn finalize_password_login(
     db: &DatabaseConnection,
     checked: &User,
@@ -2019,8 +2025,9 @@ pub async fn record_successful_login_for_proved_account(
 /// when MFA is off; a correct password must not erase second-factor failures.
 ///
 /// `checked` is the row the password was checked against. `None` covers a
-/// retirement claim, a physical DELETE, and an account whose password or session
-/// generation has changed since `checked` was read. The update and
+/// retirement claim, a physical DELETE, an account that is disabled or locked by
+/// now, and one whose password or session generation has changed since `checked`
+/// was read. The update and
 /// its verification read share one retryable transaction so a successful reset
 /// cannot be reported absent merely because retirement started immediately
 /// after it, while a MySQL unchanged-update result still re-reads as success.
@@ -3359,6 +3366,45 @@ mod contention_tests {
         }
 
         assert!(record_failed_login(&db, user.id + 1, 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_login_does_not_lift_a_lock_that_came_after_the_check() {
+        let (db, _directory) = scratch_db("login-meets-lock.db").await;
+        let user = create_user(&db, "locked", "locked@example.invalid", "", "Locked")
+            .await
+            .expect("seed the account");
+        assert!(record_failed_login(&db, user.id, 1).await.unwrap());
+        let locked = find_by_id(&db, user.id).await.unwrap().unwrap();
+        let refused = async |stands: &User| {
+            for login in [
+                finalize_primary_login(&db, user.id).await,
+                finalize_password_login(&db, &user).await,
+                reset_login_failures_if_open(&db, &user).await,
+            ] {
+                assert!(login.unwrap().is_none());
+            }
+            assert_eq!(
+                &find_by_id(&db, user.id).await.unwrap().unwrap(),
+                stands,
+                "a refused login changed the account"
+            );
+        };
+        refused(&locked).await;
+
+        let mut over = locked.into_active_model();
+        over.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+        over.is_active = Set(false);
+        over.update(&db).await.unwrap();
+        let disabled = find_by_id(&db, user.id).await.unwrap().unwrap();
+        refused(&disabled).await;
+
+        let mut enabled = disabled.into_active_model();
+        enabled.is_active = Set(true);
+        enabled.update(&db).await.unwrap();
+        let login = finalize_primary_login(&db, user.id).await.unwrap();
+        let login = login.expect("the lock is over");
+        assert_eq!((login.login_attempts, login.locked_until), (0, None));
     }
 
     #[tokio::test]
