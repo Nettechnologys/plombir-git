@@ -543,6 +543,14 @@ import into the repository, waits up to ten seconds and is then refused: over HT
 with `503`, over SSH with the reason in the answer git prints. Nothing of a refused
 push is written, and it can be repeated.
 
+A change of a file, a branch or a tag through the website or the API waits and is
+refused like a push, and is a `404` when its address is no longer the repository's.
+
+A rename or a transfer never takes the place of another repository: an address at which
+one is being created or forked is a `409`. Some file systems, NFS among them, may not be
+able to rename a directory only where nothing has the new name. There the server looks
+whether the name is free and renames then.
+
 What a push starts afterwards, such as pipelines, webhooks and the update of open pull
 requests, goes to the repository it was made to, under the name that one has by then.
 

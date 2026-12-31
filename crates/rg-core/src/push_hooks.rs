@@ -1481,6 +1481,12 @@ fn refresh_code_index_for_push(
                 indexed_files,
                 "Post-push: code search index refreshed"
             ),
+            // It was renamed, transferred or deleted while it was read.
+            Err(error) if error.is::<crate::error::TryAgain>() => tracing::info!(
+                repo_id,
+                "Post-push: the repository was moved meanwhile; code search keeps answering \
+                 out of the previous snapshot until the next push or an explicit re-index"
+            ),
             // The push is already accepted and the previous snapshot survives a
             // failed refresh intact, so this is the only place an operator
             // learns that code search is now answering out of a stale one.
