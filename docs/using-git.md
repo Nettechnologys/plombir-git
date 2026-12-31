@@ -24,6 +24,14 @@ cd /tmp/myrepo-http
 git push origin main
 ```
 
+### A secret that was pushed
+
+Revoke it where it was issued, and do that first. A force-push or the deletion of a
+branch takes the commit off the branch and not off the server: the server deletes no
+commits, and pull requests keep [the ones they need](features.md#commits-a-pull-request-keeps).
+Whoever fetched the branch before has it too, and so have forks, mirrors, the logs of CI
+jobs and backups. Rewriting the branch afterwards only spares the next reader.
+
 ### Pull mirrors
 
 A repository with a pull mirror (**Settings → Mirror**, or
