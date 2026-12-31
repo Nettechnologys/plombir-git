@@ -1,6 +1,8 @@
 <script lang="ts">
   import { attachments, type Attachment, type AttachmentTarget } from '#lib/api/client.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
   import { createT } from '#lib/i18n';
 
   // Uploading and deleting are `RepoWrite` on the server; a reader sees the
@@ -22,64 +24,101 @@
   } = $props();
 
   const t = createT();
+  const confirmer = createConfirmer();
   let loaded = $state<Attachment[]>([]);
   let items = $derived(attached ?? loaded);
   let uploading = $state(false);
   let deletingId = $state<number | null>(null);
   let error = $state('');
 
+  // What the panel shows, and a number for this showing of it: an answer about
+  // anything it showed before is not put here.
+  type Place = Readonly<{ owner: string; repo: string; target: AttachmentTarget; targetId: number; visit: number }>;
+  let visit = 0;
+  let reads = 0;
+  let reading = false;
+  let readsItsOwn = $derived(!attached);
+
+  function here(): Place {
+    return { owner, repo, target, targetId, visit };
+  }
+
   $effect(() => {
-    owner;
-    repo;
-    target;
-    targetId;
-    if (!attached) load();
+    visit += 1;
+    const place = here();
+    loaded = [];
+    uploading = false;
+    deletingId = null;
+    error = '';
+    reading = false;
+    if (readsItsOwn) void load(place);
   });
 
-  async function load() {
+  async function load(place: Place) {
+    const read = ++reads;
+    const isNewest = () => place.visit === visit && read === reads;
+    reading = true;
     try {
-      loaded = await attachments.list(owner, repo, target, targetId);
+      const list = await attachments.list(place.owner, place.repo, place.target, place.targetId);
+      if (isNewest()) loaded = list;
     } catch (e: any) {
-      error = e.message;
+      if (isNewest()) error = e.message;
+    } finally {
+      if (isNewest()) reading = false;
     }
   }
 
-  function show(update: (now: Attachment[]) => Attachment[], changed?: ReturnType<NonNullable<typeof change>>) {
-    if (attached) changed?.((now) => ({ attachments: update(now.attachments ?? []) }));
-    else loaded = update(loaded);
+  function show(
+    place: Place,
+    update: (now: Attachment[]) => Attachment[],
+    changed?: ReturnType<NonNullable<typeof change>>,
+  ) {
+    if (changed) changed((now) => ({ attachments: update(now.attachments ?? []) }));
+    else if (place.visit === visit) {
+      loaded = update(loaded);
+      // The read under way may have been answered before this change.
+      if (reading) void load(place);
+    }
   }
 
   async function upload(event: Event) {
     const field = event.currentTarget as HTMLInputElement;
     const file = field.files?.[0];
     if (!file) return;
+    const place = here();
     const changed = change?.();
     try {
       uploading = true;
       error = '';
-      const item = await attachments.upload(owner, repo, target, targetId, file);
-      show((now) => [...now.filter((known) => known.id !== item.id), item], changed);
+      const item = await attachments.upload(place.owner, place.repo, place.target, place.targetId, file);
+      show(place, (now) => [...now.filter((known) => known.id !== item.id), item], changed);
       field.value = '';
     } catch (e: any) {
-      error = e.message;
+      if (place.visit === visit) error = e.message;
       changed?.();
     } finally {
-      uploading = false;
+      if (place.visit === visit) uploading = false;
     }
   }
 
-  async function remove(id: number) {
+  async function remove(item: Attachment) {
+    const place = here();
+    if (!(await confirmer.ask({
+      title: t('attachments.delete_title'),
+      message: t('attachments.confirm_delete', { name: item.name }),
+      confirmLabel: t('attachments.delete'),
+    })) || place.visit !== visit) return;
     const changed = change?.();
     try {
-      deletingId = id;
+      deletingId = item.id;
       error = '';
-      await attachments.remove(owner, repo, target, targetId, id);
-      show((now) => now.filter((item) => item.id !== id), changed);
+      await attachments.remove(place.owner, place.repo, place.target, place.targetId, item.id);
+      show(place, (now) => now.filter((known) => known.id !== item.id), changed);
     } catch (e: any) {
-      error = e.message;
+      if (place.visit === visit) error = e.message;
       changed?.();
     } finally {
-      deletingId = null;
+      if (place.visit === visit) deletingId = null;
     }
   }
 
@@ -113,7 +152,7 @@
           <a href={item.browser_download_url} download={item.name} data-sveltekit-reload>{item.name}</a>
           <span>{sizeLabel(item.size)}</span>
           {#if canWrite}
-            <button class="btn-secondary" onclick={() => remove(item.id)} disabled={deletingId === item.id}>
+            <button class="btn-secondary" onclick={() => remove(item)} disabled={deletingId === item.id}>
               {t('attachments.delete')}
             </button>
           {/if}
@@ -123,6 +162,8 @@
   {/if}
 </section>
 {/if}
+
+<ConfirmModal {confirmer} />
 
 <style>
   .attachment-panel { border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin: 16px 0; }

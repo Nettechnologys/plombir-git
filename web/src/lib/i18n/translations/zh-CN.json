@@ -2194,7 +2194,9 @@
     "hint": "允许的文件类型，单文件最大 100 MiB",
     "upload": "上传文件",
     "uploading": "上传中…",
-    "delete": "删除"
+    "delete": "删除",
+    "delete_title": "删除附件",
+    "confirm_delete": "删除文件“{name}”？删除后无法恢复。"
   },
   "time_tracking": {
     "title": "时间跟踪",

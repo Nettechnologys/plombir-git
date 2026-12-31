@@ -2194,7 +2194,9 @@
     "hint": "Allowed files up to 100 MiB",
     "upload": "Upload file",
     "uploading": "Uploading…",
-    "delete": "Delete"
+    "delete": "Delete",
+    "delete_title": "Delete attachment",
+    "confirm_delete": "Delete the file “{name}”? It cannot be brought back."
   },
   "time_tracking": {
     "title": "Time Tracking",
