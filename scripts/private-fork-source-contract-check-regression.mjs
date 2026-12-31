@@ -27,6 +27,13 @@ const mutations = [
   [policy, 'let verdict = is_live(', 'let verdict = unchecked('],
   [held, 'fork_source::resolve(db, pr)', 'fork_source::unchecked(db, pr)'],
   [held, 'Source::Unavailable => Err(', 'Source::Unavailable => publish('],
+  // A fork that is not asked whether it is still in place.
+  [service, 'fork.still_in_place(db, repo_root).await?;\n    }\n    let (head_sha', '}\n    let (head_sha'],
+  [service, 'fork.still_in_place(db, repo_root).await?;\n    }\n    let (diff', '}\n    let (diff'],
+  [service, 'fork.still_in_place(db, repo_root).await?;\n    }\n    let (comparison', '}\n    let (comparison'],
+  [held, 'if let Err(error) = fork.still_in_place(db, repo_root).await {', 'if let Err(error) = brought {'],
+  [held, 'fork.still_in_place(db, repo_root).await?;\n    }\n    let Some(tip)', '}\n    let Some(tip)'],
+  [held, 'held.still_in_place(db, repo_root).await?;', ''],
   // The same for one that is opened again.
   [held, 'readable_source(db, repo_root, &repository', 'unchecked(db, repo_root, &repository'],
   [held, 'follow_with(db, repo_root, &pr, &tip).await?', 'follow_with(db, repo_root, &pr, &tip).await.ok()'],
@@ -49,4 +56,4 @@ assert(checkDirectForkFetches(
   new Map([[bypass, 'fn bypass() { git.run(&[       ]); }']]),
   new Map([[bypass, 'fn bypass() { git.run(&["fetch"]); }']]),
 ).length, 'a new direct Git fetch bypass survived');
-console.log('Private fork source regression: 25 mutations rejected');
+console.log('Private fork source regression: 31 mutations rejected');

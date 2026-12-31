@@ -54,6 +54,9 @@ outlive account deletion.
 - A MySQL URL with a `charset` other than `utf8mb4` and no `collation` no longer has
   `utf8mb4_unicode_ci` sent with it: `utf8` gets `utf8_unicode_ci`, and any other
   character set is left to the default of the server.
+- A comparison with a fork, the diff of a pull request from one and the opening of
+  such a pull request may answer `503` with `Retry-After` when the fork is renamed,
+  transferred or deleted meanwhile. Repeat the request.
 
 ### Security
 

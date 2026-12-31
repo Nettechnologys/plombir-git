@@ -73,9 +73,22 @@ export function checkPrivateForkSources(production) {
   requireBefore(`${SERVICE}:create_pr`, 'fork_source::may_publish(', 'fork_source::open(');
   requireBefore(`${SERVICE}:create_pr`, 'fork_source::open(', 'try_get_branch_sha(');
   requireBefore(`${HELD}:follow_with`, 'fork_source::open(', 'bring_from_fork(');
-  requireBefore(`${HELD}:pushed_since`, 'fork_source::open(', 'branch_tip(');
+  requireBefore(`${HELD}:pushed_since`, 'fork_source::open(', 'tip_containing(');
   requireBefore(`${HELD}:readable_source`, 'fork_source::resolve(', 'fork_source::open(');
-  requireBefore(`${HELD}:head_still_in_a_fork`, 'fork_source::open(', 'branch_tip(');
+  requireBefore(`${HELD}:head_still_in_a_fork`, 'fork_source::open(', 'tip_containing(');
+  // The fork is asked whether it is still in place before anything that was read of it is
+  // used, a failure included.
+  const inPlace = '.still_in_place(db, repo_root).await';
+  for (const [key, used] of [
+    [`${SERVICE}:create_pr`, 'let (head_sha, base_sha) = read?'],
+    [`${SERVICE}:compute_diff`, 'let (diff, key) = read?'],
+    [`${SERVICE}:compare_branches`, 'let (comparison, key) = read?'],
+    [`${HELD}:bring_from_fork`, 'pending.discard()'],
+    [`${HELD}:pushed_since`, 'tip? else'],
+    [`${HELD}:head_still_in_a_fork`, 'tip?.is_none()'],
+  ]) {
+    requireBefore(key, inPlace, used);
+  }
   requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:try_auto_merge`, 'fork_source::is_live(', 'merge_pr_holding(');
@@ -90,7 +103,7 @@ export function checkPrivateForkSources(production) {
   }
   // A pull request that is opened again goes to a tip its source may still show, and
   // only once the base holds it.
-  requireBefore(`${HELD}:follow_opened`, 'readable_source(', 'branch_tip(');
+  requireBefore(`${HELD}:follow_opened`, 'readable_source(', 'source.tip(');
   requireBefore(`${HELD}:follow_opened`, 'follow_with(db, repo_root, &pr, &tip).await?', 'move_head(');
   requireBefore(`${SOURCE}:cached_is_live`, 'is_live(', 'verdicts.insert(');
   for (const check of ['deleted_at.is_some()', 'is_usable()', 'can_write_repo(']) {

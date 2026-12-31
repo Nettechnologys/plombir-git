@@ -212,6 +212,9 @@ pub async fn create_pr(
         ))
     })
     .await;
+    if let Some(fork) = &fork {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (head_sha, base_sha) = read?;
     let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
@@ -231,7 +234,15 @@ pub async fn create_pr(
     let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
         match fork {
             Some(fork) => {
-                super::held_commits::bring_from_fork(&target_path, fork, &head_branch, None).await
+                super::held_commits::bring_from_fork(
+                    db,
+                    repo_root,
+                    &target_path,
+                    fork,
+                    &head_branch,
+                    None,
+                )
+                .await
             }
             None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }
@@ -1726,6 +1737,8 @@ pub async fn compute_diff(
         Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
         None => None,
     };
+    let fork = fork.map(std::sync::Arc::new);
+    let read_from = fork.clone();
     let diff = crate::blocking::change_repository("diffing a pull request", move || {
         if !base_repo_path.exists() {
             bail!("repository path does not exist: {:?}", base_repo_path);
@@ -1798,6 +1811,9 @@ pub async fn compute_diff(
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
     };
+    if let Some(fork) = read_from {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (diff, key) = read?;
     if let Some(key) = key {
         pr_diff_cache()
@@ -2355,6 +2371,8 @@ pub async fn compare_branches(
         Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
         None => None,
     };
+    let fork = fork.map(std::sync::Arc::new);
+    let read_from = fork.clone();
     let comparison = crate::blocking::change_repository("comparing branches", move || {
         // The name of a fork is for the key alone.
         let head_from = fork.as_ref().map_or(&*head_path, |fork| fork.path());
@@ -2435,6 +2453,9 @@ pub async fn compare_branches(
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
     };
+    if let Some(fork) = read_from {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (comparison, key) = read?;
     if let Some(key) = key {
         comparison_cache()
