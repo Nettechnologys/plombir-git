@@ -5945,22 +5945,25 @@ async fn a_round_of_review_opens_no_pull_request() {
     assert!(listed.contains("\"write_file\""), "{listed}");
     assert!(!listed.contains("\"create_pr\""), "{listed}");
 
-    let refused = f
-        .http
-        .post(format!("{}/api/v1/repos/alice/app/pulls", f.base))
-        .bearer_auth(&issued.raw)
-        .json(&serde_json::json!({
-            "title": "Another", "head": pr.head_branch, "base": "main",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 409, "{}", refused.text().await.unwrap());
-    let pulls = rg_db::entities::pull_request::Entity::find()
-        .all(&f.db)
-        .await
-        .unwrap();
-    assert_eq!(pulls.len(), 1);
+    let another = serde_json::json!({
+        "owner": "alice", "repo": "app",
+        "title": "Another", "head": pr.head_branch, "base": "main",
+    });
+    let (status, answer) = f.mcp_call(&issued.raw, "create_pr", another.clone()).await;
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["code"], -32003, "{answer}");
+
+    // The token of a round that was started before an upgrade still names the tool.
+    let tools = issued.token.mcp_tools.clone().unwrap();
+    let mut token: rg_db::entities::access_token::ActiveModel = issued.token.into();
+    token.mcp_tools = Set(Some(format!("{tools},create_pr")));
+    token.update(&f.db).await.unwrap();
+    let (status, answer) = f.mcp_call(&issued.raw, "create_pr", another).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.contains("already has its pull request"), "{said}");
+    assert_eq!(f.pull_requests().await.len(), 1);
 }
 
 /// A reader's mention starts nothing and gets no answer: the bot does not

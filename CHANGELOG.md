@@ -79,8 +79,8 @@ outlive account deletion.
   an issue, a pull request or a package.
 - The attachments and the agent runs of a page are those of the last answer that was asked
   for, and the runs stay on the screen when they cannot be read again.
-- An agent's round of review opens no second pull request: it is refused with `409`, and
-  the round is not offered the tool `create_pr`.
+- An agent's round of review opens no second pull request: it is not offered the tool
+  `create_pr`, and a call of it is refused.
 - `label:` in the search finds pull requests as well. It found none.
 - A zip of a commit with a path of more than 65,535 bytes is refused with `413` and a
   reason. The file that was sent could not be read.
