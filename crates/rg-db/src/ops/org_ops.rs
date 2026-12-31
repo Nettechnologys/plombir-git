@@ -837,7 +837,7 @@ struct Remaining {
     recorded_stays: bool,
     /// [`next_owner`].
     owner: Option<i64>,
-    /// [`may_leave_to`] that owner.
+    /// [`may_leave_to`] that owner. Says something of an owner only.
     owner_may_go: bool,
 }
 
@@ -848,10 +848,15 @@ struct Remaining {
 /// starts an account deletion writes the same row, so either it is seen here,
 /// or it waits for this transaction and its own look at what the account owns
 /// finds what was handed over.
+///
+/// The row of `user_id` is asked for only where they are an owner, who alone may
+/// have to stay. A bot goes with its owner, in a transaction that has locked the
+/// rows of the owners by then, and its own would be taken out of their order.
 async fn lock_remaining(
     transaction: &DatabaseTransaction,
     org_id: i64,
     user_id: i64,
+    is_owner: bool,
 ) -> Result<Remaining> {
     let recorded = recorded_owner(transaction, org_id)
         .await?
@@ -859,7 +864,12 @@ async fn lock_remaining(
     let owners = other_owners(transaction, org_id, user_id).await?;
     let accounts = crate::namespace_locks::lock_accounts(
         transaction,
-        owners.iter().copied().chain([recorded, user_id]),
+        owners
+            .iter()
+            .copied()
+            .chain([recorded])
+            .filter(|account| *account != user_id)
+            .chain(is_owner.then_some(user_id)),
     )
     .await?;
     let next = next_owner(&owners, &accounts);
@@ -940,7 +950,7 @@ pub async fn remove_org_member_in(
     let Some(member) = member else {
         return Ok(RemoveOrgMemberOutcome::NotMember);
     };
-    let remaining = lock_remaining(transaction, org_id, user_id).await?;
+    let remaining = lock_remaining(transaction, org_id, user_id, is_owner).await?;
     if is_owner && !remaining.owner_may_go {
         return Ok(RemoveOrgMemberOutcome::LastOwner);
     }
@@ -1201,7 +1211,7 @@ pub async fn change_org_member_role_in(
         return Ok(ChangeOrgMemberRoleOutcome::NotAllowed(needed));
     }
     let remaining = if from == "owner" && to != "owner" {
-        let remaining = lock_remaining(transaction, org_id, user_id).await?;
+        let remaining = lock_remaining(transaction, org_id, user_id, true).await?;
         if !remaining.owner_may_go {
             return Ok(ChangeOrgMemberRoleOutcome::LastOwner);
         }
