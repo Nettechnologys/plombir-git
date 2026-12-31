@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { isGone } from './error';
 import { ApiError, downloadApiFile, request, requestBytes, getToken, setToken, setIdentityConflictHandler } from './_base.svelte';
+import { packages } from './packages';
 
 const fetchMock = vi.fn();
 
@@ -87,7 +88,7 @@ describe('API response errors', () => {
 		fetchMock.mockResolvedValue(new Response(JSON.stringify(body), {
 			status: 404, headers: { 'content-type': 'application/json' },
 		}));
-		const error = await request('/repos/a/b/packages/npm/c').catch((cause: unknown) => cause);
+		const error = await packages.get('a', 'b', 'npm', 'c').catch((cause: unknown) => cause);
 		expect(error).toMatchObject({ status: 404, message: 'package not found', code });
 		expect(isGone(error)).toBe(code !== null);
 	});

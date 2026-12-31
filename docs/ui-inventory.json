@@ -4981,7 +4981,6 @@
       "handler": "api::packages::npm_registry_metadata",
       "testedIn": [
         "rust",
-        "web",
         "smoke"
       ],
       "reachedFromUi": false
