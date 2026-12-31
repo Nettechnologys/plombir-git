@@ -68,6 +68,8 @@ outlive account deletion.
   commits that were pushed with the key, as that of a bot's owner does not. It takes
   effect for pushes from now on. See [branch protection](docs/branch-protection.md).
 - A login to an account that has been locked or disabled by the time it ends is refused.
+- A branch that becomes the default branch while a push or a merge is deleting it is kept,
+  and the deletion is refused as that of any default branch.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.

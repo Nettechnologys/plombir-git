@@ -873,11 +873,6 @@ fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushP
         }
     }
 
-    let to_delete = |update: &RefUpdate| update.status == "ok" && deletes(update);
-    if !updates.iter().any(to_delete) {
-        return;
-    }
-    let current = current_branch(repo_path);
     for update in updates.iter_mut().filter(|update| to_delete(update)) {
         if let Some((_, message)) = policy
             .undeletable_refs
@@ -886,8 +881,24 @@ fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushP
         {
             update.status = "error".to_string();
             update.message = message.clone();
-            continue;
         }
+    }
+    refuse_deletion_of_current(repo_path, updates);
+}
+
+fn to_delete(update: &RefUpdate) -> bool {
+    update.status == "ok" && deletes(update)
+}
+
+/// Refuse to delete the branch `HEAD` names. Asked before the objects of a push are
+/// read, and once more before its refs are written: `HEAD` can have moved to one of them
+/// by then.
+fn refuse_deletion_of_current(repo_path: &Path, updates: &mut [RefUpdate]) {
+    if !updates.iter().any(to_delete) {
+        return;
+    }
+    let current = current_branch(repo_path);
+    for update in updates.iter_mut().filter(|update| to_delete(update)) {
         match &current {
             Ok(Some(current)) if *current == update.refname => {
                 update.status = "error".to_string();
@@ -1361,6 +1372,7 @@ where
             }
         }
 
+        refuse_deletion_of_current(&repo, &mut updates);
         write_ref_updates(&repo, &mut updates);
         // Here, and not where the push waits: that one may be gone by now.
         drop(held);
@@ -6896,6 +6908,38 @@ mod push_policy_tests {
         assert_eq!(branch(&served.bare, "feature"), None);
         assert_eq!(branch(&served.bare, "main"), Some(served.base.clone()));
         drop(client_write);
+    }
+
+    /// The rules let the deletions go, and then `HEAD` moves to one of the branches.
+    #[tokio::test]
+    async fn a_branch_that_became_the_current_one_is_not_deleted() {
+        let served = Served::new();
+        git(&served.bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        served.publish(&served.base, "next");
+        served.publish(&served.base, "gone");
+        let command = |branch: &str| {
+            let refname = format!("refs/heads/{branch}");
+            super::checked_command(served.base.clone(), NULL_SHA1.to_string(), refname)
+        };
+        let updates = vec![command("next"), command("gone")];
+        let policy = PushPolicy::default();
+        let updates = super::enforce_ref_rules_off_worker(&served.bare, updates, &policy).await;
+        let updates = updates.unwrap();
+        assert!(updates.iter().all(|update| update.status == "ok"));
+
+        let bare = served.bare.clone();
+        let publication =
+            super::publish_ref_updates_with(bare.clone(), updates, None, None, None, move || {
+                git(&bare, &["symbolic-ref", "HEAD", "refs/heads/next"]);
+            });
+        let updates = publication.await.unwrap();
+
+        let next = outcome(&updates, "refs/heads/next");
+        assert_eq!(next.status, "error");
+        assert_eq!(next.message, super::CURRENT_BRANCH_DELETION);
+        assert_eq!(outcome(&updates, "refs/heads/gone").status, "ok");
+        assert_eq!(branch(&served.bare, "next"), Some(served.base.clone()));
+        assert_eq!(branch(&served.bare, "gone"), None);
     }
 
     /// The branch `HEAD` names, a protected branch, and a branch that moved
