@@ -69,6 +69,9 @@ outlive account deletion.
 - Turning on auto-merge for a pull request in the merge queue cancels the pipeline of
   its merge group and deletes the ref of the group, as taking it out of the queue does,
   and the timeline says so.
+- A chain of merges that make each other possible gets the pipeline and the webhooks of
+  every branch it moves. The ninth automatic merge in a row got none; it now waits for
+  the next regular pass of the server.
 - Artifacts that a job uploads at the same time cannot take it past its limit of 128.
 - `scripts/docker-pull.sh`, which the checks that start a container use, works on a
   machine without `timeout`, as macOS, and ends a pull that hangs there too.
