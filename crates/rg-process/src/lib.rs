@@ -22,6 +22,7 @@ pub mod claimed_job;
 pub mod client_policy;
 mod config_syntax;
 pub mod container_start;
+pub mod directory_name;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
