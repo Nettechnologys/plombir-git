@@ -73,6 +73,12 @@ outlive account deletion.
 - A change of a file, a branch or a tag through the website or the API waits up to ten
   seconds for a rename or a transfer of the repository under way, and can be repeated if
   it is refused then. At an address the repository no longer has, the answer is `404`.
+- Deleting a column or a card of a board, or an attachment, and cleaning expired CI
+  storage ask first.
+- A refusal that comes from a proxy and not from Plombir Git no longer empties the page of
+  an issue, a pull request or a package.
+- The attachments and the agent runs of a page are those of the last answer that was asked
+  for, and the runs stay on the screen when they cannot be read again.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.
