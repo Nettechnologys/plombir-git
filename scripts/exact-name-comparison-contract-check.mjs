@@ -43,7 +43,7 @@ const COMPARED_AS_IT_IS = [
       pipeline_job: ['status', 'when_condition'],
       pipeline_job_step: ['status'],
       pipeline_stage: ['status'],
-      pr_review: ['original_service'],
+      pr_review: ['action', 'original_service'],
       pull_request: ['auto_merge_strategy', 'original_service', 'state'],
       release: ['original_service'],
       repo_collaborator: ['permission'],
