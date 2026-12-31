@@ -303,6 +303,10 @@ enum Ahead {
 /// reasoning as the external runner's (card_3027b2187d42).
 const CONTAINER_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Longest a job of steps waits to end until its container is gone, when Docker did not
+/// remove it. The external runner waits as long.
+const CONTAINER_STOP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// The container name a job runs under.
 ///
 /// One function rather than a `format!` at each site: the stop path removes the
@@ -511,6 +515,8 @@ pub struct PipelineRunner {
 
     /// Until when a stopping server waits for Docker: [`Self::stop_deadline`].
     stop_until: std::sync::OnceLock<tokio::time::Instant>,
+    /// [`Self::stop_what_the_last_job_left`].
+    may_have_left_a_container: std::sync::atomic::AtomicBool,
     /// [`Self::note_the_end`].
     ended_here: std::sync::atomic::AtomicBool,
     /// Executable used for Docker CLI calls.
@@ -579,6 +585,7 @@ impl PipelineRunner {
             runner_labels: rg_core::ci::default_runner_labels(),
             shutdown: None,
             stop_until: Default::default(),
+            may_have_left_a_container: Default::default(),
             ended_here: Default::default(),
             docker_program: "docker".into(),
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
@@ -820,6 +827,8 @@ impl PipelineRunner {
     /// named after it, and their network cannot go while it is still on it —
     /// `remove_services_of` disconnects it before removing the network.
     async fn remove_job_container(&self, job_id: i64) {
+        self.may_have_left_a_container
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.remove_job_services(job_id).await;
         self.remove_only_job_container(job_id).await;
     }
@@ -866,22 +875,63 @@ impl PipelineRunner {
     /// Remove everything named after the job's container, its services included.
     /// Whether all of it is shown to be gone before [`Self::stop_deadline`].
     async fn containers_are_gone(&self, job_id: i64) -> bool {
-        let owner = [self.job_container_name(job_id)];
-        let removal = async {
-            while let Err(error) = rg_process::ci_services::remove_everything_of(
-                self.docker_program.as_os_str(),
-                &owner,
-                &[],
-            )
-            .await
-            {
-                tracing::debug!(job_id, %error, "the job's containers are still there");
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-        };
+        let removal = self.remove_containers_until_gone(job_id);
         tokio::time::timeout_at(self.stop_deadline(), removal)
             .await
             .is_ok()
+    }
+
+    async fn remove_containers_until_gone(&self, job_id: i64) {
+        let owner = [self.job_container_name(job_id)];
+        while let Err(error) = rg_process::ci_services::remove_everything_of(
+            self.docker_program.as_os_str(),
+            &owner,
+            &[],
+        )
+        .await
+        {
+            tracing::debug!(job_id, %error, "the job's containers are still there");
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Wait until the container of a job of steps is gone that Docker did not remove when
+    /// they ended. The job has not ended beside it: the next one works in the same
+    /// workspace, and another pipeline may wait for its concurrency group.
+    ///
+    /// No longer than [`CONTAINER_STOP_PATIENCE`], or than the job may take. What is left
+    /// then is up to [`Self::stop_what_the_last_job_left`].
+    async fn wait_for_the_container_of_steps(&self, job_id: i64) {
+        self.may_have_left_a_container
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let removal = self.remove_containers_until_gone(job_id);
+        match tokio::time::timeout(CONTAINER_STOP_PATIENCE, removal).await {
+            Ok(()) => self
+                .may_have_left_a_container
+                .store(false, std::sync::atomic::Ordering::Relaxed),
+            Err(_) => tracing::warn!(
+                job_id,
+                "the job's container was not shown to be gone within \
+                 {CONTAINER_STOP_PATIENCE:?}; it may still be running"
+            ),
+        }
+    }
+
+    /// Before another job starts in the workspace: stop the container of the last one, if
+    /// it may still be at work. An error leaves the pipeline as it is, to be continued
+    /// once the container is gone.
+    async fn stop_what_the_last_job_left(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        if self.may_have_left_a_container.load(Ordering::Relaxed) {
+            self.stop_recorded_containers().await.context(
+                "the pipeline was not continued: a container of its last job may still be \
+                 working in its workspace",
+            )?;
+            self.may_have_left_a_container
+                .store(false, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Until when this runner waits for Docker once the server is stopping:
@@ -1972,6 +2022,13 @@ impl PipelineRunner {
                 );
                 return Ok(Walk::Stopped(StageOutcome::Interrupted));
             }
+            let Some(stopped) = self
+                .unless_stopping(self.stop_what_the_last_job_left())
+                .await
+            else {
+                return Ok(Walk::Stopped(StageOutcome::Interrupted));
+            };
+            stopped?;
 
             // And this is the one that matters: the signal is honoured *inside*
             // a running job, not only between two of them. A ten-minute build
@@ -3114,6 +3171,9 @@ impl PipelineRunner {
             &mut reporter,
         );
         let run = rg_process::with_file_held_by_children(held, Box::pin(run)).await;
+        if !run.container_is_gone {
+            self.wait_for_the_container_of_steps(job_id).await;
+        }
         *taken.lock().unwrap_or_else(|held| held.into_inner()) = run.taken;
         // A job's outputs are what the jobs after it read, however it ended: one
         // that runs after a failure may ask what the failed job had found out.
@@ -7021,9 +7081,11 @@ mod tests {
     /// The daemon says it is whatever `daemon` holds, and that it is reached at
     /// what `address` holds. With `silent` there it does not tell who it is, and
     /// says nothing at all when it is asked once more. With `hangs` there it answers
-    /// nothing. When the first container
-    /// starts, `record` gets what the runner has written down and `descriptors`
-    /// the files the client has open.
+    /// nothing. With `stays` every later container runs until it is removed too, and with
+    /// `refuses` none is removed: `refusals` has a line for each time.
+    ///
+    /// When the first container starts, `record` gets what the runner has written down and
+    /// `descriptors` the files the client has open.
     #[cfg(unix)]
     fn daemon_that_keeps_containers(root: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -7052,6 +7114,7 @@ start() {
     : > "$state/again"
     exec sleep 300
   fi
+  [ -e "$state/stays" ] && return
   rm -f "$state/containers/$1"
   echo built
 }
@@ -7087,8 +7150,16 @@ case "$1" in
   image)
     echo sha256:5555555555555555555555555555555555555555555555555555555555555555
     ;;
+  exec)
+    case "$*" in *'printf %s "$PATH"') printf /bin ;; esac
+    ;;
   ps | rm)
     command=$1
+    if [ "$command" = rm ] && [ -e "$state/refuses" ]; then
+      echo "$*" >> "$state/refusals"
+      echo "removal of container is already in progress" >&2
+      exit 1
+    fi
     for file in "$state"/containers/*; do
       [ -e "$file" ] || continue
       id=$(basename "$file")
@@ -7328,6 +7399,110 @@ esac
             let log = whole_log(&db, job.id).await;
             assert!(log.starts_with("said before\n"), "{log}");
         }
+    }
+
+    /// A job of steps in a container that Docker does not remove, a job after it on the
+    /// same runner, and the directory of that Docker.
+    #[cfg(unix)]
+    async fn steps_in_a_container_that_stays(
+        temp: &std::path::Path,
+        slug: &str,
+        timeout_seconds: i64,
+    ) -> (
+        PipelineRunner,
+        rg_db::DatabaseConnection,
+        [i64; 2],
+        std::path::PathBuf,
+    ) {
+        let docker = temp.join("fake-docker");
+        let program = daemon_that_keeps_containers(&docker);
+        std::fs::write(docker.join("address"), "unix:///run/first.sock").unwrap();
+        for state in ["again", "stays", "refuses"] {
+            std::fs::write(docker.join(state), "").unwrap();
+        }
+        let image = Some("fixture:success");
+        let (mut runner, db, job) =
+            runner_with_one_job(temp, slug, "true", image, timeout_seconds).await;
+        runner.set_docker_program(&program);
+        runner.set_allow_host_runner(true);
+        let names = ["Only".to_string()];
+        let steps = serde_json::json!([{"name": names[0], "run": "true", "shell": "sh"}]);
+        rg_db::ops::pipeline_step_ops::create_job_steps(&db, job.id, &steps.to_string(), &names)
+            .await
+            .unwrap();
+        let next = pipeline_ops::create_job(
+            &db,
+            job.stage_id,
+            "next",
+            "true",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        (runner, db, [job.id, next.id], docker)
+    }
+
+    /// The next job works in the same workspace, and whoever waits for the concurrency
+    /// group of this one takes its end for the end of its work.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_of_steps_does_not_end_beside_its_container() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, jobs, docker) =
+            steps_in_a_container_that_stays(temp.path(), "refused-removal", 300).await;
+        let status = async || {
+            let mut status = Vec::new();
+            for job in jobs {
+                let job = pipeline_ops::get_job(&db, job).await.unwrap().unwrap();
+                status.push(job.status);
+            }
+            status
+        };
+        let refusals = || {
+            let refused = std::fs::read_to_string(docker.join("refusals"));
+            refused.unwrap_or_default().lines().count()
+        };
+        let running = tokio::spawn(async move { runner.run().await });
+        // The steps are over once Docker is asked, and they give up after 21 times.
+        wait_until("the runner goes on asking", || refusals() > 25).await;
+        assert_eq!(status().await, ["running", "pending"]);
+
+        std::fs::remove_file(docker.join("refuses")).unwrap();
+        running.await.unwrap().unwrap();
+        assert_eq!(status().await, ["success", "success"]);
+        let left = std::fs::read_dir(docker.join("containers")).unwrap();
+        assert_eq!(left.count(), 0);
+    }
+
+    /// The time of the job is up while its container is still there. That ends the job,
+    /// and no other one starts in its workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_job_starts_beside_the_container_of_the_last_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, [job, next], docker) =
+            steps_in_a_container_that_stays(temp.path(), "left-beside", 2).await;
+        let refused = runner.run().await.unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("was not continued"), "{refused}");
+        let read = async |id| pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
+        assert_eq!(read(job).await.status, "failed");
+        assert_eq!(read(next).await.status, "pending");
+        assert!(runner.workspace_path().exists());
+
+        std::fs::remove_file(docker.join("refuses")).unwrap();
+        runner.run().await.unwrap();
+        assert_eq!(read(next).await.status, "success");
+        assert!(!runner.workspace_path().exists());
     }
 
     /// W18L-N5: a server that stops waits for a Docker that does not answer once,
