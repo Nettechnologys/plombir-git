@@ -327,7 +327,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let staging = std::env::temp_dir();
-    let arrived = ArrivedPush::receive(repo_path, stream, &staging, &policy, 0, || Ok(())).await?;
+    let repo = super::KeptInPlace(repo_path);
+    let arrived = ArrivedPush::receive(&repo, stream, &staging, &policy, 0, || Ok(())).await?;
     let published = arrived.publish(repo_path, &policy, applied).await?;
     Ok(published.report(stream).await)
 }

@@ -22,7 +22,7 @@ use tokio::io::{split, AsyncRead, AsyncWrite, BufReader};
 
 use super::receive_pack::InterruptOnDrop;
 use super::upload_pack::validated_oid;
-use super::{pack_stream, ClientRefusal};
+use super::{pack_stream, ClientRefusal, ServedRepository};
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::sideband;
 
@@ -67,13 +67,13 @@ pub mod sideband_channel {
 }
 
 /// Handle Protocol V2 for a single bidirectional stream (SSH mode).
-pub async fn handle_v2_stream<S>(repo_path: &Path, stream: &mut S) -> Result<()>
+pub async fn handle_v2_stream<S>(repo: &impl ServedRepository, stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // We need to use two separate mutable references, so we use RefCell
     // or we can just use the same impl but duplicated for stream mode
-    handle_v2_stream_impl(repo_path, stream).await
+    handle_v2_stream_impl(repo, stream).await
 }
 
 /// Handle Protocol V2 HTTP POST request (command-only, no capability advertisement).
@@ -82,7 +82,7 @@ where
 /// GET /info/refs response. The POST request only contains the command
 /// (ls-refs or fetch), so we skip sending the advertisement and directly
 /// process the command.
-pub async fn handle_v2_http<R, W>(repo_path: &Path, reader: R, writer: W) -> Result<()>
+pub async fn handle_v2_http<R, W>(repo: &impl ServedRepository, reader: R, writer: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -109,7 +109,7 @@ where
                 "Processing ls-refs command (HTTP V2)"
             );
             handle_ls_refs(
-                repo_path,
+                repo,
                 &mut writer,
                 &ref_patterns,
                 peel,
@@ -135,7 +135,7 @@ where
                 "Processing fetch command (HTTP V2)"
             );
             handle_fetch(
-                repo_path,
+                repo,
                 &mut writer,
                 &wants,
                 &haves,
@@ -159,7 +159,7 @@ where
 /// Uses tokio::io::split to separate the stream into read/write halves,
 /// so we can use BufReader on the read half for efficient pkt-line parsing
 /// while keeping the write half independent.
-async fn handle_v2_stream_impl<S>(repo_path: &Path, stream: &mut S) -> Result<()>
+async fn handle_v2_stream_impl<S>(repo: &impl ServedRepository, stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -195,7 +195,7 @@ where
                     "Processing ls-refs command (SSH V2)"
                 );
                 handle_ls_refs(
-                    repo_path,
+                    repo,
                     &mut write_half,
                     &ref_patterns,
                     peel,
@@ -221,7 +221,7 @@ where
                     "Processing fetch command (SSH V2)"
                 );
                 handle_fetch(
-                    repo_path,
+                    repo,
                     &mut write_half,
                     &wants,
                     &haves,
@@ -607,7 +607,7 @@ impl Prefixes {
 /// - No duplicate HEAD: `list_refs` already handles HEAD via symbolic ref resolution,
 ///   so we don't add a second HEAD entry here
 async fn handle_ls_refs<W: AsyncWrite + Unpin>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     writer: &mut W,
     ref_patterns: &[String],
     peel: bool,
@@ -615,12 +615,24 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
     unborn: bool,
     _server_options: &[String],
 ) -> Result<()> {
+    let outcome = ls_refs_response(repo, writer, ref_patterns, peel, symrefs, unborn).await;
+    super::tell_client_of_refusal(writer, outcome).await
+}
+
+async fn ls_refs_response<W: AsyncWrite + Unpin>(
+    repo: &impl ServedRepository,
+    writer: &mut W,
+    ref_patterns: &[String],
+    peel: bool,
+    symrefs: bool,
+    unborn: bool,
+) -> Result<()> {
     struct RefData {
         lines: Vec<String>,
         unborn_line: Option<String>,
     }
 
-    let repo_path = repo_path.to_path_buf();
+    let repo_path = repo.path().to_path_buf();
     let ref_patterns = ref_patterns.to_vec();
     let ref_data = crate::ref_advertisement::run_blocking_ref_read(move || {
         // Opened once for the whole answer: a repository may have thousands of
@@ -683,7 +695,9 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
         }
         Ok(RefData { lines, unborn_line })
     })
-    .await?;
+    .await;
+    repo.still_in_place().await?;
+    let ref_data = ref_data?;
 
     if let Some(line) = &ref_data.unborn_line {
         write_pkt_line(writer, &PktLine::text(line)).await?;
@@ -711,7 +725,7 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
 /// A request refused on the client's account reaches it as an `ERR` packet.
 #[allow(clippy::too_many_arguments)]
 async fn handle_fetch<W: AsyncWrite + Unpin>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     writer: &mut W,
     wants: &[String],
     haves: &[String],
@@ -720,14 +734,13 @@ async fn handle_fetch<W: AsyncWrite + Unpin>(
     done: bool,
     pack: FetchPackOptions,
 ) -> Result<()> {
-    let outcome =
-        fetch_response(repo_path, writer, wants, haves, shallow, filter, done, pack).await;
+    let outcome = fetch_response(repo, writer, wants, haves, shallow, filter, done, pack).await;
     super::tell_client_of_refusal(writer, outcome).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_response<W: AsyncWrite + Unpin>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     writer: &mut W,
     wants: &[String],
     haves: &[String],
@@ -739,33 +752,10 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
     use sideband::{write_sideband_flush, write_sideband_progress};
 
     validate_fetch_features(shallow, filter)?;
-    // A want the advertisement did not offer is refused, as over v0/v1: the
-    // tip of a server-private ref, or a commit a force push left behind, is
-    // not the client's to fetch by SHA (card_ad83ad72d14a).
-    super::want_check::check_wants(repo_path, wants).await?;
-    // Both rev-list and object database reads can take arbitrarily long on a
-    // client-selected history. Keep the whole synchronous negotiation phase on
-    // a blocking worker and return only owned response data to the async task.
-    let (shallow_update, common) = {
-        let (path, wants, haves, shallow) = (
-            repo_path.to_path_buf(),
-            wants.to_vec(),
-            haves.to_vec(),
-            shallow.clone(),
-        );
-        // Held until the answer is here: a request that goes away stops it.
-        let (mut walk, _cancel) = HistoryWalk::for_request();
-        run_fetch_negotiation_with(move || {
-            let update = build_shallow_update(&path, &wants, &shallow, &mut walk)?;
-            let common = if wants.is_empty() {
-                Vec::new()
-            } else {
-                acknowledged_haves(&path, &haves)
-            };
-            Ok((update, common))
-        })
-        .await?
-    };
+    let negotiated = negotiate_fetch(repo.path(), wants, haves, shallow).await;
+    repo.still_in_place().await?;
+    // The wants are settled, so nothing is asked of the repository's address any more.
+    let (shallow_update, common) = negotiated?;
 
     // Check if client supports sideband (Protocol V2 fetch always uses sideband)
     let use_sideband = true; // V2 fetch always uses sideband per spec
@@ -813,7 +803,7 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
     // Generate packfile for the requested objects, excluding known haves, and
     // forward it band-1 chunk by band-1 chunk.
     let pack_size = stream_packfile(
-        repo_path,
+        repo.path(),
         writer,
         wants,
         &common,
@@ -842,6 +832,41 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
         "Sent V2 fetch packfile"
     );
     Ok(())
+}
+
+/// What a fetch reads before it is answered: whether it may have its `wants`, its shallow
+/// boundaries, and which of its `haves` are here.
+async fn negotiate_fetch(
+    repo_path: &Path,
+    wants: &[String],
+    haves: &[String],
+    shallow: &ShallowRequest,
+) -> Result<(Option<ShallowUpdate>, Vec<String>)> {
+    // A want the advertisement did not offer is refused, as over v0/v1: the
+    // tip of a server-private ref, or a commit a force push left behind, is
+    // not the client's to fetch by SHA (card_ad83ad72d14a).
+    super::want_check::check_wants(repo_path, wants).await?;
+    // Both rev-list and object database reads can take arbitrarily long on a
+    // client-selected history. Keep the whole synchronous negotiation phase on
+    // a blocking worker and return only owned response data to the async task.
+    let (path, wants, haves, shallow) = (
+        repo_path.to_path_buf(),
+        wants.to_vec(),
+        haves.to_vec(),
+        shallow.clone(),
+    );
+    // Held until the answer is here: a request that goes away stops it.
+    let (mut walk, _cancel) = HistoryWalk::for_request();
+    run_fetch_negotiation_with(move || {
+        let update = build_shallow_update(&path, &wants, &shallow, &mut walk)?;
+        let common = if wants.is_empty() {
+            Vec::new()
+        } else {
+            acknowledged_haves(&path, &haves)
+        };
+        Ok((update, common))
+    })
+    .await
 }
 
 async fn run_fetch_negotiation_with<F>(operation: F) -> Result<(Option<ShallowUpdate>, Vec<String>)>
@@ -1579,6 +1604,7 @@ async fn stream_packfile<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::KeptInPlace;
     use super::*;
     use crate::test_support::CapturedLogs;
 
@@ -1620,9 +1646,17 @@ mod tests {
         let repo_path = crate::test_support::repository_with_server_private_refs(dir.path());
         let mut output = Vec::new();
 
-        handle_ls_refs(&repo_path, &mut output, &[], false, true, true, &[])
-            .await
-            .unwrap();
+        handle_ls_refs(
+            &KeptInPlace(&repo_path),
+            &mut output,
+            &[],
+            false,
+            true,
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("refs/heads/main"), "{output}");
@@ -1639,9 +1673,17 @@ mod tests {
         gix::init_bare(&repo_path).unwrap();
         let mut output = Vec::new();
 
-        handle_ls_refs(&repo_path, &mut output, &[], false, true, true, &[])
-            .await
-            .unwrap();
+        handle_ls_refs(
+            &KeptInPlace(&repo_path),
+            &mut output,
+            &[],
+            false,
+            true,
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("unborn HEAD symref-target:refs/heads/"));
@@ -1655,7 +1697,8 @@ mod tests {
         std::fs::write(repo_path.join("HEAD"), "not a ref at all\n").unwrap();
         let mut output = Vec::new();
 
-        let error = handle_ls_refs(&repo_path, &mut output, &[], false, true, true, &[])
+        let repo = KeptInPlace(&repo_path);
+        let error = handle_ls_refs(&repo, &mut output, &[], false, true, true, &[])
             .await
             .unwrap_err();
 
@@ -1697,9 +1740,17 @@ mod tests {
         crate::test_support::usage::take_openings(&repo_path);
 
         let mut output = Vec::new();
-        handle_ls_refs(&repo_path, &mut output, &[], true, true, true, &[])
-            .await
-            .unwrap();
+        handle_ls_refs(
+            &KeptInPlace(&repo_path),
+            &mut output,
+            &[],
+            true,
+            true,
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
 
         assert_eq!(crate::test_support::usage::take_openings(&repo_path), 1);
         let output = String::from_utf8(output).unwrap();
@@ -1759,7 +1810,7 @@ mod tests {
 
         let mut output = Vec::new();
         handle_ls_refs(
-            &repo_path,
+            &KeptInPlace(&repo_path),
             &mut output,
             &["refs/tags/".to_string()],
             true,
@@ -2622,7 +2673,7 @@ mod tests {
         request.extend_from_slice(b"0000");
 
         let mut response = Vec::new();
-        handle_v2_http(repo_path, Cursor::new(request), &mut response)
+        handle_v2_http(&KeptInPlace(repo_path), Cursor::new(request), &mut response)
             .await
             .expect("v2 fetch succeeded");
 
@@ -2703,8 +2754,8 @@ mod tests {
         request.extend_from_slice(&pkt_bytes(b"done\n"));
         request.extend_from_slice(b"0000");
         let mut response = Vec::new();
-        let refused =
-            handle_v2_http(&repo_path, std::io::Cursor::new(request), &mut response).await;
+        let repo = KeptInPlace(&repo_path);
+        let refused = handle_v2_http(&repo, std::io::Cursor::new(request), &mut response).await;
         let error = refused.expect_err("a blob only refs/forks reaches must not be served");
         assert!(format!("{error:#}").contains("not our ref"), "{error:#}");
         // The client hears why, as over v0/v1, and the transports can tell the
@@ -2725,7 +2776,8 @@ mod tests {
         }
         request.extend_from_slice(b"0000");
         let mut response = Vec::new();
-        let outcome = handle_v2_http(repo_path, std::io::Cursor::new(request), &mut response).await;
+        let repo = KeptInPlace(repo_path);
+        let outcome = handle_v2_http(&repo, std::io::Cursor::new(request), &mut response).await;
         (outcome, String::from_utf8_lossy(&response).into_owned())
     }
 
@@ -2824,13 +2876,14 @@ mod tests {
         let mut request = pkt_bytes(b"command=ls-refs\n");
         request.extend_from_slice(b"00010000");
         let mut once = Vec::new();
-        handle_v2_http(&repo_path, std::io::Cursor::new(&request), &mut once)
+        let repo = KeptInPlace(&repo_path);
+        handle_v2_http(&repo, std::io::Cursor::new(&request), &mut once)
             .await
             .unwrap();
         assert!(!once.is_empty());
         let mut response = Vec::new();
         handle_v2_http(
-            &repo_path,
+            &repo,
             std::io::Cursor::new(request.repeat(3)),
             &mut response,
         )

@@ -78,21 +78,15 @@ impl OpenFork {
         self.directory.is_by_name()
     }
 
-    /// Ask to try again when the fork was moved while it was read.
-    ///
-    /// To be asked once everything is read, of a failure too, and before any of it is
-    /// kept or told.
+    /// Ask to try again when the fork was moved while it was read
+    /// ([`is_still_its_own`](crate::repo::reading::is_still_its_own)).
     pub(super) async fn still_in_place(
         &self,
         db: &DatabaseConnection,
         repo_root: &Path,
     ) -> Result<()> {
-        if !self.directory.is_by_name() {
-            return Ok(());
-        }
-        let now = crate::repo::service::current_address(db, self.repo_id).await?;
-        let now = now.map(|(owner, name)| repo_root.join(owner).join(format!("{name}.git")));
-        if now.as_deref() == Some(self.path()) {
+        let (directory, id) = (&self.directory, self.repo_id);
+        if crate::repo::reading::is_still_its_own(db, repo_root, directory, id).await? {
             return Ok(());
         }
         Err(crate::error::try_again(

@@ -412,6 +412,110 @@ async fn what_is_read_from_a_fork_is_from_that_fork() {
     }
 }
 
+/// A repository is renamed while a git client is answered. The answer is its own, or that
+/// it has to be asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_git_client_is_answered_while_a_repository_is_renamed() {
+    let (base, db, root) = spawn_test_app_with_db_and_repo_root().await;
+    let work = tempfile::tempdir().unwrap();
+    let (alice, _) = register_full(&base, "alice", "alice@example.com").await;
+    let app = create_initialised_repo(&base, &alice, "app").await;
+    let other = create_initialised_repo(&base, &alice, "other").await;
+    let at = |name: &str| root.join(format!("alice/{name}.git"));
+    let run = |name: &str, args: &[&str]| {
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let ran = gateway.run_with_env(args, Some(&at(name)), &[]).unwrap();
+        assert!(ran.success(), "{name}: {}", ran.stderr_str());
+        ran.stdout_str().trim().to_string()
+    };
+    for (id, name, said) in [(app, "app", OURS), (other, "other", THEIRS)] {
+        mark(&at(name), &work.path().join(name), said);
+        run(name, &["branch", &format!("of-{name}"), "main"]);
+        repository::ActiveModel {
+            id: Set(id),
+            is_private: Set(id == other),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+    }
+    let theirs = run("other", &["rev-parse", "main"]);
+
+    let http = reqwest::Client::new();
+    let address = format!("{base}/alice/app.git");
+    let listed = http.get(format!("{address}/info/refs?service=git-upload-pack"));
+    let post = |body: String| {
+        http.post(format!("{address}/git-upload-pack"))
+            .header("content-type", "application/x-git-upload-pack-request")
+            .body(body)
+    };
+    let listed_v2 = post("0014command=ls-refs\n00010000".to_string());
+    let listed_v2 = listed_v2.header("git-protocol", "version=2");
+    let fetched = post(format!("0032want {theirs}\n00000009done\n"));
+    let fetched_v2 = post(format!(
+        "0012command=fetch\n00010032want {theirs}\n0009done\n0000"
+    ));
+    let fetched_v2 = fetched_v2.header("git-protocol", "version=2");
+
+    for (what, request, refused) in [
+        ("info/refs", listed, 503),
+        ("ls-refs", listed_v2, 200),
+        ("upload-pack", fetched, 200),
+        ("fetch", fetched_v2, 200),
+    ] {
+        let ask = || {
+            let request = request.try_clone().unwrap();
+            tokio::spawn(async move {
+                let answer = request.send().await.unwrap();
+                let status = answer.status().as_u16();
+                let said = answer.bytes().await.unwrap();
+                (status, String::from_utf8_lossy(&said).into_owned())
+            })
+        };
+        let lists = what.ends_with("refs");
+        let is_ours = |(status, said): &(u16, String)| {
+            let ours = if lists {
+                "refs/heads/of-app"
+            } else {
+                "not our ref"
+            };
+            *status == 200 && said.contains(ours)
+        };
+        let before = ask().await.unwrap();
+        assert!(is_ours(&before), "{what}: {before:?}");
+
+        let head = hold_head(&at("app"));
+        let asked = ask();
+        let mut pipe = opened(&at("app").join("HEAD")).await;
+        std::fs::rename(at("app"), at("gone")).unwrap();
+        call_it(&db, app, "gone").await;
+        std::fs::rename(at("other"), at("app")).unwrap();
+        call_it(&db, other, "app").await;
+        std::fs::remove_file(at("gone").join("HEAD")).unwrap();
+        std::fs::write(at("gone").join("HEAD"), &head).unwrap();
+        pipe.write_all(&head).await.unwrap();
+        drop(pipe);
+        let answer = asked.await.unwrap();
+        let expected = if HOLDS_DIRECTORIES {
+            is_ours(&answer)
+        } else {
+            answer.0 == refused && answer.1.contains("try again")
+        };
+        assert!(
+            expected && !answer.1.contains("of-other") && !answer.1.contains("PACK"),
+            "{what} while the repository is renamed: {answer:?}"
+        );
+
+        std::fs::rename(at("app"), at("other")).unwrap();
+        call_it(&db, other, "other").await;
+        std::fs::rename(at("gone"), at("app")).unwrap();
+        call_it(&db, app, "app").await;
+        let after = ask().await.unwrap();
+        assert!(is_ours(&after), "{what}: {after:?}");
+    }
+}
+
 /// A repository that is renamed while it is read is at its new address, and whoever may
 /// read it there is sent on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

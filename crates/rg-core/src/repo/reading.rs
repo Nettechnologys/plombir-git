@@ -15,11 +15,12 @@
 //! between finds nothing where the row says, and waits for the rename a little.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use rg_db::entities::repository;
+use rg_git::protocol::{ClientRefusal, ServedRepository};
 use sea_orm::DatabaseConnection;
 use tokio::sync::Semaphore;
 
@@ -145,6 +146,47 @@ pub async fn hold_directory(
         }
     }
     Err(is_moving())
+}
+
+/// Whether `held`, which was opened as the directory of repository `repo_id`, is still in
+/// place for whoever has read it.
+///
+/// To be asked once everything is read, of a failure too, and before any of it is kept or
+/// told.
+pub async fn is_still_its_own(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    held: &HeldDirectory,
+    repo_id: i64,
+) -> Result<bool> {
+    if !held.is_by_name() {
+        return Ok(true);
+    }
+    let now = super::service::current_address(db, repo_id).await?;
+    let now = now.map(|(owner, name)| repo_root.join(owner).join(format!("{name}.git")));
+    Ok(now.as_deref() == Some(held.path()))
+}
+
+/// The directory of a repository that a git client is served from, for as long as the
+/// client takes.
+pub struct ServedDirectory {
+    pub db: DatabaseConnection,
+    pub repo_root: PathBuf,
+    pub repo_id: i64,
+    pub held: HeldDirectory,
+}
+
+impl ServedRepository for ServedDirectory {
+    fn path(&self) -> &Path {
+        self.held.path()
+    }
+
+    async fn still_in_place(&self) -> Result<()> {
+        if is_still_its_own(&self.db, &self.repo_root, &self.held, self.repo_id).await? {
+            return Ok(());
+        }
+        Err(ClientRefusal::new(being_moved().message).into())
+    }
 }
 
 /// Open the directory of repository `repo_id`, for whoever knows it by its id. A new
