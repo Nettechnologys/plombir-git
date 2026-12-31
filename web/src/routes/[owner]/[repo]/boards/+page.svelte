@@ -24,7 +24,7 @@
   import { createT } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
-  import { createConfirmer } from '#lib/confirm.svelte';
+  import { createConfirmer, type ConfirmRequest } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import Markdown from '#lib/components/Markdown.svelte';
 
@@ -133,6 +133,13 @@
     } finally {
       if (isCurrentRoute(route)) boardMutationBusy = false;
     }
+  }
+
+  /** Ask first. An answer given when another board is open is none. */
+  async function confirmed(question: ConfirmRequest): Promise<boolean> {
+    const route = currentRoute();
+    const boardId = activeBoard?.id;
+    return (await confirmer.ask(question)) && isCurrentRoute(route) && activeBoard?.id === boardId;
   }
 
   function normalizeColumns(board: BoardFullResponse): BoardColumn[] {
@@ -249,7 +256,7 @@
   }
 
   async function deleteBoard(id: number) {
-    if (!(await confirmer.ask({
+    if (!(await confirmed({
       title: t('board.deleteBoard'),
       message: t('board.confirmDelete'),
       confirmLabel: t('common.delete'),
@@ -311,7 +318,7 @@
     if (!activeBoard || boardControlsBusy) return;
     const boardId = activeBoard.id;
     const colId = column.id;
-    if (!(await confirmer.ask({
+    if (!(await confirmed({
       title: t('board.deleteColumn'),
       message: t('board.confirmDeleteColumn', { name: column.name, count: (column.cards || []).length }),
       confirmLabel: t('common.delete'),
@@ -380,7 +387,7 @@
     if (!activeBoard || boardControlsBusy) return;
     const boardId = activeBoard.id;
     const cardId = card.id;
-    if (!(await confirmer.ask({
+    if (!(await confirmed({
       title: t('board.deleteCard'),
       message: t('board.confirmDeleteCard', { name: cardName(card) }),
       confirmLabel: t('common.delete'),

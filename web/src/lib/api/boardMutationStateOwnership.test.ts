@@ -154,6 +154,20 @@ describe('board mutation state ownership', () => {
 		expect(rendered!.container.textContent).not.toContain('Second card');
 	});
 
+	it.each([
+		['card', '.card button[title="Delete"]'],
+		['column', '.col-header > button[title="Delete"]'],
+		['board', '.board-tabs .close'],
+	])('deletes no %s once another repository is open', async (_what, control) => {
+		await click(required(control));
+		setTestPage('/alice/other/boards', { owner: 'alice', repo: 'other' });
+		await settle();
+		await answerConfirm();
+		expect(boards.deleteCard).not.toHaveBeenCalled();
+		expect(boards.deleteColumn).not.toHaveBeenCalled();
+		expect(boards.delete).not.toHaveBeenCalled();
+	});
+
 	it('blocks move and delete while a reorder owns the board', async () => {
 		const reorder = deferred<{ status: string }>();
 		boards.reorderCards.mockReturnValueOnce(reorder.promise);
