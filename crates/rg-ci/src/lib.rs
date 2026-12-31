@@ -26374,6 +26374,59 @@ runs:
         );
     }
 
+    /// Called with `if: always()` alone, an action goes on after one of its steps
+    /// fails. A step that asks for the outcome of another step of the action does
+    /// not, and it runs after a step that succeeded though the job had failed
+    /// before the action.
+    #[tokio::test]
+    async fn a_step_of_an_action_called_with_always_may_ask_for_the_one_before_it() {
+        let action = "\
+runs:
+  using: composite
+  steps:
+    - id: ready
+      shell: sh
+      run: echo \"ready-ran\"
+    - id: broken
+      if: steps.ready.outcome == 'success'
+      shell: sh
+      run: |
+        echo \"broken-ran\"
+        exit 1
+    - shell: sh
+      run: echo \"unguarded-ran\"
+    - id: guarded
+      if: steps.broken.outcome == 'success'
+      shell: sh
+      run: echo \"guarded-should-not-run\"
+    - if: steps.guarded.outcome == 'success'
+      shell: sh
+      run: echo \"next-should-not-run\"
+";
+        let fixture = fixture_with(&[
+            (".github/actions/tidy/action.yml", action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - if: always()\n        uses: ./.github/actions/tidy\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        for (line, ran) in [
+            ("ready-ran", true),
+            ("broken-ran", true),
+            ("unguarded-ran", true),
+            ("guarded-should-not-run", false),
+            ("next-should-not-run", false),
+        ] {
+            assert_eq!(log.lines().any(|said| said == line), ran, "{line}: {log}");
+        }
+    }
+
     /// card_3bf4f00d77c9: a JavaScript action with `pre` and
     /// `continue-on-error: true` skips `main` when `pre` fails, still reports
     /// `steps.<id>.outcome == 'failure'` and `conclusion == 'success'`, and
