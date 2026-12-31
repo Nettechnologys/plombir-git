@@ -1490,7 +1490,7 @@ mod tests {
         assert!(add(LONGEST_ZIP_NAME + 1).is_err());
         let read = zip::ZipArchive::new(io::Cursor::new(zip.finish().unwrap())).unwrap();
         assert_eq!(read.len(), 1);
-        let name = read.file_names().next().unwrap();
+        let name = read.file_names().next().unwrap().unwrap();
         assert_eq!(name.len(), LONGEST_ZIP_NAME);
     }
 
