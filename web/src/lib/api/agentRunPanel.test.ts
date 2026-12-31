@@ -253,6 +253,33 @@ describe('agent runs on the issue page', () => {
 		expect(container.textContent).toContain('Broken thing');
 	});
 
+	it('keeps the runs it shows when they cannot be read again', async () => {
+		agentRuns.forIssue.mockResolvedValueOnce([run({ can_cancel: true })]).mockRejectedValue(new ApiError('boom', 500));
+		agentRuns.cancel.mockResolvedValue({ cancelled: true });
+		const container = await openIssue();
+		await click(element(runRow(container, 11), '.cancel-run'));
+		await settle();
+		expect(agentRuns.forIssue.mock.calls.length).toBeGreaterThan(1);
+		expect(runRow(container, 11).textContent).toContain('alice-agent');
+	});
+
+	it('shows what was asked for last, whichever answer comes last', async () => {
+		let late!: (value: unknown) => void;
+		const container = await (async () => {
+			agentRuns.forIssue.mockResolvedValueOnce([run({ can_cancel: true })]);
+			return openIssue();
+		})();
+		agentRuns.forIssue
+			.mockReturnValueOnce(new Promise((resolve) => (late = resolve)))
+			.mockResolvedValue([run({ status: 'cancelled', active: false })]);
+		agentRuns.cancel.mockResolvedValue({ cancelled: true });
+		await click(element(runRow(container, 11), '.cancel-run'));
+		await settle();
+		late([run()]);
+		await settle();
+		expect(runRow(container, 11).textContent).toContain('Cancelled');
+	});
+
 	// The server answers `can_cancel` for the reader: the person who asked for
 	// the run, the bot's owner or a repository admin — a writer who is none of
 	// those, a reader and an anonymous visitor get `false`. The button follows

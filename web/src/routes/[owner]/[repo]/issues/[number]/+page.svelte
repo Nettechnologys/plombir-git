@@ -70,6 +70,7 @@
   // The comments are also read on their own, so they have an order of their own.
   // `readingComments` is, like `loading`, true while a read of them is owed.
   const commentRequests = new LatestRepositoryResourceRequestFence<number>();
+  const runRequests = new LatestRepositoryResourceRequestFence<number>();
   let readingComments = false;
   let routeGeneration = 0;
   // Nothing is asked of a page that was left: what it derives is gone.
@@ -272,17 +273,20 @@
   // would make every answer re-run the effect that asked for it.
   let runsWereActive = false;
   async function loadAgentRuns(route: IssueRoute) {
+    const claim = runRequests.begin(route.owner, route.repo, route.number);
+    const isNewest = () => runRequests.owns(claim, owner, repo, number) && isCurrentRoute(route);
     try {
       const list = await agentRuns.forIssue(route.owner, route.repo, route.number);
-      if (!isCurrentRoute(route)) return;
+      if (!isNewest()) return;
       const next = Array.isArray(list) ? list : [];
       const nowActive = next.some((run) => run.active);
       const ended = runsWereActive && !nowActive;
       runsWereActive = nowActive;
       runList = next;
       if (ended) void reloadComments(route);
-    } catch {
-      if (isCurrentRoute(route)) runList = [];
+    } catch (e) {
+      // The runs already shown stay, and are asked for again while one is under way.
+      if (isNewest() && isGone(e)) runList = [];
     }
   }
 
