@@ -926,6 +926,7 @@ pub async fn apply_suggestions(
     let actor_username_for_git = actor.username.clone();
     let actor_email_for_git = actor.email.clone();
     let repo_root_for_git = repo_root.to_path_buf();
+    let written_to = repo_path.clone();
     let (suggestions_by_path, file_updates) =
         crate::blocking::run_blocking_git("preparing review suggestions", move || {
             let git = rg_git::cli_gateway::global_gateway()
@@ -1019,7 +1020,6 @@ pub async fn apply_suggestions(
         .collect();
     let held = crate::lfs::hold::ObjectHold::of_written_files(db, source_repo.id, &written).await?;
     let head_sha_for_git = head_sha.to_string();
-    let objects = crate::repo::objects::keep(repo_root, source_repo.id).await?;
     let commit = crate::blocking::change_repository("committing review suggestions", move || {
         held.ensure_live()?;
         crate::repo::service::update_files_in_commit(
@@ -1035,8 +1035,13 @@ pub async fn apply_suggestions(
             &push_policy,
         )
     });
-    let commit_sha = objects.scope(commit).await?;
-    drop(objects);
+    // What was read before came from the commit the branch still has to be at.
+    let commit = async {
+        let objects = crate::repo::objects::keep(repo_root, source_repo.id).await?;
+        objects.scope(commit).await
+    };
+    let commit_sha =
+        crate::repo::service::while_in_place(db, &written_to, source_repo.id, commit).await?;
 
     // ── Point of no return ────────────────────────────────────────────
     //

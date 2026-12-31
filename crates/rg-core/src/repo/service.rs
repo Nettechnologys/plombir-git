@@ -526,6 +526,29 @@ pub async fn keep_storage_for_upload(
     storage_under(db, repo_id, lock).await
 }
 
+/// Run `operation`, which writes to `repo_path`, while repository `repo_id` stays there.
+///
+/// The path was made from the name the repository had when the request came. There is
+/// no repository, as at any address without one, once it has another name.
+///
+/// This comes before [`Subject::Objects`], as for a push.
+pub(crate) async fn while_in_place<T>(
+    db: &DatabaseConnection,
+    repo_path: &std::path::Path,
+    repo_id: i64,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let repo_root = super::objects::root_of(repo_path)?;
+    let place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    let stays = std::path::Path::new(&place.owner).join(format!("{}.git", place.name));
+    // The request may spell the name in another case, and no two differ in that alone.
+    let asked = repo_path.strip_prefix(repo_root)?;
+    if !asked.as_os_str().eq_ignore_ascii_case(&stays) {
+        return Err(crate::error::not_found("repository"));
+    }
+    place.lock.scope(operation).await
+}
+
 /// [`keep_storage_for_upload`] for a large file, an LFS object or a layer of an
 /// image. None of the repository is deleted either while this is held
 /// ([`super::objects`]): what is stored may be there already, and about to go as
@@ -6530,7 +6553,7 @@ pub async fn create_or_update_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let written_to = repo_path.clone();
     let edit = crate::blocking::change_repository("editing a repository file", move || {
         // The repository row exists (the handler resolved it) but its bare tree
         // does not: a broken `repo_root`, not a broken request. Untyped on
@@ -6642,7 +6665,11 @@ pub async fn create_or_update_file(
             commit_sha,
         })
     });
-    objects.scope(edit).await
+    let edit = async {
+        let objects = super::objects::keep(repo_root, repo_id).await?;
+        objects.scope(edit).await
+    };
+    while_in_place(db, &written_to, repo_id, edit).await
 }
 
 /// The commit that `from` names, for a branch an edit creates.
@@ -6936,7 +6963,7 @@ pub async fn delete_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let written_to = repo_path.clone();
     let edit = crate::blocking::change_repository("deleting a repository file", move || {
         // See `create_or_update_file`: a missing bare tree is ours, so it stays 5xx.
         if !repo_path.exists() {
@@ -7018,7 +7045,11 @@ pub async fn delete_file(
             commit_sha,
         })
     });
-    objects.scope(edit).await
+    let edit = async {
+        let objects = super::objects::keep(repo_root, repo_id).await?;
+        objects.scope(edit).await
+    };
+    while_in_place(db, &written_to, repo_id, edit).await
 }
 
 /// Reject a repository-relative file path before it is joined onto a working

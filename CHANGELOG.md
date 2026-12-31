@@ -70,6 +70,9 @@ outlive account deletion.
 - A login to an account that has been locked or disabled by the time it ends is refused.
 - A branch that becomes the default branch while a push or a merge is deleting it is kept,
   and the deletion is refused as that of any default branch.
+- A change of a file, a branch or a tag through the website or the API waits up to ten
+  seconds for a rename or a transfer of the repository under way, and can be repeated if
+  it is refused then. At an address the repository no longer has, the answer is `404`.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.
