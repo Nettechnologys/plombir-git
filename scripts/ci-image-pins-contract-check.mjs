@@ -262,9 +262,12 @@ if (toolchain !== null && rootDockerfile !== null) {
 }
 
 // ── 7. What the image is built from is what its build is run for ──
-const imageWorkflow = read(IMAGE_WORKFLOW);
-if (imageWorkflow !== null && rootDockerfile !== null) {
-  const filter = /grep -qE '(\^\(Dockerfile\|[^']+\))'/.exec(imageWorkflow)?.[1];
+if (parser && rootDockerfile !== null) {
+  const imageWorkflow = parseYamlFile(parser, join(root, IMAGE_WORKFLOW));
+  const filter = Object.values(imageWorkflow.document?.jobs ?? {})
+    .flatMap((job) => job?.steps ?? [])
+    .map((step) => /grep -qE '(\^\(Dockerfile\|[^']+\))'/.exec(step?.run ?? '')?.[1])
+    .find((found) => found !== undefined);
   const copied = rootDockerfile
     .split('\n')
     .map((line) => /^\s*COPY\s+(.+)$/i.exec(line)?.[1].split(/\s+/) ?? [])
