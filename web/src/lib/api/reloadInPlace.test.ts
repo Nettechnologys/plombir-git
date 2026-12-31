@@ -261,9 +261,13 @@ describe.each([
 		expect(get).toHaveBeenCalledTimes(3);
 	});
 
-	it.each([401, 403, 404])('takes it away when the server answers %i, and keeps the text', async (status) => {
+	it.each([
+		[401, 'UNAUTHORIZED'],
+		[403, 'FORBIDDEN'],
+		[404, 'NOT_FOUND'],
+	])('takes it away when the server answers %i, and keeps the text', async (status, code) => {
 		const { again } = await rereading();
-		again.reject(new ApiError('not for you', status));
+		again.reject(new ApiError('not for you', status, code));
 		await settle();
 		expect(element(shown(), '.error-banner').textContent).toContain('not for you');
 		expect(shown().textContent).not.toContain(`${title} 7`);
