@@ -84,6 +84,9 @@ outlive account deletion.
 - `label:` in the search finds pull requests as well. It found none.
 - A zip of a commit with a path of more than 65,535 bytes is refused with `413` and a
   reason. The file that was sent could not be read.
+- A part of a stored file is sent once the whole file was checked. The server checks four
+  files at a time for that; a request that waits longer than 30 seconds gets `503` with
+  `Retry-After`. A file that was checked, and a whole one, are sent as before.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.
