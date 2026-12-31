@@ -81,6 +81,7 @@ outlive account deletion.
   for, and the runs stay on the screen when they cannot be read again.
 - An agent's round of review opens no second pull request: it is refused with `409`, and
   the round is not offered the tool `create_pr`.
+- `label:` in the search finds pull requests as well. It found none.
 - An index for code search that is made while the repository is renamed, transferred or
   deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
   the index there was.
