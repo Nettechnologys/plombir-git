@@ -6,6 +6,12 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-31
+
+Pull requests have labels, an agent can create issues, and CI, branch rules, the merge
+queue and the renaming of repositories are corrected. A rollback is a restore from backup;
+see the [v0.5.4 notes](docs/releases/v0.5.4.md).
+
 Three migrations run on the first start: one for the labels of pull requests, one for
 the issues an agent creates, and one (`m20261229_000001_retired_notification_warnings`)
 that creates a table with two indexes for pending previous-destination warnings that
@@ -3046,7 +3052,8 @@ See the [v0.1.1 release notes](docs/releases/v0.1.1.md) for upgrade and
 rollback guidance. Publication of a release does not establish that a registry
 package is publicly accessible.
 
-[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.1
