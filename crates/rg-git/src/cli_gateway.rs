@@ -761,6 +761,21 @@ impl GitCommandGateway {
         self.run_inner(args, repo_path, Some(env), &[], Capture::DEFAULT)
     }
 
+    /// [`Self::run_with_env`] with the stdout ceiling of [`Self::run_bounded`].
+    pub fn run_bounded_with_env(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        stdout_limit_bytes: u64,
+    ) -> Result<GitOutput> {
+        let capture = Capture {
+            stdout_limit_bytes,
+            ..Capture::DEFAULT
+        };
+        self.run_inner(args, repo_path, Some(env), &[], capture)
+    }
+
     /// [`Self::run_with_env`], for a command that reads what it is asked about:
     /// a list of any length, where arguments have a limit.
     pub(crate) fn run_with_input(

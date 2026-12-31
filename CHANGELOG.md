@@ -77,6 +77,8 @@ outlive account deletion.
 - A chain of merges that make each other possible gets the pipeline and the webhooks of
   every branch it moves. The ninth automatic merge in a row got none; it now waits for
   the next regular pass of the server.
+- A merge into a branch whose rule requires approvals is refused with a reason when the
+  pull request brings more than 80,000 commits. A large one ended in a server error.
 - Artifacts that a job uploads at the same time cannot take it past its limit of 128.
 - `scripts/docker-pull.sh`, which the checks that start a container use, works on a
   machine without `timeout`, as macOS, and ends a pull that hangs there too.

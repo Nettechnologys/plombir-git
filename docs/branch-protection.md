@@ -134,10 +134,10 @@ its authors approved or merged; a push past any pull request; a merge that came
 with an import. Everybody who took part in such work is an author of the release
 too.
 
-**Where it cannot be told:** when the release brings more than 200 merged pull
-requests or 20,000 commits in them, or the commits of one can no longer be read,
-nobody can be told from its authors and no approval counts. The refused merge says
-which it is. Release in smaller parts, or have an administrator of the repository
+**Where it cannot be told:** when the release brings more than 80,000 commits, more
+than 200 merged pull requests or 20,000 commits in those, or the commits of one can no
+longer be read, nobody can be told from its authors and no approval counts. The
+refused merge says which it is. Release in smaller parts, or have an administrator of the repository
 turn `require_approval` off in the rule for that merge, which needs no approval
 and is written to the audit log.
 
