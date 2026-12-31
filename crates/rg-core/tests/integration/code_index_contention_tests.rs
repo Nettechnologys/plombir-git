@@ -22,7 +22,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rg_core::search::code_indexer::CodeIndexer;
+use rg_core::search::code_indexer::{CodeIndexer, CodeSource};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 
 use crate::common::git;
@@ -90,7 +90,7 @@ async fn indexed_repository(
     let indexer = CodeIndexer::new(db.clone());
     assert_eq!(
         indexer
-            .index_repository(repo.id, &bare_path, "main")
+            .index_repository(repo.id, CodeSource::at(&bare_path), "main")
             .await
             .expect("build the first snapshot"),
         1,
@@ -140,7 +140,7 @@ async fn a_refresh_outlasts_a_writer_that_holds_the_database_for_seconds() {
 
     let started = std::time::Instant::now();
     let indexed = CodeIndexer::new(db.clone())
-        .index_repository(repo_id, &bare_path, "main")
+        .index_repository(repo_id, CodeSource::at(&bare_path), "main")
         .await;
 
     holder.await.expect("the holding writer finished");

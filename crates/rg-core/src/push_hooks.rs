@@ -23,6 +23,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::ci::CiTrigger;
 use crate::email::SmtpConfig;
+use crate::search::code_indexer::{CodeIndexer, CodeSource};
 use rg_git::protocol::receive_pack::RefUpdate;
 
 /// Sink for the real-time notifications a push produces (`ci_triggered`,
@@ -1470,11 +1471,9 @@ fn refresh_code_index_for_push(
                 return;
             }
         };
-        let indexer = crate::search::code_indexer::CodeIndexer::new(db).with_write_pool(db_write);
-        match indexer
-            .refresh_repository(repo_id, directory.path(), &ref_name)
-            .await
-        {
+        let source = CodeSource::of_repository(&repo_root, &directory);
+        let indexer = CodeIndexer::new(db).with_write_pool(db_write);
+        match indexer.refresh_repository(repo_id, source, &ref_name).await {
             // Never indexed — see "refresh, not build" above.
             Ok(None) => {}
             Ok(Some(indexed_files)) => tracing::info!(
@@ -4888,9 +4887,15 @@ mod tests {
             git(&["push", "-q", bare.to_str().unwrap(), "main"], Some(work));
         };
         push("first");
-        let indexer = crate::search::code_indexer::CodeIndexer::new(lag.db.clone());
+        let indexer = CodeIndexer::new(lag.db.clone());
         let id = lag.target.repo_id;
-        assert_eq!(indexer.index_repository(id, bare, "main").await.unwrap(), 1);
+        assert_eq!(
+            indexer
+                .index_repository(id, CodeSource::at(bare), "main")
+                .await
+                .unwrap(),
+            1
+        );
         push("second");
 
         let server = lag.server();

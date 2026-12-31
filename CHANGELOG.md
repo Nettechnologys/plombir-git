@@ -64,6 +64,9 @@ outlive account deletion.
   deleted meanwhile may be asked to try again: `503` with `Retry-After` for the refs over
   HTTP, and an error of the remote that says so for the rest and over SSH. Repeat the
   command.
+- An index for code search that is made while the repository is renamed, transferred or
+  deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
+  the index there was.
 - The merge queue merges onto the commit of the base branch that the merge group was
   checked on. When the branch has moved since, the group is built and checked again on
   the new tip, by whichever strategy the pull request is merged.
