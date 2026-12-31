@@ -447,8 +447,10 @@ A member's role is changed in place on the organization's page or with
 `PATCH /orgs/{name}/members/{user_id}`; the membership and the team seats stay.
 Admins give and take the `member` and `admin` roles, and only owners the `owner`
 role. Any member may leave with `DELETE /orgs/{name}/membership`. The last owner
-can neither leave, be removed, nor be given a lower role, and a bot is not counted
-as an owner: a bot cannot create an organization or hold the `owner` role in one,
+can neither leave, be removed, nor be given a lower role. While the others are
+blocked, that goes for the last one who can sign in, who first gives the role to
+another member; a blocked owner can be removed. A bot is not counted as an owner: a
+bot cannot create an organization or hold the `owner` role in one,
 because managing an organization asks for a signed-in session. An organization a
 bot already owned before this rule has nobody to manage it unless a person holds
 the `owner` role too, and neither has one whose only owner is blocked. **Admin →

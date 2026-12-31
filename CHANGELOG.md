@@ -114,6 +114,9 @@ outlive account deletion.
 - Artifacts that a job uploads at the same time cannot take it past its limit of 128.
 - A transfer or a rename to an address where a repository is being created or forked at
   that moment is refused with `409`, and both repositories stay as they are.
+- The last owner of an organization who can sign in cannot leave it, give the role up or
+  delete the account while the other owners are blocked. Give the role to another member
+  first.
 - The address of the upstream forge of actions is shown without its user part.
 - `scripts/docker-pull.sh`, which the checks that start a container use, works on a
   machine without `timeout`, as macOS, and ends a pull that hangs there too.

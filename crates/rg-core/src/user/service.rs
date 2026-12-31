@@ -1639,8 +1639,8 @@ async fn refuse_ownerships_this_deletion_may_not_cascade(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(crate::error::conflict(format!(
-            "account is the last owner of the organization(s) {names}; give the owner role to \
-             another member or delete them before deleting the account"
+            "account is the last owner who can sign in of the organization(s) {names}; give the \
+             owner role to another member or delete them before deleting the account"
         )));
     }
 

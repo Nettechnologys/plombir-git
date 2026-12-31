@@ -792,14 +792,53 @@ async fn other_owners<C: ConnectionTrait>(db: &C, org_id: i64, user_id: i64) -> 
         .context("db: find the org's other owners")
 }
 
+type Accounts = std::collections::HashMap<i64, crate::entities::user::Model>;
+
+/// The one of `owners`, the other owners of an organization, who comes after an
+/// owner that goes: the longest-standing who can sign in, or else the
+/// longest-standing who stays.
+fn next_owner<'a>(
+    owners: &[i64],
+    accounts: &'a Accounts,
+) -> Option<&'a crate::entities::user::Model> {
+    let staying = || {
+        owners
+            .iter()
+            .filter_map(|owner| accounts.get(owner))
+            .filter(|account| account.deleted_at.is_none())
+    };
+    staying()
+        .find(|account| account.is_active)
+        .or_else(|| staying().next())
+}
+
+/// Whether the owner `user_id` may leave the organization to `next`.
+///
+/// Not when `user_id` can sign in and `next` is blocked: nobody could manage the
+/// organization or give the role on. Where `user_id` is blocked too, or a bot,
+/// nothing gets worse, and an administrator can take one blocked owner out beside
+/// another. The lock after failed logins is not asked about: it passes by itself.
+fn may_leave_to(
+    next: Option<&crate::entities::user::Model>,
+    user_id: i64,
+    accounts: &Accounts,
+) -> bool {
+    let manages = accounts
+        .get(&user_id)
+        .is_some_and(|account| account.is_active && !account.is_bot());
+    next.is_some_and(|next| next.is_active || !manages)
+}
+
 /// Who is left to answer for an organization once an account goes.
 struct Remaining {
     /// `organizations.owner_id` as it is.
     recorded: i64,
     /// Whether that is somebody else, and an account that stays.
     recorded_stays: bool,
-    /// The longest-standing other owner.
+    /// [`next_owner`].
     owner: Option<i64>,
+    /// [`may_leave_to`] that owner.
+    owner_may_go: bool,
 }
 
 /// Read who remains without `user_id`, and keep them from being deleted until
@@ -818,27 +857,25 @@ async fn lock_remaining(
         .await?
         .unwrap_or(user_id);
     let owners = other_owners(transaction, org_id, user_id).await?;
-    let staying: std::collections::HashSet<i64> = crate::namespace_locks::lock_accounts(
+    let accounts = crate::namespace_locks::lock_accounts(
         transaction,
-        owners
-            .iter()
-            .copied()
-            .chain([recorded])
-            .filter(|account| *account != user_id),
+        owners.iter().copied().chain([recorded, user_id]),
     )
-    .await?
-    .into_values()
-    .filter(|account| account.deleted_at.is_none())
-    .map(|account| account.id)
-    .collect();
+    .await?;
+    let next = next_owner(&owners, &accounts);
     Ok(Remaining {
         recorded,
-        recorded_stays: staying.contains(&recorded),
-        owner: owners.into_iter().find(|owner| staying.contains(owner)),
+        recorded_stays: recorded != user_id
+            && accounts
+                .get(&recorded)
+                .is_some_and(|account| account.deleted_at.is_none()),
+        owner: next.map(|owner| owner.id),
+        owner_may_go: may_leave_to(next, user_id, &accounts),
     })
 }
 
-/// Remove `user_id`'s membership of `org_id`, unless it is the last `owner`.
+/// Remove `user_id`'s membership of `org_id`, unless it is the last `owner` who
+/// can sign in.
 ///
 /// `by` is who asks. Leaving is everybody's own; taking somebody else out is
 /// an admin's, and an owner's when it is an owner who goes. That is decided
@@ -904,7 +941,7 @@ pub async fn remove_org_member_in(
         return Ok(RemoveOrgMemberOutcome::NotMember);
     };
     let remaining = lock_remaining(transaction, org_id, user_id).await?;
-    if is_owner && remaining.owner.is_none() {
+    if is_owner && !remaining.owner_may_go {
         return Ok(RemoveOrgMemberOutcome::LastOwner);
     }
 
@@ -1165,7 +1202,7 @@ pub async fn change_org_member_role_in(
     }
     let remaining = if from == "owner" && to != "owner" {
         let remaining = lock_remaining(transaction, org_id, user_id).await?;
-        if remaining.owner.is_none() {
+        if !remaining.owner_may_go {
             return Ok(ChangeOrgMemberRoleOutcome::LastOwner);
         }
         Some(remaining)
@@ -1233,7 +1270,7 @@ pub(crate) async fn ids_naming_account(
 }
 
 /// The live organizations in which `user_id` is the only person holding the
-/// `owner` role.
+/// `owner` role, or the only one of them who can sign in.
 ///
 /// Membership carries `ON DELETE CASCADE`, so deleting this account would
 /// remove that last role without anything asking: the last-owner rule
@@ -1255,7 +1292,18 @@ pub async fn list_orgs_solely_owned_by(
         .context("db: list orgs the account owns by role")?;
     let mut sole = Vec::new();
     for org_id in held {
-        if !other_owners(db, org_id, user_id).await?.is_empty() {
+        let owners = other_owners(db, org_id, user_id).await?;
+        let accounts: Accounts = crate::entities::user::Entity::find()
+            .filter(
+                crate::entities::user::Column::Id.is_in(owners.iter().copied().chain([user_id])),
+            )
+            .all(db)
+            .await
+            .context("db: read the owners of an org")?
+            .into_iter()
+            .map(|account| (account.id, account))
+            .collect();
+        if may_leave_to(next_owner(&owners, &accounts), user_id, &accounts) {
             continue;
         }
         sole.extend(
