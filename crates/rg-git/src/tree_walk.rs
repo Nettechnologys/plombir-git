@@ -521,7 +521,10 @@ mod tests {
             assert_eq!(judged(directory, longest), verdict, "{length}");
         }
         let submodule = gix::ObjectId::from_hex(&[b'1'; 40]).unwrap();
-        for (length, verdict) in [(longest - 1, ArchiveVerdict::AsCommitted), (longest, refused)] {
+        for (length, verdict) in [
+            (longest - 1, ArchiveVerdict::AsCommitted),
+            (longest, refused),
+        ] {
             let directory = of_one(EntryKind::Commit, &"n".repeat(length), submodule);
             assert_eq!(judged(directory, longest), verdict, "{length}");
         }

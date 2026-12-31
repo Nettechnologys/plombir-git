@@ -798,7 +798,9 @@ mod tests {
 
         // One that gives up leaves its turn, and a place that is free is enough.
         let left = checked.send(file_again(&dir, "cold"), &part, 5);
-        assert!(tokio::time::timeout(WAITS_FOR_CHECK / 2, left).await.is_err());
+        assert!(tokio::time::timeout(WAITS_FOR_CHECK / 2, left)
+            .await
+            .is_err());
         drop(taken);
         let sent = checked.send(file_again(&dir, "cold"), &part, 5).await;
         assert_eq!(sent.unwrap().status(), StatusCode::PARTIAL_CONTENT);
