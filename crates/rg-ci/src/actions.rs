@@ -197,8 +197,7 @@ impl ActionsPolicy {
         self.sources.contains(&source)
     }
 
-    /// As the operator wrote it: what git is given. A text for people takes
-    /// [`Self::shown_upstream`].
+    /// As the operator wrote it: what git is given, and no text for people.
     pub fn upstream_url(&self) -> &str {
         &self.upstream_url
     }
