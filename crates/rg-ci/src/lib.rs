@@ -26089,6 +26089,66 @@ mod composite_action_tests {
             .expect("a SHA the cache holds needs no upstream");
     }
 
+    /// With an action the cache holds, one the policy does not allow and one the
+    /// upstream does not answer for.
+    #[tokio::test]
+    async fn an_upstream_is_named_without_its_user_part() {
+        const USER: &str = "bot:s;e)cret";
+        let policy = |sources: &[&str], host: &str| {
+            let sources: Vec<String> = sources.iter().map(|source| source.to_string()).collect();
+            actions::ActionsPolicy::default()
+                .with_sources("ci.actions_sources", &sources)
+                .unwrap()
+                .with_upstream_url("ci.actions_upstream_url", &format!("https://{USER}@{host}"))
+                .unwrap()
+        };
+
+        let action = tempfile::tempdir().unwrap();
+        let held = action.path().join("greet.git");
+        let sha = bare_with(&held, &[("action.yml", GREET)]);
+        let fixture = fixture(&CALLER.replace("USES", &format!("acme/greet@{sha}"))).await;
+        let cache = fixture.temp.path().join(actions::ACTIONS_CACHE_DIR);
+        let cached = cache.join("forge.invalid/acme/greet.git");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::rename(&held, &cached).unwrap();
+        let pipeline_id = trigger(&fixture, policy(&["upstream"], "forge.invalid"))
+            .await
+            .expect("the cache holds the action under the host alone");
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(
+            log.contains(&format!(
+                "is commit {sha} from https://forge.invalid/acme/greet"
+            )),
+            "{log}"
+        );
+        let steps = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+            .await
+            .unwrap();
+        assert!(!format!("{steps:?}").contains("cret"), "{steps:?}");
+
+        // Nothing listens on port 1.
+        for (sources, host, said) in [
+            (&["instance"][..], "forge.invalid", "is not allowed"),
+            (&[][..], "forge.invalid", "and neither is"),
+            (&["upstream"][..], "127.0.0.1:1", "did not hand over"),
+        ] {
+            let other = self::fixture(&CALLER.replace("USES", "acme/greet@v1")).await;
+            let refused = format!(
+                "{:#}",
+                trigger(&other, policy(sources, host)).await.unwrap_err()
+            );
+            assert!(
+                refused.contains(said) && refused.contains(&format!("https://{host}")),
+                "{refused}"
+            );
+            assert!(
+                !refused.contains("cret") && !refused.contains("bot:"),
+                "{refused}"
+            );
+        }
+    }
+
     /// card_3bf4f00d77c9: composite action status functions (`success()`,
     /// `failure()`, `always()`, `!cancelled()`), `steps.<id>.outcome` /
     /// `conclusion`, and outputs after failure — both with and without
