@@ -6,7 +6,7 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
-## [0.5.4] - 2026-12-31
+## [0.5.4] - 2027-01-01
 
 Pull requests have labels, an agent can create issues, and CI, branch rules, the merge
 queue and the renaming of repositories are corrected. A rollback is a restore from backup;
