@@ -163,12 +163,19 @@ directly via `exec_request`.
 
 No lock is held while a repository is read, so it can be renamed meanwhile. The server
 opens its directory, checks that the repository the client was let in to still has that
-address and that the address leads to what is open, and reads everything through what it has open (`HeldDirectory`,
-`/proc/<pid>/fd/<n>`): refs, objects, and what a `git` it starts is given. That needs
-Linux and a `/proc` the server can read its own entry in; elsewhere the address is
-checked once and the directory read by its name, and the log warns of that once
+address and, on Linux, that the address leads to what is open, and reads everything
+through what it has open (`HeldDirectory`, `/proc/<pid>/fd/<n>`): refs, objects, and what
+a `git` it starts is given. That needs Linux and a `/proc` the server can read its own
+entry in; elsewhere the directory is read by its name, and the log warns of that once
 ("repositories are read by their name"). Forks have all their objects themselves, so
 nothing is read from another repository.
+
+Where the directory is read by its name, the server looks up the address of the repository
+again once it has read the refs, or checked what a fetch asks for and already has, and
+before it tells the client any of that. If the repository has another address by then, or
+is deleted, the client is asked to try again: `503` with `Retry-After` for the refs in the
+answer to `GET /info/refs`, and an `ERR` packet for the rest over HTTP and for everything
+over SSH. The pack is sent after the last of these checks, without another one.
 
 A rename moves the directory first and the address last. A request that comes in between
 waits for up to two seconds, then follows the rename or finds nothing at the address. If the

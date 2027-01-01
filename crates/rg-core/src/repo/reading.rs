@@ -9,7 +9,12 @@
 //!
 //! The directory may have been opened while the name was another repository's, which has
 //! given it back since. So the name is looked at once more, and has to lead to what is
-//! open.
+//! open. Only Linux can tell ([`HeldDirectory::is_at`]).
+//!
+//! Outside Linux, and where `/proc` cannot be read, there is no path to what is open, and
+//! the rest is read by the name. [`is_still_its_own`] is for that: it asks the row for the
+//! address again once everything is read. If that is another one by then, or none, nothing
+//! of what was read is kept or told, and whoever asked is told to try again.
 //!
 //! A rename moves the directory first and says so in the row last. Whoever comes in
 //! between finds nothing where the row says, and waits for the rename a little.

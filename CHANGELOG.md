@@ -137,6 +137,12 @@ outlive account deletion.
 - Security notices drop invisible format characters, line separators and
   characters that change the direction of text from the names they quote, such
   as the title of a key.
+- Credentials written into `[ci] actions_upstream_url` are no longer shown in job logs,
+  in the stored scripts of jobs, in refusals of workflows or in the name of a directory
+  of the action cache (GHSA-vqvv-vfj7-gjrr). One rare error of git can still show a
+  password that has `"` or `\` in it. What earlier releases wrote is not cleaned: replace
+  the credentials if the setting has or had any, and choose new ones without these two
+  characters.
 
 ## [0.5.3] - 2026-12-29
 
