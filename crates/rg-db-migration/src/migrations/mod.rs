@@ -1,6 +1,8 @@
 mod fts_safety;
 pub(crate) mod ghost_author;
 #[cfg(test)]
+mod interrupted_down_tests;
+#[cfg(test)]
 mod interrupted_start_tests;
 pub mod m20260424_000001_create_users;
 pub mod m20260424_000002_create_repositories;
@@ -224,6 +226,7 @@ pub mod m20261228_000071_job_in_place_of;
 pub mod m20261228_000072_oci_upload_account;
 pub mod m20261228_000073_agent_run_questions;
 pub mod m20261228_000075_pull_request_labels;
+pub mod m20261229_000001_retired_notification_warnings;
 pub mod m20261229_000074_ci_cache_scope_and_key;
 pub mod m20261229_000077_agent_create_issues;
 #[cfg(test)]
@@ -653,6 +656,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000074_ci_cache_scope_and_key::Migration),
             Box::new(m20261228_000075_pull_request_labels::Migration),
             Box::new(m20261229_000077_agent_create_issues::Migration),
+            Box::new(m20261229_000001_retired_notification_warnings::Migration),
         ]
     }
 }

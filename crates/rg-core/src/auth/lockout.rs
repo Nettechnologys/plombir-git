@@ -254,7 +254,7 @@ async fn settle(
                     tracing::warn!(
                         user_id = user.id,
                         channel = origin.channel,
-                        "password verified, but the account began retirement or changed its password or sessions meanwhile; refusing authentication"
+                        "password verified, but the account began retirement, was disabled or locked, or changed its password or sessions meanwhile; refusing authentication"
                     );
                 }
             }

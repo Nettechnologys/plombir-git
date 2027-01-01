@@ -22,6 +22,7 @@ pub mod claimed_job;
 pub mod client_policy;
 mod config_syntax;
 pub mod container_start;
+pub mod directory_name;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
@@ -31,6 +32,8 @@ pub mod held_directory;
 #[cfg(all(test, unix))]
 mod image_entrypoint_tests;
 pub mod image_reference;
+#[cfg(all(test, unix))]
+mod job_container_tests;
 pub mod job_directory;
 #[cfg(all(test, unix))]
 mod job_directory_tests;

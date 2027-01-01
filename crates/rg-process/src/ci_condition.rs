@@ -929,6 +929,26 @@ pub fn validate_step_text_expression(input: &str, known: impl Fn(&str) -> bool) 
     )
 }
 
+/// The `value` of `name`: a boolean or a number for a field an event has as one,
+/// nothing where the event has no such field, and a text for any other name.
+fn typed_as_event(name: &str, value: &str) -> Value {
+    let is_boolean = crate::event_context::is_boolean_key(name);
+    if !is_boolean && !crate::event_context::is_number_key(name) {
+        Value::String(value.to_owned())
+    } else if value.is_empty() {
+        Value::Null
+    } else if is_boolean {
+        Value::Bool(value == "true")
+    } else {
+        Value::Number(read_number(value))
+    }
+}
+
+/// `name` where only what `context` holds may be read.
+fn held(context: &HashMap<String, String>, name: &str) -> Option<Value> {
+    context.get(name).map(|value| typed_as_event(name, value))
+}
+
 fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
     if is_filter(name) {
         return Some(filtered(context, name));
@@ -952,21 +972,7 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
         (Some((name, value)), None) => Some(match name.as_str() {
             "strategy.fail-fast" => matrix_value(value, Some("boolean")),
             name if name.starts_with("strategy.") => matrix_value(value, Some("number")),
-            name if crate::event_context::is_boolean_key(name) => {
-                if value.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Bool(value == "true")
-                }
-            }
-            name if crate::event_context::is_number_key(name) => {
-                if value.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Number(read_number(value))
-                }
-            }
-            _ => Value::String(value.clone()),
+            name => typed_as_event(name, value),
         }),
         // An output nobody wrote, or the result of a step that never ran, is
         // the empty string on GitHub too.
@@ -1023,10 +1029,10 @@ fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
 /// The value an expression evaluates to, as text — `${{ a && b || '' }}`
 /// is the empty string or `b`, not `false`. Only the names `context` holds
 /// may be read; any other is an error, so a caller can tell an expression it
-/// cannot answer from one whose answer is empty.
+/// cannot answer from one whose answer is empty. A field of an event has its type,
+/// as in an `if:`.
 pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
-    let resolver = |name: &str| context.get(name).cloned().map(Value::String);
-    let (value, _) = evaluate(input, &resolver, None, false)?;
+    let (value, _) = evaluate(input, &|name: &str| held(context, name), None, false)?;
     Ok(value.text())
 }
 
@@ -1040,18 +1046,28 @@ pub fn evaluate_job_text(input: &str, context: &HashMap<String, String>) -> Resu
 
 /// The value an expression evaluates to, with its type: what `fromJSON()` gives
 /// is a list or a mapping, and the keys of a mapping in the order they are written
-/// in. Only the names `context` holds may be read.
+/// in. Only the names `context` holds may be read, a field of an event in its type.
 pub fn evaluate_value(
     input: &str,
     context: &HashMap<String, String>,
 ) -> Result<(serde_json::Value, Vec<String>)> {
-    let resolver = |name: &str| context.get(name).cloned().map(Value::String);
-    let (value, _) = evaluate(input, &resolver, None, false)?;
+    let (value, _) = evaluate(input, &|name: &str| held(context, name), None, false)?;
     let order = match &value {
         Value::Object(entries) => entries.iter().map(|(key, _)| key.clone()).collect(),
         _ => Vec::new(),
     };
     Ok((value.into(), order))
+}
+
+/// Whether `input` hands on what `context` holds under a name, as `a` and
+/// `a || 'none'` do: it comes to a text when every name is read as one. What a
+/// comparison or a `fromJSON()` gives does not.
+pub fn hands_on_a_name(input: &str, context: &HashMap<String, String>) -> bool {
+    let as_text = |name: &str| context.get(name).cloned().map(Value::String);
+    matches!(
+        evaluate(input, &as_text, None, false),
+        Ok((Value::String(_), _))
+    )
 }
 
 /// Accept an expression [`evaluate_value`] can be asked for once the names
@@ -2871,6 +2887,66 @@ mod tests {
                 "missing {} in RUNNER_OWNED_VARIABLES",
                 field.env_var
             );
+        }
+    }
+
+    /// The value of an expression reads the fields of an event as its condition
+    /// does.
+    #[test]
+    fn a_value_reads_the_fields_of_an_event_in_their_types() {
+        let mut ctx = HashMap::from([
+            (
+                "github.event.pull_request.number".to_string(),
+                "42".to_string(),
+            ),
+            ("github.event.action".to_string(), "42".to_string()),
+        ]);
+        for name in [
+            "github.event.pull_request.draft",
+            "github.event.release.draft",
+            "github.event.release.prerelease",
+        ] {
+            for (held, expression, text) in [
+                ("false", "NAME && 'a' || 'b'", "b"),
+                ("true", "NAME && 'a' || 'b'", "a"),
+                ("false", "NAME != true", "true"),
+                ("true", "NAME != true", "false"),
+                ("false", "!NAME", "true"),
+                ("true", "NAME == 'true'", "false"),
+                ("true", "NAME", "true"),
+                ("", "NAME", ""),
+                ("", "NAME && 'a' || 'b'", "b"),
+            ] {
+                ctx.insert(name.to_string(), held.to_string());
+                let expression = expression.replace("NAME", name);
+                assert_eq!(
+                    evaluate_text(&expression, &ctx).unwrap(),
+                    text,
+                    "{expression} with {held:?}"
+                );
+            }
+            ctx.insert(name.to_string(), "false".to_string());
+            assert_eq!(
+                evaluate_value(name, &ctx).unwrap().0,
+                serde_json::json!(false)
+            );
+        }
+        let value = |input: &str| evaluate_value(input, &ctx).unwrap().0;
+        let number = "github.event.pull_request.number";
+        assert_eq!(value(number), serde_json::json!(42));
+        assert_eq!(value(&format!("{number} > 9")), serde_json::json!(true));
+        assert_eq!(value("github.event.action"), serde_json::json!("42"));
+        assert!(evaluate_text("github.event.bogus", &ctx).is_err());
+        assert!(evaluate_value("env.UNSET", &ctx).is_err());
+
+        for (input, hands_on) in [
+            (number.to_string(), true),
+            (format!("{number} || 'none'"), true),
+            (format!("{number} == 42"), false),
+            ("fromJSON('5')".to_string(), false),
+            ("github.event.bogus".to_string(), false),
+        ] {
+            assert_eq!(hands_on_a_name(&input, &ctx), hands_on, "{input}");
         }
     }
 

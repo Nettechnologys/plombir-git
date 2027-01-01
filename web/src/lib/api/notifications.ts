@@ -55,6 +55,8 @@ export const NOTIFICATION_EVENTS = [
   'mfa_enabled',
   'mfa_replaced',
   'mfa_disabled',
+  'account_locked',
+  'backup_code_used',
   'backup_codes_regenerated',
   'password_changed',
   'password_reset',

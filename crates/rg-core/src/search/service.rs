@@ -1013,10 +1013,14 @@ fn pull_query(
         clauses.push("p.state = ?".to_string());
         params.push(Value::from(state.to_string()));
     }
-    // PR labels are stored as JSON, unlike issue_labels. Do not pretend that
-    // an issue-label qualifier filtered PRs when no such predicate exists.
-    if filters.label.is_some() {
-        clauses.push("1 = 0".to_string());
+    if let Some(label) = &filters.label {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM pr_labels pl_filt \
+             JOIN labels lbl_filt ON lbl_filt.id = pl_filt.label_id \
+             WHERE pl_filt.pr_id = p.id AND lbl_filt.name = ?)"
+                .to_string(),
+        );
+        params.push(Value::from(label.clone()));
     }
     let (terms, term_params) = contains_every_term(backend, &["p.title", "p.body"], text);
     clauses.extend(terms);
@@ -1541,6 +1545,8 @@ mod tests {
             "CREATE TABLE repo_collaborators (repo_id INTEGER, user_id INTEGER)",
             "CREATE TABLE organization_members (org_id INTEGER, user_id INTEGER)",
             "CREATE TABLE pull_requests (id INTEGER PRIMARY KEY, repo_id INTEGER, number INTEGER, title TEXT, body TEXT, state TEXT, author_id INTEGER)",
+            "CREATE TABLE labels (id INTEGER PRIMARY KEY, repo_id INTEGER, name TEXT)",
+            "CREATE TABLE pr_labels (id INTEGER PRIMARY KEY, pr_id INTEGER, label_id INTEGER)",
             "CREATE TABLE code_index_snapshots (repo_id INTEGER PRIMARY KEY, published_key INTEGER UNIQUE)",
             "CREATE VIRTUAL TABLE code_fts USING fts5(repo_id, file_path, file_name, content, language)",
             "CREATE TABLE wiki_pages (id INTEGER PRIMARY KEY, repo_id INTEGER, title TEXT, content TEXT)",
@@ -1548,7 +1554,9 @@ mod tests {
             "INSERT INTO users VALUES (1, 'alice', 'Alice', 1, NULL), (2, 'outsider', 'Outsider', 1, NULL)",
             "INSERT INTO organizations VALUES (1, 'acme')",
             "INSERT INTO repositories VALUES (1, 1, 1, 'app', 0, NULL), (2, 1, NULL, 'secret', 1, NULL)",
-            "INSERT INTO pull_requests VALUES (1, 1, 1, 'needle in public PR', NULL, 'open', 1), (2, 2, 1, 'needle in secret PR', NULL, 'open', 1)",
+            "INSERT INTO pull_requests VALUES (1, 1, 1, 'needle in public PR', NULL, 'open', 1), (2, 2, 1, 'needle in secret PR', NULL, 'open', 1), (3, 1, 2, 'needle without a label', NULL, 'closed', 1)",
+            "INSERT INTO labels VALUES (1, 1, 'good first issue'), (2, 2, 'good first issue'), (3, 1, 'good')",
+            "INSERT INTO pr_labels VALUES (1, 1, 1), (2, 1, 3), (3, 2, 2)",
             "INSERT INTO code_index_snapshots VALUES (1, -1048577)",
             "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) VALUES (-1048577, 'src/app.rs', 'app.rs', 'first line\nneedle here', 'Rust'), (2, 'private.rs', 'private.rs', 'needle hidden', 'Rust')",
             "INSERT INTO wiki_pages VALUES (1, 1, 'Guide', 'needle wiki')",
@@ -1582,7 +1590,7 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(owner_code.len(), 2);
 
-        let (public_pr, count) = search(&db, "needle", "pulls", None, 1, 20)
+        let (public_pr, count) = search(&db, "needle state:open", "pulls", None, 1, 20)
             .await
             .expect("anonymous PR search");
         assert_eq!(count, 1);
@@ -1590,8 +1598,24 @@ mod tests {
         let (org_qualified, count) = search(&db, "needle repo:acme/app", "pulls", None, 1, 20)
             .await
             .expect("org qualifier");
-        assert_eq!(count, 1);
-        assert_eq!(org_qualified.len(), 1);
+        assert_eq!(count, 2);
+        assert_eq!(org_qualified.len(), 2);
+        // A label is matched whole, and only where the reader may look.
+        for (query, viewer, ids) in [
+            ("label:\"good first issue\"", None, &[1][..]),
+            ("label:\"good first issue\"", Some(2), &[1]),
+            ("label:\"good first issue\"", Some(1), &[2, 1]),
+            ("needle label:good", Some(1), &[1]),
+            ("label:good state:closed", Some(1), &[]),
+            ("label:first", Some(1), &[]),
+        ] {
+            let (found, count) = search(&db, query, "pulls", viewer, 1, 20)
+                .await
+                .expect("label qualifier");
+            let found: Vec<i64> = found.iter().map(|pull| pull.id).collect();
+            assert_eq!(found, ids, "{query} for {viewer:?}");
+            assert_eq!(count, ids.len() as i64, "{query} for {viewer:?}");
+        }
         let (_, count) = search(&db, "needle repo:alice/app", "pulls", None, 1, 20)
             .await
             .expect("wrong namespace");

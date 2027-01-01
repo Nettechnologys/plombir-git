@@ -132,22 +132,39 @@ async fn record(
     event: crate::notification::Event,
     actor: Option<i64>,
 ) -> Result<()> {
-    let mut recipients: std::collections::BTreeSet<i64> =
-        super::security_notification_ops::repo_owners(db, key.repo_id)
-            .await?
-            .into_iter()
-            .collect();
+    let repo = crate::entities::repository::Entity::find_by_id(key.repo_id)
+        .one(db)
+        .await?
+        .context("db: find repository for deploy key notice")?;
+    let (repo_name, owners) =
+        super::security_notification_ops::repo_name_and_owners(db, &repo).await?;
+    let mut recipients = std::collections::BTreeSet::new();
     recipients.extend(actor);
+    recipients.extend(owners);
+    let mut notices = Vec::with_capacity(recipients.len());
     for recipient in recipients {
-        let mut event = super::notification_delivery_ops::QueueEvent::security(
+        let mut notice = super::notification_delivery_ops::QueueEvent::security(
             recipient,
             event,
             Some(key.title.clone()),
         );
-        event.metadata.fingerprint = Some(key.fingerprint.clone());
-        event.repo_id = Some(key.repo_id);
-        event.admin_only = true;
-        super::notification_delivery_ops::enqueue(db, &event).await?;
+        notice.metadata.fingerprint = Some(key.fingerprint.clone());
+        notice.metadata.subject = Some(repo_name.clone());
+        notice.metadata.changed = vec![if key.read_only {
+            "deploy_key_read_only"
+        } else {
+            "deploy_key_push"
+        }
+        .into()];
+        notice.metadata.link = Some(format!("/{repo_name}/settings/deploy-keys"));
+        if Some(recipient) != actor {
+            notice.metadata.organization_owner_id = repo.org_id;
+            notice.metadata.ip = None;
+            notice.metadata.device = None;
+        }
+        notice.repo_id = Some(key.repo_id);
+        notice.admin_only = true;
+        notices.push(notice);
     }
-    Ok(())
+    super::notification_delivery_ops::enqueue_many(db, &notices).await
 }

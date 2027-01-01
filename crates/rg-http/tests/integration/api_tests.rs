@@ -494,10 +494,9 @@ async fn test_password_failures_are_logged_and_lock_known_accounts() {
         .await
         .unwrap()
         .unwrap();
-    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &locked)
-        .await
-        .unwrap()
-        .expect("locked user remains open");
+    let mut over: rg_db::entities::user::ActiveModel = locked.into();
+    over.locked_until = sea_orm::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+    sea_orm::ActiveModelTrait::update(over, &db).await.unwrap();
     let recovered = client
         .post(format!("{}/api/v1/users/login", base))
         .json(&serde_json::json!({

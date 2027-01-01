@@ -214,6 +214,7 @@ const ARGUMENTS_IN_A_VARIABLE = new Map([
   ['crates/rg-git/src/kept_refs.rs:any_contains', []], // for-each-ref
   ['crates/rg-git/src/maintenance.rs:run_gc', []], // gc
   ['crates/rg-git/src/protocol/push_checks.rs:shared_ancestor', []], // merge-base
+  ['crates/rg-git/src/protocol/receive_pack.rs:tips_connected', []], // rev-list
   ['crates/rg-git/src/protocol/upload_pack.rs:send_packfile', []], // pack-objects
   ['crates/rg-git/src/protocol/v2.rs:load_commit_graph', []], // rev-list
   ['crates/rg-git/src/protocol/v2.rs:stream_packfile', []], // pack-objects

@@ -201,12 +201,22 @@ async fn a_bot_is_not_the_owner_who_stays() {
             .collect::<Vec<_>>(),
         vec![org.id]
     );
+    // The bot managed nothing, so it goes although the person is blocked.
+    block(&db, person).await;
     assert_eq!(
         org_ops::remove_org_member(&db, org.id, bot, bot)
             .await
             .unwrap(),
         RemoveOrgMemberOutcome::Removed
     );
+}
+
+async fn block(db: &DatabaseConnection, id: i64) {
+    let account = user_ops::update_by_id(db, id, None, None, None, Some(false))
+        .await
+        .expect("block an account")
+        .expect("the account is there");
+    assert!(!account.is_active);
 }
 
 fn repository_row(owner_id: i64, org_id: Option<i64>, name: &str) -> repository::ActiveModel {
@@ -333,6 +343,145 @@ async fn an_owner_being_deleted_is_not_the_one_who_stays() {
         RemoveOrgMemberOutcome::Removed
     );
     assert_eq!(owned.recorded(&db).await, (Some(third), Some(third)));
+}
+
+/// A blocked owner manages nothing: one who can sign in neither leaves nor steps
+/// down in their favour, nor deletes the account, and can take them out.
+#[tokio::test]
+async fn an_owner_does_not_leave_the_organization_to_a_blocked_one() {
+    let (db, _temp, suffix) = setup().await;
+    let owned = Owned::create(&db, "rbl", &suffix).await;
+    let Owned {
+        org, first, second, ..
+    } = owned;
+    block(&db, second).await;
+
+    assert_eq!(
+        org_ops::remove_org_member(&db, org, first, first)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::LastOwner
+    );
+    assert_eq!(
+        org_ops::change_org_member_role(&db, org, first, "owner", "admin", first)
+            .await
+            .unwrap(),
+        ChangeOrgMemberRoleOutcome::LastOwner
+    );
+    let sole = |id| {
+        let db = db.clone();
+        async move {
+            org_ops::list_orgs_solely_owned_by(&db, id)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!(sole(first).await, 1);
+    assert_eq!(sole(second).await, 0);
+    assert_eq!(owned.recorded(&db).await, (Some(first), Some(first)));
+
+    // One who can sign in comes first, however late they joined.
+    let third = user(&db, &format!("rblc{suffix}")).await;
+    org_ops::add_org_member(&db, org, third, "owner")
+        .await
+        .unwrap();
+    assert_eq!(sole(first).await, 0);
+    assert_eq!(
+        org_ops::remove_org_member(&db, org, first, first)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert_eq!(owned.recorded(&db).await, (Some(third), Some(third)));
+    assert_eq!(
+        org_ops::remove_org_member(&db, org, second, third)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed,
+        "a blocked owner is taken out by the one who is left"
+    );
+}
+
+/// Where nobody can sign in, one of the blocked owners goes as before, and the
+/// columns name somebody who stays.
+#[tokio::test]
+async fn a_blocked_owner_goes_beside_another_blocked_one() {
+    let (db, _temp, suffix) = setup().await;
+    let owned = Owned::create(&db, "rbb", &suffix).await;
+    block(&db, owned.first).await;
+    block(&db, owned.second).await;
+    assert!(org_ops::list_orgs_solely_owned_by(&db, owned.second)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(user_ops::begin_user_retirement(&db, owned.second)
+        .await
+        .unwrap());
+    user_ops::delete_by_id(&db, owned.second)
+        .await
+        .expect("the account of a blocked owner is deleted beside another");
+    assert_eq!(
+        owned.recorded(&db).await,
+        (Some(owned.first), Some(owned.first)),
+        "a recorded owner who stays was replaced for being blocked"
+    );
+
+    let owned = Owned::create(&db, "rbh", &suffix).await;
+    block(&db, owned.first).await;
+    block(&db, owned.second).await;
+    assert_eq!(
+        org_ops::remove_org_member(&db, owned.org, owned.first, owned.first)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert_eq!(
+        owned.recorded(&db).await,
+        (Some(owned.second), Some(owned.second))
+    );
+}
+
+/// A recorded owner who is blocked stays recorded, and a member the column names
+/// leaves it to an owner even when all of them are blocked.
+#[tokio::test]
+async fn the_recorded_owner_is_somebody_who_stays_blocked_or_not() {
+    let (db, _temp, suffix) = setup().await;
+    let owned = Owned::create(&db, "rbr", &suffix).await;
+    let third = user(&db, &format!("rbrc{suffix}")).await;
+    org_ops::add_org_member(&db, owned.org, third, "owner")
+        .await
+        .unwrap();
+    block(&db, owned.first).await;
+    assert_eq!(
+        org_ops::remove_org_member(&db, owned.org, owned.second, owned.second)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert_eq!(
+        owned.recorded(&db).await,
+        (Some(owned.first), Some(owned.first))
+    );
+
+    let member = user(&db, &format!("rbrm{suffix}")).await;
+    org_ops::add_org_member(&db, owned.org, member, "member")
+        .await
+        .unwrap();
+    organization::Entity::update_many()
+        .col_expr(organization::Column::OwnerId, Expr::value(member))
+        .filter(organization::Column::Id.eq(owned.org))
+        .exec(&db)
+        .await
+        .unwrap();
+    block(&db, third).await;
+    assert_eq!(
+        org_ops::remove_org_member(&db, owned.org, member, member)
+            .await
+            .unwrap(),
+        RemoveOrgMemberOutcome::Removed
+    );
+    assert_eq!(owned.recorded(&db).await.0, Some(owned.first));
 }
 
 /// The same for the account `organizations.owner_id` already names: what a
@@ -476,37 +625,45 @@ async fn a_handover_and_an_account_deletion_wait_for_each_other_on_a_server() {
         (Some(owned.second), Some(owned.second))
     );
 
-    // The claim first, not committed yet when the owner leaves.
-    let owned = Owned::create(&db, "rsc", &suffix).await;
-    let claim = db.begin().await.unwrap();
-    user::Entity::update_many()
-        .col_expr(
+    // The claim first, or the account is being blocked: not committed yet when the
+    // owner leaves.
+    for (prefix, column, value) in [
+        (
+            "rsc",
             user::Column::DeletedAt,
             Expr::value(Some(chrono::Utc::now())),
-        )
-        .filter(user::Column::Id.eq(owned.second))
-        .exec(&claim)
-        .await
-        .unwrap();
-    let (leaving_db, org, first) = (db.clone(), owned.org, owned.first);
-    let leaving =
-        tokio::spawn(
-            async move { org_ops::remove_org_member(&leaving_db, org, first, first).await },
+        ),
+        ("rsb", user::Column::IsActive, Expr::value(false)),
+    ] {
+        let owned = Owned::create(&db, prefix, &suffix).await;
+        let change = db.begin().await.unwrap();
+        user::Entity::update_many()
+            .col_expr(column, value)
+            .filter(user::Column::Id.eq(owned.second))
+            .exec(&change)
+            .await
+            .unwrap();
+        let (leaving_db, org, first) = (db.clone(), owned.org, owned.first);
+        let leaving = tokio::spawn(async move {
+            org_ops::remove_org_member(&leaving_db, org, first, first).await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !leaving.is_finished(),
+            "{column:?}: an organization was handed over without waiting for the change"
         );
-    tokio::time::sleep(SETTLED).await;
-    assert!(
-        !leaving.is_finished(),
-        "an organization was handed to an account whose deletion was being claimed"
-    );
-    claim.commit().await.unwrap();
-    assert_eq!(
-        leaving.await.unwrap().unwrap(),
-        RemoveOrgMemberOutcome::LastOwner
-    );
-    assert_eq!(
-        owned.recorded(&db).await,
-        (Some(owned.first), Some(owned.first))
-    );
+        change.commit().await.unwrap();
+        assert_eq!(
+            leaving.await.unwrap().unwrap(),
+            RemoveOrgMemberOutcome::LastOwner,
+            "{column:?}"
+        );
+        assert_eq!(
+            owned.recorded(&db).await,
+            (Some(owned.first), Some(owned.first)),
+            "{column:?}"
+        );
+    }
 
     // The last statement of a deletion against a repository still arriving.
     let account = user(&db, &format!("rsl{suffix}")).await;

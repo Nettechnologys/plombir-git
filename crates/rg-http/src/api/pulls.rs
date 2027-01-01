@@ -1384,6 +1384,7 @@ pub async fn enable_auto_merge(
             // them is ours.
             let enabled = rg_core::pull_request::enable_auto_merge(
                 &state.db,
+                &state.repo_root,
                 repo_model.id,
                 number,
                 strategy,

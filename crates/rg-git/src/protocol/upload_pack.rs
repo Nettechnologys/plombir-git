@@ -9,17 +9,20 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tracing;
 
 use super::v2::{build_shallow_update, pack_revisions, HistoryWalk, ShallowRequest, ShallowUpdate};
-use super::{pack_stream, ClientRefusal};
+use super::{pack_stream, ClientRefusal, ServedRepository};
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::sideband;
 
 /// Handle upload-pack with a single bidirectional stream (SSH mode).
 /// Takes a mutable reference so the caller can send exit-status before dropping the stream.
-pub async fn handle_upload_pack_stream<S>(repo_path: &Path, stream: &mut S) -> Result<()>
+pub async fn handle_upload_pack_stream<S>(
+    repo: &impl ServedRepository,
+    stream: &mut S,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    upload_pack_stream_impl(repo_path, stream).await
+    upload_pack_stream_impl(repo, stream).await
 }
 
 /// Handle upload-pack for HTTP mode where ref advertisement is already sent.
@@ -28,22 +31,29 @@ where
 /// ends either with `done` — answered with the pack — or with a flush, which
 /// is answered with acknowledgments alone; the client then sends the next
 /// request (see [`negotiate`]).
-pub async fn handle_upload_pack_http<R, W>(repo_path: &Path, reader: R, writer: W) -> Result<()>
+pub async fn handle_upload_pack_http<R, W>(
+    repo: &impl ServedRepository,
+    reader: R,
+    writer: W,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut reader = BufReader::new(reader);
     let mut writer = writer;
-    serve_fetch(repo_path, &mut reader, &mut writer, Transport::Stateless).await
+    serve_fetch(repo, &mut reader, &mut writer, Transport::Stateless).await
 }
 
 /// Internal: SSH mode implementation with single stream type.
-async fn upload_pack_stream_impl<S>(repo_path: &Path, stream: &mut S) -> Result<()>
+async fn upload_pack_stream_impl<S>(repo: &impl ServedRepository, stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let advertisement = crate::ref_advertisement::collect_for_clients_async(repo_path).await?;
+    let advertisement = crate::ref_advertisement::collect_for_clients_async(repo.path()).await;
+    let in_place = repo.still_in_place().await;
+    super::tell_client_of_refusal(stream, in_place).await?;
+    let advertisement = advertisement?;
     let ref_list = build_ref_advertisement_vec(advertisement.refs, advertisement.head_oid);
 
     // Send ref advertisement
@@ -59,7 +69,7 @@ where
     // to the next round.
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    serve_fetch(repo_path, &mut reader, &mut write_half, Transport::Stateful).await
+    serve_fetch(repo, &mut reader, &mut write_half, Transport::Stateful).await
 }
 
 /// How the client's requests reach the server.
@@ -88,7 +98,7 @@ enum AckMode {
 /// Read the wants, negotiate, and send the pack the negotiation agreed on.
 /// A request refused on the client's account reaches it as an `ERR` packet.
 async fn serve_fetch<R, W>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     reader: &mut BufReader<R>,
     writer: &mut W,
     transport: Transport,
@@ -97,12 +107,12 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let outcome = negotiate_and_send(repo_path, reader, writer, transport).await;
+    let outcome = negotiate_and_send(repo, reader, writer, transport).await;
     super::tell_client_of_refusal(writer, outcome).await
 }
 
 async fn negotiate_and_send<R, W>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     reader: &mut BufReader<R>,
     writer: &mut W,
     transport: Transport,
@@ -124,10 +134,6 @@ where
         return Ok(());
     }
 
-    // A want the advertisement did not offer is refused before anything else
-    // is read: packing it would hand out what the advertisement hides.
-    super::want_check::check_wants(repo_path, &wants).await?;
-
     let has = |cap: &str| client_caps.iter().any(|offered| offered == cap);
 
     // The shallow update comes before any acknowledgment, in every request
@@ -136,16 +142,9 @@ where
     // Over v0/v1 `deepen-relative` is a capability, not a line.
     shallow.deepen_relative = has("deepen-relative");
     shallow.validate()?;
-    let shallow_update = {
-        let (repo_path, wants, shallow) = (repo_path.to_path_buf(), wants.clone(), shallow.clone());
-        // Held until the answer is here: a request that goes away stops it.
-        let (mut walk, _cancel) = HistoryWalk::for_request();
-        tokio::task::spawn_blocking(move || {
-            build_shallow_update(&repo_path, &wants, &shallow, &mut walk)
-        })
-        .await
-        .context("upload-pack shallow computation did not complete")??
-    };
+    let checked = checked_shallow_update(repo.path(), &wants, &shallow).await;
+    repo.still_in_place().await?;
+    let shallow_update = checked?;
     if let Some(update) = &shallow_update {
         for line in &update.response_lines {
             write_pkt_line(writer, &PktLine::text(line)).await?;
@@ -165,8 +164,7 @@ where
     } else {
         AckMode::Plain
     };
-    let Some(common) = negotiate(repo_path, reader, writer, transport, mode, wants.len()).await?
-    else {
+    let Some(common) = negotiate(repo, reader, writer, transport, mode, wants.len()).await? else {
         writer.flush().await?;
         return Ok(());
     };
@@ -176,8 +174,9 @@ where
         thin: has("thin-pack"),
         ofs_delta: has("ofs-delta"),
     };
+    // The wants are settled, so nothing is asked of the repository's address any more.
     send_packfile(
-        repo_path,
+        repo.path(),
         &wants,
         &common,
         &shallow,
@@ -186,6 +185,24 @@ where
         options,
     )
     .await
+}
+
+/// The shallow boundaries of a request whose `wants` it may have.
+async fn checked_shallow_update(
+    repo_path: &Path,
+    wants: &[String],
+    shallow: &ShallowRequest,
+) -> Result<Option<ShallowUpdate>> {
+    // A want the advertisement did not offer is refused before anything else
+    // is read: packing it would hand out what the advertisement hides.
+    super::want_check::check_wants(repo_path, wants).await?;
+    let (repo_path, wants, shallow) = (repo_path.to_path_buf(), wants.to_vec(), shallow.clone());
+    // Held until the answer is here: a request that goes away stops it.
+    let (mut walk, _cancel) = HistoryWalk::for_request();
+    let update = move || build_shallow_update(&repo_path, &wants, &shallow, &mut walk);
+    tokio::task::spawn_blocking(update)
+        .await
+        .context("upload-pack shallow computation did not complete")?
 }
 
 /// The part of an upload-pack request that comes before negotiation.
@@ -303,7 +320,7 @@ enum RoundEnd {
 /// [`AckMode`]). The early `ACK <oid> ready` is never sent: it only lets a
 /// client stop negotiating sooner, and every client falls back to `done`.
 async fn negotiate<R, W>(
-    repo_path: &Path,
+    repo: &impl ServedRepository,
     reader: &mut BufReader<R>,
     writer: &mut W,
     transport: Transport,
@@ -354,7 +371,10 @@ where
             bail!("upload-pack client ended the negotiation without `done`");
         }
 
-        for oid in present_objects(repo_path, round).await? {
+        let present = present_objects(repo.path(), round).await;
+        // A client takes its time between the rounds.
+        repo.still_in_place().await?;
+        for oid in present? {
             if !known.insert(oid.clone()) {
                 continue;
             }
@@ -605,6 +625,8 @@ mod ref_advertisement_tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
+    use crate::protocol::KeptInPlace;
+
     fn pkt(payload: &str) -> Vec<u8> {
         let mut encoded = format!("{:04x}", payload.len() + 4).into_bytes();
         encoded.extend_from_slice(payload.as_bytes());
@@ -615,10 +637,9 @@ mod ref_advertisement_tests {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         client.shutdown().await.unwrap();
         let repo_path = repo_path.to_path_buf();
-        let handler =
-            tokio::spawn(
-                async move { super::handle_upload_pack_stream(&repo_path, &mut server).await },
-            );
+        let handler = tokio::spawn(async move {
+            super::handle_upload_pack_stream(&KeptInPlace(repo_path), &mut server).await
+        });
 
         let mut output = Vec::new();
         client.read_to_end(&mut output).await.unwrap();
@@ -711,6 +732,7 @@ mod pack_streaming_tests {
     use tokio::io::{AsyncReadExt, BufReader};
 
     use crate::pkt_line::{read_pkt_line, PktLine};
+    use crate::protocol::KeptInPlace;
     use crate::sideband::SIDEBAND_MAX;
 
     /// The window the HTTP transport puts between the protocol handler and the
@@ -877,7 +899,8 @@ mod pack_streaming_tests {
         let (mut client, mut server) = tokio::io::duplex(HTTP_WINDOW_BYTES);
         let repo_path = bare.clone();
         let handler = tokio::spawn(async move {
-            super::handle_upload_pack_http(&repo_path, Cursor::new(request), &mut server).await
+            let repo = KeptInPlace(repo_path);
+            super::handle_upload_pack_http(&repo, Cursor::new(request), &mut server).await
         });
 
         let mut response = Vec::new();
@@ -908,7 +931,8 @@ mod pack_streaming_tests {
         let (mut client, mut server) = tokio::io::duplex(HTTP_WINDOW_BYTES);
         let repo_path = bare.clone();
         let handler = tokio::spawn(async move {
-            crate::protocol::v2::handle_v2_http(&repo_path, Cursor::new(request), &mut server).await
+            let repo = KeptInPlace(repo_path);
+            crate::protocol::v2::handle_v2_http(&repo, Cursor::new(request), &mut server).await
         });
 
         let mut response = Vec::new();
@@ -928,6 +952,8 @@ mod negotiation_tests {
     use std::path::{Path, PathBuf};
 
     use tokio::io::AsyncReadExt;
+
+    use crate::protocol::KeptInPlace;
 
     fn git_ok(args: &[&str], cwd: &Path) -> String {
         let out = crate::cli_gateway::global_gateway()
@@ -1046,6 +1072,7 @@ mod negotiation_tests {
         let (mut client, mut server) = tokio::io::duplex(1 << 20);
         let repo = bare.to_path_buf();
         let handler = tokio::spawn(async move {
+            let repo = KeptInPlace(repo);
             super::handle_upload_pack_http(&repo, Cursor::new(request), &mut server).await
         });
         let mut response = Vec::new();

@@ -8658,7 +8658,9 @@ jobs:
 /// and downstream listing sees ONLY attempt 2's artifact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn artifact_limit_128_and_retry_after_interrupt_behave_consistently_on_both_runners() {
-    let (base, db, _repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    use rg_core::blob_storage::BlobStorage as _;
+
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
     let seeded = seed(&base, &db, "m7-h2").await;
     let polled_j = job(&db, seeded.stage_id, "many-ext", &["echo ok"]).await;
     let polled = poll(&base, &seeded, Some("11")).await;
@@ -8730,6 +8732,43 @@ async fn artifact_limit_128_and_retry_after_interrupt_behave_consistently_on_bot
     assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
     let over_body = over_cap.text().await.unwrap();
     assert!(over_body.contains("128"), "{over_body}");
+
+    // So is one that was let through before the last place was taken, and its
+    // bytes do not stay.
+    let storage = rg_core::blob_storage::LocalBlobStorage::new(&repo_root);
+    let repo_id = rg_db::ops::pipeline_ops::get_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .repo_id;
+    let late = tmp.path().join("late.tar");
+    std::fs::write(&late, b"late-bytes").unwrap();
+    let refused = rg_core::artifact::publish_from_file_for_running_job(
+        &db,
+        &storage,
+        repo_id,
+        polled_j,
+        attempt,
+        "late",
+        &late,
+        10,
+        None,
+        future,
+        &rg_core::storage_quota::StorageLimits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused
+            .downcast_ref::<rg_core::artifact::TooManyArtifacts>()
+            .is_some(),
+        "{refused:#}"
+    );
+    let prefix =
+        rg_core::blob_storage::BlobKey::from_segments(["artifacts", "jobs", &polled_j.to_string()])
+            .unwrap();
+    let left = storage.list(Some(&prefix)).await.unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 
     // H2: hand back `polled_j` (simulating interruption after 128 uploads);
     // attempt 2 sees 0 artifacts and can publish a fresh artifact cleanly.

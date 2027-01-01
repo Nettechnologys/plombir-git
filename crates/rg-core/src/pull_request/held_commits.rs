@@ -54,9 +54,9 @@ use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
 
 use crate::blocking::change_repository;
-use crate::platform::held_directory::HeldDirectory;
 use crate::repo::objects;
 
+use super::fork_source::OpenFork;
 use super::scratch_ref::ScratchRef;
 use super::service::{repository_namespace, resolve_ref_sha, run_fork_fetch};
 
@@ -335,10 +335,13 @@ impl ImportedCommits {
 ///
 /// Whether the pull request may read the fork is the caller's to have asked
 /// ([`super::fork_source`]). `private-fork-source-contract-check` names the
-/// callers and checks that they did.
+/// callers and checks that they did. Nothing is held of a fork that was not
+/// [`still_in_place`](OpenFork::still_in_place) afterwards.
 pub(super) async fn bring_from_fork(
+    db: &DatabaseConnection,
+    repo_root: &Path,
     repo_path: &Path,
-    fork: Arc<HeldDirectory>,
+    fork: Arc<OpenFork>,
     branch: &str,
     sha: Option<&str>,
 ) -> Result<PendingCommit> {
@@ -347,18 +350,26 @@ pub(super) async fn bring_from_fork(
         format!("refs/heads/{branch}"),
         sha.map(str::to_string),
     );
-    change_repository("fetching a fork's head", move || {
+    let from = Arc::clone(&fork);
+    let brought = change_repository("fetching a fork's head", move || {
         let scratch = ScratchRef::new(&into);
         let git = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        run_fork_fetch(git, fork.path(), &fetch_ref, scratch.name(), &into)
+        run_fork_fetch(git, from.path(), &fetch_ref, scratch.name(), &into)
             .and_then(|output| output.ensure_success())
             .context("failed to fetch pull request head branch")?;
         let tip = resolve_ref_sha(&into, scratch.name())?;
         PendingCommit::local_blocking(into, sha.unwrap_or(tip))
     })
-    .await
+    .await;
+    if let Err(error) = fork.still_in_place(db, repo_root).await {
+        if let Ok(pending) = brought {
+            pending.discard().await;
+        }
+        return Err(error);
+    }
+    brought
 }
 
 /// [`replace_head_blocking`] on a thread that takes the lock of the running
@@ -494,7 +505,9 @@ pub(crate) async fn follow_with(
                     return Ok(());
                 }
                 let fork = Arc::new(super::fork_source::open(db, repo_root, &fork).await?);
-                let pending = bring_from_fork(&base_path, fork, &pr.head_branch, Some(sha)).await?;
+                let branch = &pr.head_branch;
+                let pending =
+                    bring_from_fork(db, repo_root, &base_path, fork, branch, Some(sha)).await?;
                 let replaced = replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await;
                 pending.discard().await;
                 replaced
@@ -794,15 +807,25 @@ async fn pushed_since(
         }
     };
     let source = fork.as_ref().map_or(repo_path, |fork| fork.path());
-    let Some(tip) = branch_tip(source, &pr.head_branch).await? else {
+    let tip = tip_containing(source, &pr.head_branch, sha).await;
+    if let Some(fork) = &fork {
+        fork.still_in_place(db, repo_root).await?;
+    }
+    let Some(tip) = tip? else {
         return Ok(false);
     };
-    let there = kept_refs::present(source, vec![sha.to_string()]).await?;
-    if !there.contains(sha) || !kept_refs::is_ancestor(source, sha, &tip).await? {
-        return Ok(false);
-    }
     follow_with(db, repo_root, pr, &tip).await?;
     Ok(true)
+}
+
+/// The tip of `branch` in the repository at `source`, if it is `sha` or contains it.
+async fn tip_containing(source: &Path, branch: &str, sha: &str) -> Result<Option<String>> {
+    let Some(tip) = branch_tip(source, branch).await? else {
+        return Ok(None);
+    };
+    let there = kept_refs::present(source, vec![sha.to_string()]).await?;
+    let contained = there.contains(sha) && kept_refs::is_ancestor(source, sha, &tip).await?;
+    Ok(contained.then_some(tip))
 }
 
 /// Stop keeping the commits of a pull request whose row is gone.
@@ -1045,7 +1068,7 @@ pub(crate) async fn lagging_heads(
             let Some(source) = readable_source(db, repo_root, repository, &pr).await? else {
                 return Ok(None);
             };
-            let tip = branch_tip(source.path(), &pr.head_branch).await?;
+            let tip = source.tip(db, repo_root, &pr.head_branch).await?;
             Ok(tip.map(|tip| (source.repo_id, tip)))
         };
         let tip = match read.await {
@@ -1085,14 +1108,24 @@ struct HeadSource {
 enum SourceAt {
     /// The pull request's own repository.
     Here(PathBuf),
-    Fork(HeldDirectory),
+    Fork(OpenFork),
 }
 
 impl HeadSource {
-    fn path(&self) -> &Path {
+    /// The commit `branch` points at.
+    async fn tip(
+        &self,
+        db: &DatabaseConnection,
+        repo_root: &Path,
+        branch: &str,
+    ) -> Result<Option<String>> {
         match &self.at {
-            SourceAt::Here(path) => path,
-            SourceAt::Fork(held) => held.path(),
+            SourceAt::Here(path) => branch_tip(path, branch).await,
+            SourceAt::Fork(fork) => {
+                let tip = branch_tip(fork.path(), branch).await;
+                fork.still_in_place(db, repo_root).await?;
+                tip
+            }
         }
     }
 }
@@ -1184,7 +1217,7 @@ pub(super) async fn follow_opened(
         let Some(source) = readable_source(db, repo_root, &repository, &pr).await? else {
             return Ok(FollowOpened::Unavailable);
         };
-        let Some(tip) = branch_tip(source.path(), &pr.head_branch).await? else {
+        let Some(tip) = source.tip(db, repo_root, &pr.head_branch).await? else {
             return Ok(FollowOpened::Unavailable);
         };
         if pr.head_sha.as_deref() == Some(tip.as_str()) {
@@ -1236,11 +1269,9 @@ async fn head_still_in_a_fork(
         return Ok(false);
     };
     let held = super::fork_source::open(db, repo_root, &fork).await?;
-    let Some(tip) = branch_tip(held.path(), &pr.head_branch).await? else {
-        return Ok(false);
-    };
-    let in_fork = kept_refs::present(held.path(), vec![sha.to_string()]).await?;
-    if !in_fork.contains(sha) || !kept_refs::is_ancestor(held.path(), sha, &tip).await? {
+    let tip = tip_containing(held.path(), &pr.head_branch, sha).await;
+    held.still_in_place(db, repo_root).await?;
+    if tip?.is_none() {
         return Ok(false);
     }
     follow_with(db, repo_root, &pr, sha).await?;
@@ -1285,42 +1316,56 @@ mod tests {
         !git(bare, &["for-each-ref", &contains, &refs_of(PR)]).is_empty()
     }
 
-    /// The name of a fork is a private repository's just while the fork is read, and the
-    /// fork has it again by the time that is over. Not an object of the other one gets
-    /// into the pull request's repository.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_head_is_not_brought_from_whoever_has_the_name_of_the_fork() {
-        use crate::test_support::{AwaitedFile, TwoRepositories};
-
-        let repos = TwoRepositories::new().await;
-        let (db, root) = (repos.db.clone(), repos.root.path().to_path_buf());
+    /// The repository `base` beside the two, with a pull request from the branch
+    /// `feature-1` of `app`, which `other` has as well. And the tips of that branch: the
+    /// fork's, and the other one's.
+    #[cfg(unix)]
+    async fn a_fork_and_another() -> (
+        crate::test_support::TwoRepositories,
+        PullRequest,
+        [String; 2],
+    ) {
+        let repos = crate::test_support::TwoRepositories::new().await;
+        let (db, root) = (&repos.db, repos.root.path());
         let base = rg_db::entities::repository::ActiveModel {
             id: NotSet,
             name: Set("base".to_string()),
             ..repos.app.clone().into()
         };
-        let base = rg_db::ops::repo_ops::create(&db, base).await.unwrap();
+        let base = rg_db::ops::repo_ops::create(db, base).await.unwrap();
         let mut tips = Vec::new();
         for name in ["app", "other", "base"] {
             let bare = repos.at(name);
-            git(&root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+            git(root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
             let sha = commit(&bare, None, name);
             git(&bare, &["update-ref", "refs/heads/feature-1", &sha]);
             tips.push(sha);
         }
-        let (forks, others) = (tips[0].clone(), tips[1].clone());
         let author = repos.app.owner_id;
-        let pr = merged_row(&db, base.id, author, 1, [&tips[2]; 3]).await;
+        let pr = merged_row(db, base.id, author, 1, [&tips[2]; 3]).await;
         let mut pr: rg_db::entities::pull_request::ActiveModel =
-            pull_request_ops::find_by_id(&db, pr)
+            pull_request_ops::find_by_id(db, pr)
                 .await
                 .unwrap()
                 .unwrap()
                 .into();
         pr.state = Set("open".to_string());
         pr.head_repo_id = Set(Some(repos.app.id));
-        let pr = pr.update(&db).await.unwrap();
+        let pr = pr.update(db).await.unwrap();
+        tips.truncate(2);
+        (repos, pr, tips.try_into().unwrap())
+    }
+
+    /// The name of a fork is a private repository's just while the fork is read, and the
+    /// fork has it again by the time that is over. Not an object of the other one gets
+    /// into the pull request's repository.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_head_is_not_brought_from_whoever_has_the_name_of_the_fork() {
+        use crate::test_support::AwaitedFile;
+
+        let (repos, pr, [forks, others]) = a_fork_and_another().await;
+        let (db, root) = (repos.db.clone(), repos.root.path().to_path_buf());
         let base = repos.at("base");
 
         let of_base = AwaitedFile::head(&base);
@@ -1346,6 +1391,74 @@ mod tests {
             .unwrap();
         assert_eq!(brought, HashSet::from([forks.clone()]));
         assert_eq!(held_head_blocking(&base, pr_id).unwrap(), Some(forks));
+    }
+
+    /// A fork is renamed once it was opened. Its head is held, or the caller is asked to
+    /// try again and nothing is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_head_is_held_while_the_fork_is_renamed() {
+        let (repos, pr, [forks, _]) = a_fork_and_another().await;
+        let (db, root) = (&repos.db, repos.root.path());
+        let fork = super::super::fork_source::open(db, root, &repos.app).await;
+        let fork = Arc::new(fork.unwrap());
+        let by_name = fork.is_by_name();
+        assert_eq!(by_name, cfg!(not(target_os = "linux")));
+
+        repos.swap().await;
+        let base = repos.at("base");
+        let brought = bring_from_fork(db, root, &base, fork, &pr.head_branch, None).await;
+
+        if by_name {
+            let refused = brought.map(|held| held.sha).unwrap_err();
+            assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        } else {
+            let held = brought.unwrap();
+            assert_eq!(held.sha, forks);
+            held.discard().await;
+        }
+        assert_eq!(git(&base, &["for-each-ref", "refs/plombir/"]), "");
+    }
+
+    /// A fork is renamed while the branch of a pull request is read. The answer is the
+    /// fork's, or that it has to be asked again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_branch_of_a_pull_request_is_read_from_its_fork() {
+        let (repos, pr, [forks, _]) = a_fork_and_another().await;
+        let (db, root) = (repos.db.clone(), repos.root.path().to_path_buf());
+        for what in ["source", "pushed", "missing"] {
+            let of_fork = crate::test_support::AwaitedFile::head(&repos.at("app"));
+            let (db, root, base) = (db.clone(), root.clone(), repos.at("base"));
+            let (pr, sha) = (pr.clone(), forks.clone());
+            let reading = tokio::spawn(async move {
+                match what {
+                    "source" => {
+                        let here = rg_db::ops::repo_ops::find_by_id(&db, pr.repo_id).await?;
+                        let source = readable_source(&db, &root, &here.unwrap(), &pr).await?;
+                        let tip = source.unwrap().tip(&db, &root, &pr.head_branch).await?;
+                        Ok(tip == Some(sha))
+                    }
+                    "pushed" => pushed_since(&db, &root, &base, &pr, &sha).await,
+                    _ => head_still_in_a_fork(&db, &root, pr.id, &sha).await,
+                }
+            });
+            let pipe = of_fork.opened(&repos.at("app")).await;
+            repos.swap().await;
+            of_fork.give(pipe, &repos.at("gone")).await;
+
+            let read = reading.await.unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(read.unwrap(), "{what}: it is the fork's");
+            } else {
+                let refused = read.unwrap_err();
+                assert!(
+                    refused.is::<crate::error::TryAgain>(),
+                    "{what}: {refused:#}"
+                );
+            }
+            repos.swap_back().await;
+        }
     }
 
     /// The refs of a pull request are those of the repository it was in, whatever has

@@ -47,17 +47,26 @@ use rg_db::ops::{
     agent_run_ops, branch_push_ops, pr_review_ops, pull_request_ops, repo_ops, user_ops,
 };
 
-/// How much of what was merged one check reads.
+/// How much one check reads.
 #[derive(Clone, Copy)]
 struct Limits {
+    /// The commits the pull request itself brings.
+    own_commits: usize,
+    /// The merged pull requests in it, and the commits those brought.
     pull_requests: usize,
     commits: usize,
 }
 
 const LIMITS: Limits = Limits {
+    own_commits: 80_000,
     pull_requests: 200,
     commits: 20_000,
 };
+
+/// How much git may say of the commits of one pull request. The most of them that
+/// [`LIMITS`] lets through have about 200 bytes each, so their number is refused long
+/// before this.
+const MAX_LISTING_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Why it cannot be told who made a change. Whoever is not known to have made
 /// it may have, so there is no approval to count.
@@ -71,6 +80,8 @@ pub(super) enum Untold {
         pull_requests: usize,
         commits: usize,
     },
+    #[error("it brings more than {0} commits")]
+    TooManyCommits(usize),
     #[error("the commits of merged pull request #{0}, which is in it, can no longer be read")]
     Unreadable(i64),
 }
@@ -126,9 +137,13 @@ impl ChangeAuthors {
         };
         // A head no repository holds cannot be merged either: the merge is
         // pinned to the same commit.
-        let history = history_of(source, pr, &base_branch, &head, None)
+        let most = limits.own_commits;
+        let history = history_of(source, pr, &base_branch, &head, most + 1)
             .await?
             .unwrap_or_default();
+        if history.commits.len() > most {
+            return Ok(Err(Untold::TooManyCommits(most)));
+        }
         let (accepted, of_the_rest) = match settle(source, &history, &base_branch).await? {
             Ok(settled) => settled,
             Err(untold) => return Ok(Err(untold)),
@@ -207,7 +222,7 @@ impl ChangeAuthors {
         } else if self.pushers.contains(&person.id) {
             "pushed commits that are in it"
         } else if self.pusher_owners.contains(&person.id) {
-            "owns the bot that pushed commits in it"
+            "owns the bot, or added the deploy key, that pushed commits in it"
         } else if self.run_starters.contains(&person.id) {
             "started the agent run that worked on it"
         } else if self.merged_openers.contains(&person.id) {
@@ -322,6 +337,7 @@ async fn read_merged(
     let Limits {
         pull_requests,
         commits,
+        ..
     } = source.limits;
     let too_much = Untold::TooMuch {
         pull_requests,
@@ -339,7 +355,7 @@ async fn read_merged(
         }
         let base = recorded(&pr.base_sha).unwrap_or(target);
         let brought = match recorded(&pr.head_sha) {
-            Some(head) => history_of(source, &pr, base, head, Some(left + 1)).await?,
+            Some(head) => history_of(source, &pr, base, head, left + 1).await?,
             None => None,
         };
         let Some(brought) = brought else {
@@ -549,7 +565,7 @@ async fn history_of(
     pr: &pull_request::Model,
     base_revision: &str,
     head: &str,
-    limit: Option<usize>,
+    limit: usize,
 ) -> Result<Option<History>> {
     let Source {
         db,
@@ -598,7 +614,7 @@ fn read_history(
     base_revision: &str,
     head_path: &Path,
     head: &str,
-    limit: Option<usize>,
+    limit: usize,
 ) -> Result<Option<History>> {
     let git = rg_git::cli_gateway::global_gateway()
         .as_ref()
@@ -633,14 +649,14 @@ fn read_history(
     };
     let base = resolve(base_path, base_revision)?;
 
+    let limit = format!("--max-count={limit}");
     let mut args = vec![
         "rev-list",
         "--topo-order",
         "--format=%H%x00%P%x00%ae%x00%ce",
+        limit.as_str(),
         head.as_str(),
     ];
-    let limit = limit.map(|limit| format!("--max-count={limit}"));
-    args.extend(limit.as_deref());
     if let Some(base) = base.as_deref() {
         args.extend(["--not", base]);
     }
@@ -653,7 +669,7 @@ fn read_history(
         .context("the base repository's path is not UTF-8")?;
     let lent = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects)];
     let env: &[(&str, &str)] = if head_path == base_path { &[] } else { &lent };
-    let output = git.run_with_env(&args, Some(head_path), env)?;
+    let output = git.run_bounded_with_env(&args, Some(head_path), env, MAX_LISTING_BYTES)?;
     output
         .ensure_success()
         .context("git could not list the commits of a pull request")?;
@@ -819,15 +835,18 @@ mod tests {
     /// Carol wrote two commits, bob pushed and opened them, alice squashed them,
     /// and only the merged pull request leads back to carol. She is an author up
     /// to the last commit and pull request that are read, and past either nobody
-    /// is told from one; nor when the commits are gone.
+    /// is told from one; nor when the commits are gone, or when the pull request itself
+    /// brings more than are read.
     #[tokio::test]
     async fn an_author_only_a_merged_pull_request_names_is_known_or_nobody_is() {
+        use super::super::push_record::PushRecord;
+        use rg_db::entities::deploy_key;
         use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
         let db = crate::test_support::migrated_memory_database().await;
         let root = tempfile::tempdir().unwrap();
         let mut people = Vec::new();
-        for name in ["alice", "bob", "carol", "eve"] {
+        for name in ["alice", "bob", "carol", "eve", "dave"] {
             let email = format!("{name}@example.test");
             people.push(
                 user_ops::create_user(&db, name, &email, "", name)
@@ -835,7 +854,7 @@ mod tests {
                     .unwrap(),
             );
         }
-        let [alice, bob, carol, eve] = people.try_into().unwrap();
+        let [alice, bob, carol, eve, dave] = people.try_into().unwrap();
         let now = chrono::Utc::now();
         let base = repo_ops::create(
             &db,
@@ -904,18 +923,46 @@ mod tests {
         release.merge_commit_sha = None;
         let release = insert(release, 2, &eve).await.unwrap();
 
+        let made_within =
+            |limits: Limits| ChangeAuthors::within(&db, root.path(), &base, &release, limits);
         let made_by = |pull_requests: usize, commits: usize| {
-            let limits = Limits {
+            made_within(Limits {
+                own_commits: 1,
                 pull_requests,
                 commits,
-            };
-            ChangeAuthors::within(&db, root.path(), &base, &release, limits)
+            })
         };
         let authors = made_by(1, 2).await.unwrap().expect("all of it is read");
         assert_eq!(
             authors.part_of(&db, &carol).await.unwrap(),
             Some("is the author or committer of commits in it")
         );
+
+        // Whoever added a deploy key answers for what is pushed with it, while that is
+        // known.
+        for added_by in [None, Some(alice.id)] {
+            let key = deploy_key::ActiveModel {
+                repo_id: Set(base.id),
+                created_by_id: Set(added_by),
+                title: Set("robot".into()),
+                public_key: Set(format!("ssh-ed25519 {added_by:?}")),
+                fingerprint: Set(format!("SHA256:{added_by:?}")),
+                read_only: Set(false),
+                created_at: Set(now),
+                ..Default::default()
+            };
+            let key = key.insert(&db).await.unwrap();
+            let push = PushRecord::load(&db, base.id, None, Some(key.id), None);
+            let push = push.await.unwrap();
+            push.write("refs/heads/develop", &squash).await.unwrap();
+
+            let authors = made_by(1, 2).await.unwrap().expect("all of it is read");
+            let part = added_by
+                .map(|_| "owns the bot, or added the deploy key, that pushed commits in it");
+            assert_eq!(authors.part_of(&db, &alice).await.unwrap(), part);
+            assert_eq!(authors.part_of(&db, &dave).await.unwrap(), None);
+        }
+
         for (pull_requests, commits) in [(0, 2), (1, 1)] {
             assert_eq!(
                 made_by(pull_requests, commits).await.unwrap().err(),
@@ -925,6 +972,17 @@ mod tests {
                 })
             );
         }
+        let own_commits = 0;
+        assert_eq!(
+            made_within(Limits {
+                own_commits,
+                ..LIMITS
+            })
+            .await
+            .unwrap()
+            .err(),
+            Some(Untold::TooManyCommits(own_commits))
+        );
         for gone in [Some("b".repeat(40)), None] {
             let mut merged = merged.clone().into_active_model();
             merged.head_sha = Set(gone);

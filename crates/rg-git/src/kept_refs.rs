@@ -119,7 +119,8 @@ fn keep_if_blocking(repo_path: &Path, refs: &[(String, String)], was: Was<'_>) -
     let mut args = vec!["rev-list", "--objects", "--quiet"];
     args.extend(refs.iter().map(|(_, commit)| commit.as_str()));
     // What another ref reaches is whole already.
-    args.extend(["--not", "--all"]);
+    args.push("--not");
+    args.extend(crate::ref_advertisement::EVERY_REF);
     crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?
@@ -317,6 +318,24 @@ mod tests {
         std::fs::write(gone, "").unwrap();
 
         keep_all_blocking(&bare, &[(REF.to_string(), commit)]).unwrap();
+    }
+
+    /// A job of CI starts with a working tree whose `HEAD` names no commit yet.
+    #[test]
+    fn a_commit_is_kept_while_a_job_of_ci_starts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, head) = repository(temp.path());
+        let parent = commit(&bare, None, "goes");
+        let incomplete = commit(&bare, Some(&parent), "its parent goes");
+        let (fanout, rest) = parent.split_at(2);
+        std::fs::remove_file(bare.join("objects").join(fanout).join(rest)).unwrap();
+        crate::test_support::starting_working_tree(&bare, temp.path());
+
+        keep_all_blocking(&bare, &[(REF.to_string(), head.clone())]).unwrap();
+        keep_all_blocking(&bare, &[(REF.to_string(), incomplete)])
+            .expect_err("the commit has no parent here");
+        let held = under_blocking(&bare, REF).unwrap();
+        assert_eq!(held, [(REF.to_string(), head)]);
     }
 
     /// card_589d9c711863: git packs refs in the background, and has this lock for as

@@ -11,6 +11,7 @@ use rg_db::{
     entities::repository::ActiveModel as RepoActiveModel,
     ops::{administration_ops::Asker, repo_ops, user_ops},
 };
+use rg_process::directory_name::{self, DirectoryId};
 
 use super::templates;
 use crate::audit::AuditEvent;
@@ -523,6 +524,29 @@ pub async fn keep_storage_for_upload(
         None => operation_lock::share_for_upload(repo_root, repo_id).await?,
     };
     storage_under(db, repo_id, lock).await
+}
+
+/// Run `operation`, which writes to `repo_path`, while repository `repo_id` stays there.
+///
+/// The path was made from the name the repository had when the request came. There is
+/// no repository, as at any address without one, once it has another name.
+///
+/// This comes before [`Subject::Objects`], as for a push.
+pub(crate) async fn while_in_place<T>(
+    db: &DatabaseConnection,
+    repo_path: &std::path::Path,
+    repo_id: i64,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let repo_root = super::objects::root_of(repo_path)?;
+    let place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    let stays = std::path::Path::new(&place.owner).join(format!("{}.git", place.name));
+    // The request may spell the name in another case, and no two differ in that alone.
+    let asked = repo_path.strip_prefix(repo_root)?;
+    if !asked.as_os_str().eq_ignore_ascii_case(&stays) {
+        return Err(crate::error::not_found("repository"));
+    }
+    place.lock.scope(operation).await
 }
 
 /// [`keep_storage_for_upload`] for a large file, an LFS object or a layer of an
@@ -1182,6 +1206,7 @@ pub async fn create_repo_with_opts(
 /// value removes the directory instead of leaving an unreferenced name behind.
 struct UncommittedRepositoryStorage {
     path: std::path::PathBuf,
+    made: DirectoryId,
     consequence: String,
     armed: bool,
     /// Nobody may take the path before the directory is gone from it.
@@ -1189,21 +1214,29 @@ struct UncommittedRepositoryStorage {
 }
 
 impl UncommittedRepositoryStorage {
-    fn new(path: std::path::PathBuf, consequence: String, work: Option<StorageWork>) -> Self {
+    fn new(
+        path: std::path::PathBuf,
+        made: DirectoryId,
+        consequence: String,
+        work: Option<StorageWork>,
+    ) -> Self {
         Self {
             path,
+            made,
             consequence,
             armed: true,
             _work: work,
         }
     }
 
-    fn disarm(&mut self) {
+    /// Leave the directory where it is, and answer which one it was.
+    fn disarm(&mut self) -> DirectoryId {
         self.armed = false;
+        self.made.clone()
     }
 
     fn discard(mut self) -> bool {
-        let discarded = discard_unreferenced_repo_dir(&self.path, &self.consequence);
+        let discarded = discard_unreferenced_repo_dir(&self.path, &self.made, &self.consequence);
         self.armed = false;
         discarded
     }
@@ -1212,7 +1245,7 @@ impl UncommittedRepositoryStorage {
 impl Drop for UncommittedRepositoryStorage {
     fn drop(&mut self) {
         if self.armed {
-            discard_unreferenced_repo_dir(&self.path, &self.consequence);
+            discard_unreferenced_repo_dir(&self.path, &self.made, &self.consequence);
         }
     }
 }
@@ -1279,7 +1312,7 @@ mod repo_name_case_tests {
 
 #[cfg(test)]
 mod uncommitted_repository_storage_tests {
-    use super::UncommittedRepositoryStorage;
+    use super::{DirectoryId, UncommittedRepositoryStorage};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -1299,8 +1332,10 @@ mod uncommitted_repository_storage_tests {
         let operation = tokio::spawn(async move {
             crate::blocking::run_blocking_git("test repository fork", move || {
                 std::fs::create_dir_all(&target_for_clone).expect("fork clone fixture");
+                let made = DirectoryId::of(&target_for_clone).expect("fork clone fixture");
                 let pending = UncommittedRepositoryStorage::new(
                     target_for_clone,
+                    made,
                     "the cancelled fork would reserve its repository name forever".to_string(),
                     None,
                 );
@@ -1332,6 +1367,34 @@ mod uncommitted_repository_storage_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("cancelled fork leaked storage at {}", target.display());
+    }
+
+    #[test]
+    fn only_the_directory_that_was_made_is_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let pending = || {
+            let made = rg_process::directory_name::create(&at("app.git")).unwrap();
+            UncommittedRepositoryStorage::new(at("app.git"), made, String::new(), None)
+        };
+        assert!(pending().discard());
+        assert!(!at("app.git").exists());
+        drop(pending());
+        assert!(!at("app.git").exists());
+
+        for (gone, by_drop) in [("first", false), ("second", true)] {
+            let pending = pending();
+            std::fs::rename(at("app.git"), at(gone)).unwrap();
+            std::fs::create_dir(at("app.git")).unwrap();
+            std::fs::write(at("app.git").join("whose"), "theirs").unwrap();
+            if by_drop {
+                drop(pending);
+            } else {
+                assert!(pending.discard());
+            }
+            assert!(at("app.git").join("whose").exists(), "by_drop: {by_drop}");
+            std::fs::remove_dir_all(at("app.git")).unwrap();
+        }
     }
 }
 
@@ -1425,8 +1488,8 @@ where
     let initialized = crate::blocking::change_repository(
         "initializing repository storage",
         move || {
-            match std::fs::create_dir(&git_path_for_init) {
-                Ok(()) => {}
+            let made = match directory_name::create(&git_path_for_init) {
+                Ok(made) => made,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Ok(Err((
                         crate::error::conflict(format!(
@@ -1447,10 +1510,11 @@ where
                         true,
                     )));
                 }
-            }
+            };
 
             let pending = UncommittedRepositoryStorage::new(
                 git_path_for_init.clone(),
+                made,
                 recreate_blocked_by(&opts_for_init.name),
                 work,
             );
@@ -1528,7 +1592,7 @@ where
     // From this statement onwards the existing creation journal, DB rollback
     // and post-commit namespace recheck own the directory. Disarm before the
     // first DB await so its cancellation semantics stay exactly as before.
-    initialized.disarm();
+    let made = initialized.disarm();
 
     // Insert DB record
     let now = Utc::now();
@@ -1565,7 +1629,9 @@ where
             return Err(error);
         }
         Err(error) => {
-            if discard_unreferenced_repo_dir_blocking(&git_path, &recreate_blocked_by(name)).await {
+            if discard_unreferenced_repo_dir_blocking(&git_path, &made, &recreate_blocked_by(name))
+                .await
+            {
                 crate::deletion_recovery::close(&creation_journal, &creation_id).await;
             }
             return Err(if rg_db::is_unique_violation_anyhow(&error) {
@@ -1625,7 +1691,9 @@ where
             );
             return Err(rollback_error);
         }
-        if discard_unreferenced_repo_dir_blocking(&git_path, &recreate_blocked_by(name)).await {
+        if discard_unreferenced_repo_dir_blocking(&git_path, &made, &recreate_blocked_by(name))
+            .await
+        {
             crate::deletion_recovery::close(&creation_journal, &creation_id).await;
         }
         return Err(error);
@@ -1703,7 +1771,35 @@ pub(crate) fn set_bare_repo_head_to_branch(repo: &gix::Repository, branch: &str)
 /// created. The caller still has to report the failure that triggered the
 /// rollback, so a failed rollback can only be logged, and `consequence` is what
 /// makes that line worth reading.
-fn discard_unreferenced_repo_dir(path: &std::path::Path, consequence: &str) -> bool {
+///
+/// Only the directory that was `made` for the repository goes. Another one at `path`
+/// is somebody else's: it stays, and there is nothing left to roll back.
+fn discard_unreferenced_repo_dir(
+    path: &std::path::Path,
+    made: &DirectoryId,
+    consequence: &str,
+) -> bool {
+    match DirectoryId::of(path) {
+        Ok(there) if there == *made => {}
+        Ok(_) => {
+            tracing::warn!(
+                path = %path.display(),
+                "another directory has taken the path of a repository that was not created; it \
+                 was left in place"
+            );
+            return true;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to look at a repository directory that no row points at, so it was left \
+                 in place: {consequence}"
+            );
+            return false;
+        }
+    }
     match std::fs::remove_dir_all(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -1745,12 +1841,17 @@ pub(crate) async fn remove_empty_namespace(repo_root: &std::path::Path, name: &s
     }
 }
 
-async fn discard_unreferenced_repo_dir_blocking(path: &std::path::Path, consequence: &str) -> bool {
+async fn discard_unreferenced_repo_dir_blocking(
+    path: &std::path::Path,
+    made: &DirectoryId,
+    consequence: &str,
+) -> bool {
     let path = path.to_path_buf();
+    let made = made.clone();
     let consequence = consequence.to_string();
     let path_for_log = path.clone();
     match crate::blocking::change_repository("rolling back repository storage", move || {
-        Ok(discard_unreferenced_repo_dir(&path, &consequence))
+        Ok(discard_unreferenced_repo_dir(&path, &made, &consequence))
     })
     .await
     {
@@ -3751,8 +3852,8 @@ pub async fn fork_repo(
                     std::fs::create_dir_all(namespace_dir)
                         .with_context(|| format!("failed to create directory: {namespace_dir:?}"))
                 })
-                .and_then(|()| match std::fs::create_dir(&target_path_for_clone) {
-                    Ok(()) => Ok(()),
+                .and_then(|()| match directory_name::create(&target_path_for_clone) {
+                    Ok(made) => Ok(made),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         Err(crate::error::conflict(format!(
                         "repository storage for '{namespace_for_clone}/{repo_name_for_clone}' is \
@@ -3766,12 +3867,14 @@ pub async fn fork_repo(
                         crate::platform::fs::REPO_ROOT_HINT,
                     )),
                 });
-            if let Err(error) = claimed {
+            let made = match claimed {
+                Ok(made) => made,
                 // Nothing was claimed, so the journal entry has nothing to name.
-                return Ok(Err((error, true)));
-            }
+                Err(error) => return Ok(Err((error, true))),
+            };
             let pending = UncommittedRepositoryStorage::new(
                 target_path_for_clone.clone(),
+                made,
                 recreate_blocked_by(&repo_name_for_clone),
                 work,
             );
@@ -3824,7 +3927,7 @@ pub async fn fork_repo(
         // The journal and the existing DB rollback own the clone from here. Disarm
         // before the first DB await so cancellation keeps the same recovery
         // semantics as repository creation.
-        cloned.disarm();
+        let made = cloned.disarm();
 
         // LFS content lives outside Git: the clone above carried the pointer files
         // and nothing they point at (card_44bf421f18f2). Copied before there is a
@@ -3859,6 +3962,7 @@ pub async fn fork_repo(
             Err(error) => {
                 if discard_unreferenced_repo_dir_blocking(
                     &target_path,
+                    &made,
                     &recreate_blocked_by(repo_name),
                 )
                 .await
@@ -3934,6 +4038,7 @@ pub async fn fork_repo(
                 if copies_settled
                     && discard_unreferenced_repo_dir_blocking(
                         &target_path,
+                        &made,
                         &recreate_blocked_by(repo_name),
                     )
                     .await
@@ -3980,6 +4085,7 @@ pub async fn fork_repo(
                 copied,
                 blob_storage,
                 &target_path,
+                &made,
                 &creation_journal,
                 &creation_id,
                 error,
@@ -4024,6 +4130,7 @@ async fn undo_committed_fork(
     copied: crate::lfs::service::CopiedObjects,
     blob_storage: &dyn BlobStorage,
     target_path: &std::path::Path,
+    made: &DirectoryId,
     creation_journal: &dyn BlobStorage,
     creation_id: &str,
     reason: anyhow::Error,
@@ -4041,8 +4148,12 @@ async fn undo_committed_fork(
     }
     // Until the copies are gone the directory keeps their name.
     if copied.discard(blob_storage).await
-        && discard_unreferenced_repo_dir_blocking(target_path, &recreate_blocked_by(&forked.name))
-            .await
+        && discard_unreferenced_repo_dir_blocking(
+            target_path,
+            made,
+            &recreate_blocked_by(&forked.name),
+        )
+        .await
     {
         crate::deletion_recovery::close(creation_journal, creation_id).await;
     }
@@ -5982,12 +6093,20 @@ async fn move_journaled_repository_storage_and_commit(
             .context("new path has no parent directory")?,
     )
     .with_context(|| format!("failed to create directory: {:?}", new_path.parent()))?;
-    std::fs::rename(old_path, new_path).with_context(|| {
-        format!(
-            "failed to move repository from {:?} to {:?}",
-            old_path, new_path
-        )
-    })?;
+    match directory_name::rename_to_free_name(old_path, new_path) {
+        Ok(()) => {}
+        // A repository that is being created there has no row yet.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(crate::error::conflict(format!(
+                "repository storage for '{new_owner_name}/{new_repo_name}' is already occupied"
+            )));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to move repository from {old_path:?} to {new_path:?}")
+            });
+        }
+    }
 
     let mut moved = MovedRepositoryStorage {
         old_path,
@@ -6434,7 +6553,7 @@ pub async fn create_or_update_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let written_to = repo_path.clone();
     let edit = crate::blocking::change_repository("editing a repository file", move || {
         // The repository row exists (the handler resolved it) but its bare tree
         // does not: a broken `repo_root`, not a broken request. Untyped on
@@ -6546,7 +6665,11 @@ pub async fn create_or_update_file(
             commit_sha,
         })
     });
-    objects.scope(edit).await
+    let edit = async {
+        let objects = super::objects::keep(repo_root, repo_id).await?;
+        objects.scope(edit).await
+    };
+    while_in_place(db, &written_to, repo_id, edit).await
 }
 
 /// The commit that `from` names, for a branch an edit creates.
@@ -6840,7 +6963,7 @@ pub async fn delete_file(
     let author_name = author_name.to_string();
     let author_email = author_email.to_string();
 
-    let objects = super::objects::keep(repo_root, repo_id).await?;
+    let written_to = repo_path.clone();
     let edit = crate::blocking::change_repository("deleting a repository file", move || {
         // See `create_or_update_file`: a missing bare tree is ours, so it stays 5xx.
         if !repo_path.exists() {
@@ -6922,7 +7045,11 @@ pub async fn delete_file(
             commit_sha,
         })
     });
-    objects.scope(edit).await
+    let edit = async {
+        let objects = super::objects::keep(repo_root, repo_id).await?;
+        objects.scope(edit).await
+    };
+    while_in_place(db, &written_to, repo_id, edit).await
 }
 
 /// Reject a repository-relative file path before it is joined onto a working
@@ -7886,7 +8013,8 @@ mod path_diagnostic_tests {
         let not_a_directory = sandbox.path().join("notes.git");
         std::fs::write(&not_a_directory, b"not a directory").expect("write the stand-in");
 
-        discard_unreferenced_repo_dir(&not_a_directory, &recreate_blocked_by("notes"));
+        let made = DirectoryId::of(&not_a_directory).expect("look at the stand-in");
+        discard_unreferenced_repo_dir(&not_a_directory, &made, &recreate_blocked_by("notes"));
 
         let rendered = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
         assert!(
@@ -7908,6 +8036,7 @@ mod path_diagnostic_tests {
         let sandbox = tempfile::tempdir().expect("create sandbox");
         discard_unreferenced_repo_dir(
             &sandbox.path().join("never-existed.git"),
+            &DirectoryId::of(sandbox.path()).expect("look at the sandbox"),
             &recreate_blocked_by("never-existed"),
         );
     }
@@ -9633,6 +9762,69 @@ mod repository_deletion_tests {
                 .is_none(),
             "the rejected transfer created a destination-owned row"
         );
+    }
+
+    /// The directory of a repository that is being created is empty at first, and has no
+    /// row yet.
+    #[tokio::test]
+    async fn a_transfer_to_an_occupied_path_moves_nothing() {
+        let db = setup_db().await;
+        let mut owners = Vec::new();
+        for name in ["occupied-source", "occupied-destination"] {
+            let email = format!("{name}@example.invalid");
+            let owner = user_ops::create_user(&db, name, &email, "unused", name).await;
+            owners.push(owner.expect("create an owner").id);
+        }
+        let sandbox = tempfile::tempdir().expect("create repository root");
+        let repo_root = sandbox.path().join("repos");
+        let storage = Arc::new(LocalBlobStorage::new(&repo_root));
+        let oci_storage = OciStorage::from_backend(
+            storage.clone(),
+            repo_root.join("_oci_uploads"),
+            Some(repo_root.clone()),
+        );
+        let repository = create_repo(&db, owners[0], "app", None, false, &repo_root, None)
+            .await
+            .expect("create repository");
+        let marker = repo_root.join("occupied-source/app.git/marker");
+        std::fs::write(&marker, b"ours").expect("seed Git marker");
+        let occupied = repo_root.join("occupied-destination/app.git");
+        std::fs::create_dir_all(&occupied).expect("occupy the destination");
+        let made = DirectoryId::of(&occupied).expect("look at the occupant");
+
+        let audit = crate::audit::AuditEvent::of_a_test();
+        let transfer = || {
+            transfer_repo(
+                &db,
+                repository.id,
+                owners[0],
+                "occupied-source",
+                "app",
+                "occupied-destination",
+                &repo_root,
+                storage.as_ref(),
+                &oci_storage,
+                &audit,
+            )
+        };
+        let error = transfer().await.expect_err("the path is occupied");
+        assert!(error.is::<crate::error::Conflict>(), "{error:#}");
+        assert!(marker.is_file());
+        assert_eq!(DirectoryId::of(&occupied).expect("the occupant"), made);
+        assert!(find_repo_by_owner_name(&db, "occupied-source", "app")
+            .await
+            .expect("read the repository")
+            .is_some());
+        assert!(crate::deletion_recovery::journalled_deletion_ids(
+            &crate::deletion_recovery::journal_at(&repo_root)
+        )
+        .await
+        .expect("read the recovery journal")
+        .is_empty());
+
+        std::fs::remove_dir(&occupied).expect("free the destination");
+        transfer().await.expect("nothing holds the transfer now");
+        assert!(occupied.join("marker").is_file());
     }
 
     /// A path that is occupied before the fork gets there belongs to somebody

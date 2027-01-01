@@ -163,6 +163,7 @@ probed_entities!(
     repository_purge,
     repository_redirect,
     repository_transfer_lease,
+    retired_notification_warning,
     review_comment,
     runner,
     runner_job_stop,

@@ -6,7 +6,7 @@ use anyhow::Result;
 use rg_db::{
     entities::{notification_delivery, user},
     notification::{Event, Locale, Metadata},
-    ops::notification_delivery_ops as queue,
+    ops::{notification_delivery_ops as queue, retired_notification_warning_ops as retired},
 };
 use sea_orm::{DatabaseConnection, EntityTrait};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -107,7 +107,7 @@ pub struct Config<'a> {
 enum Prepared {
     Send(Target, template::Message),
     Stop(&'static str, &'static str),
-    /// Hand the row back untouched: its account began retiring after the claim.
+    /// Preparation is temporarily blocked. Keep the payload and return the attempt.
     Release,
 }
 
@@ -115,15 +115,87 @@ fn decrypt(value: Option<&str>, key: &[u8; 32]) -> Option<String> {
     value.and_then(|value| crate::auth::encryption::decrypt(value, key).ok())
 }
 
+enum TargetError {
+    Unavailable(&'static str),
+    Failed(&'static str),
+    Retry,
+}
+
+impl From<TargetError> for Prepared {
+    fn from(error: TargetError) -> Self {
+        match error {
+            TargetError::Unavailable(code) => Self::Stop("unavailable", code),
+            TargetError::Failed(code) => Self::Stop("failed", code),
+            TargetError::Retry => Self::Release,
+        }
+    }
+}
+
+fn retry_decryption() -> TargetError {
+    tracing::warn!(
+        code = "encryption_unavailable",
+        "could not decrypt a previous notification destination or its saved token"
+    );
+    TargetError::Retry
+}
+
+fn open_previous(
+    snapshot: &str,
+    key: &[u8; 32],
+) -> Result<settings::PreviousDestination, TargetError> {
+    let json = crate::auth::encryption::decrypt(snapshot, key).map_err(|_| retry_decryption())?;
+    serde_json::from_str(&json).map_err(|_| TargetError::Failed("invalid_destination"))
+}
+
+fn target(
+    channel: &str,
+    destination: settings::PreviousDestination,
+    encrypted_token: Option<&str>,
+    key: &[u8; 32],
+    prior: bool,
+    smtp: bool,
+) -> Result<Target, TargetError> {
+    match channel {
+        "email" => {
+            if !smtp {
+                return Err(TargetError::Unavailable("smtp_unavailable"));
+            }
+            destination
+                .email
+                .filter(|email| !email.trim().is_empty())
+                .map(Target::Email)
+                .ok_or(TargetError::Unavailable("email_unavailable"))
+        }
+        "telegram" => {
+            let chat = destination
+                .chat_id
+                .ok_or(TargetError::Unavailable("telegram_not_configured"))?;
+            let token = decrypt(encrypted_token, key).ok_or_else(|| {
+                if prior && encrypted_token.is_some() {
+                    retry_decryption()
+                } else {
+                    TargetError::Failed("encryption_unavailable")
+                }
+            })?;
+            telegram::Destination::new(token, chat, destination.message_thread_id)
+                .map(Target::Telegram)
+                .map_err(|error| TargetError::Failed(error.code()))
+        }
+        _ => Err(TargetError::Unavailable("channel_unavailable")),
+    }
+}
+
 async fn prepare(
     db: &DatabaseConnection,
     held: &notification_delivery::Model,
     config: &Config<'_>,
 ) -> Result<Prepared> {
-    // In this order: a missing account or a bot has nobody to tell; an account
-    // whose retirement began keeps its rows for an aborted retirement; a
-    // deactivated account is closed by an administrator.
+    // A deletion that committed after the claim moved a mandatory warning
+    // with its lease. Release it there for delivery without the account.
     let Some(user) = user::Entity::find_by_id(held.user_id).one(db).await? else {
+        if held.previous_destination_encrypted.is_some() {
+            return Ok(Prepared::Release);
+        }
         return Ok(Prepared::Stop("cancelled", "account_unavailable"));
     };
     if user.is_bot() {
@@ -215,58 +287,33 @@ async fn prepare(
         }
     }
     let key = crate::auth::encryption::derive_key(config.encryption_key);
-    let previous = if prior {
-        let Some(json) = decrypt(held.previous_destination_encrypted.as_deref(), &key) else {
-            return Ok(Prepared::Stop("failed", "encryption_unavailable"));
-        };
-        match serde_json::from_str::<settings::PreviousDestination>(&json) {
-            Ok(value) => Some(value),
-            Err(_) => return Ok(Prepared::Stop("failed", "invalid_destination")),
+    let destination = if let Some(snapshot) = held.previous_destination_encrypted.as_deref() {
+        match open_previous(snapshot, &key) {
+            Ok(previous) => previous,
+            Err(error) => return Ok(error.into()),
         }
     } else {
-        None
+        settings::PreviousDestination {
+            email: Some(user.email.clone()),
+            chat_id: current.profile.chat_id,
+            message_thread_id: current.profile.message_thread_id,
+        }
     };
-    let target = match held.channel.as_str() {
-        "email" => {
-            if !config.smtp_available {
-                return Ok(Prepared::Stop("unavailable", "smtp_unavailable"));
-            }
-            let email = if let Some(previous) = &previous {
-                previous.email.clone().unwrap_or_default()
-            } else {
-                user.email.clone()
-            };
-            if email.trim().is_empty() {
-                return Ok(Prepared::Stop("unavailable", "email_unavailable"));
-            }
-            Target::Email(email)
-        }
-        "telegram" => {
-            let (encrypted, chat, topic) = if let Some(previous) = &previous {
-                (
-                    held.previous_token_encrypted.as_deref(),
-                    previous.chat_id,
-                    previous.message_thread_id,
-                )
-            } else {
-                (
-                    current.profile.telegram_token_encrypted.as_deref(),
-                    current.profile.chat_id,
-                    current.profile.message_thread_id,
-                )
-            };
-            let Some(chat) = chat else {
-                return Ok(Prepared::Stop("unavailable", "telegram_not_configured"));
-            };
-            let Some(token) = decrypt(encrypted, &key) else {
-                return Ok(Prepared::Stop("failed", "encryption_unavailable"));
-            };
-            match telegram::Destination::new(token, chat, topic) {
-                Ok(destination) => Target::Telegram(destination),
-                Err(error) => return Ok(Prepared::Stop("failed", error.code())),
-            }
-        }
-        _ => return Ok(Prepared::Stop("unavailable", "channel_unavailable")),
+    let token = if prior {
+        held.previous_token_encrypted.as_deref()
+    } else {
+        current.profile.telegram_token_encrypted.as_deref()
+    };
+    let target = match target(
+        &held.channel,
+        destination,
+        token,
+        &key,
+        prior,
+        config.smtp_available,
+    ) {
+        Ok(target) => target,
+        Err(error) => return Ok(error.into()),
     };
     let mut metadata: Metadata = match serde_json::from_str(&held.metadata) {
         Ok(metadata) => metadata,
@@ -314,17 +361,18 @@ async fn prepare(
 }
 
 fn retry_at(
-    held: &notification_delivery::Model,
+    attempts: i32,
+    expires_at: chrono::DateTime<chrono::Utc>,
     error: Failure,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     let transport = error.retry_after?;
-    if held.attempts >= 6 {
+    if attempts >= 6 {
         return None;
     }
-    let backoff = Duration::from_secs(30 * (1_u64 << held.attempts.clamp(0, 5) as u32));
+    let backoff = Duration::from_secs(30 * (1_u64 << attempts.clamp(0, 5) as u32));
     let delay = transport.max(backoff);
-    let remaining = (held.expires_at - now).to_std().ok()?;
+    let remaining = (expires_at - now).to_std().ok()?;
     // Do not shorten Telegram's retry_after or extend the fixed job lifetime.
     // Compare Duration first, before any conversion/addition which could overflow.
     if delay >= remaining {
@@ -337,7 +385,7 @@ fn retry_at(
         .timestamp()
         .checked_add(i64::from(next.timestamp_subsec_nanos() != 0))?;
     let next = chrono::DateTime::from_timestamp(seconds, 0)?;
-    (next < held.expires_at).then_some(next)
+    (next < expires_at).then_some(next)
 }
 
 /// Deliver one row if it can still be claimed. `Ok(false)` means another
@@ -380,7 +428,7 @@ async fn settle(
                 queue::finish(db, &held, "sent", None, None).await?;
             }
             Err(error) => {
-                let retry = retry_at(&held, error, chrono::Utc::now());
+                let retry = retry_at(held.attempts, held.expires_at, error, chrono::Utc::now());
                 queue::finish(
                     db,
                     &held,
@@ -392,6 +440,65 @@ async fn settle(
             }
         },
     }
+    Ok(true)
+}
+
+async fn deliver_retired(
+    db: &DatabaseConnection,
+    id: i64,
+    config: &Config<'_>,
+    sender: &dyn Sender,
+) -> Result<bool> {
+    let Some(held) = retired::claim(db, id).await? else {
+        return Ok(false);
+    };
+    let lease = held
+        .lease_token
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing retired warning lease"))?;
+    let key = crate::auth::encryption::derive_key(config.encryption_key);
+    let target = open_previous(&held.destination_encrypted, &key).and_then(|dest| {
+        target(
+            &held.channel,
+            dest,
+            held.token_encrypted.as_deref(),
+            &key,
+            true,
+            config.smtp_available,
+        )
+    });
+    let (retry, return_attempt) = match target {
+        Ok(target) => {
+            let changed: Vec<String> = serde_json::from_str(&held.changed)?;
+            let message = template::render(
+                Event::NotificationSettingsChanged,
+                Locale::parse(&held.locale).unwrap_or_default(),
+                &Metadata {
+                    changed,
+                    ..Default::default()
+                }
+                .bounded(),
+                held.created_at,
+                false,
+                true,
+                config.base_url,
+            );
+            let retry = sender
+                .send(&target, &message)
+                .await
+                .err()
+                .and_then(|error| {
+                    retry_at(held.attempts, held.expires_at, error, chrono::Utc::now())
+                });
+            (retry, false)
+        }
+        Err(TargetError::Retry) => (
+            Some(chrono::Utc::now() + chrono::Duration::seconds(60)),
+            true,
+        ),
+        Err(TargetError::Unavailable(_) | TargetError::Failed(_)) => (None, false),
+    };
+    retired::settle(db, id, lease, retry, return_attempt).await?;
     Ok(true)
 }
 
@@ -417,7 +524,22 @@ pub async fn pass_until(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<usize> {
     let mut settled = 0;
-    for id in queue::due(db, 50).await? {
+    let warnings = retired::due(db, queue::PER_RECIPIENT).await?;
+    let ordinary_limit = 50 - warnings.len() as u64;
+    for id in warnings {
+        if stop() {
+            return Ok(settled);
+        }
+        match deliver_retired(db, id, config, sender).await {
+            Ok(true) => settled += 1,
+            Ok(false) => {}
+            Err(_) => tracing::warn!(
+                delivery_id = id,
+                "retired notification warning database operation failed"
+            ),
+        }
+    }
+    for id in queue::due(db, ordinary_limit).await? {
         if stop() {
             break;
         }

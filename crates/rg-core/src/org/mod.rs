@@ -547,7 +547,8 @@ fn bot_owner_refusal() -> anyhow::Error {
 
 pub(crate) fn last_owner_refusal() -> anyhow::Error {
     crate::error::conflict(
-        "this is the organization's last owner; give the owner role to another person first",
+        "this is the organization's last owner who can sign in; give the owner role to another \
+         person first",
     )
 }
 

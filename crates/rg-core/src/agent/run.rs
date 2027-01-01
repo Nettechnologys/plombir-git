@@ -66,7 +66,8 @@ use crate::db::DbPools;
 /// its issues, pull requests and CI, writing files, opening a pull request and
 /// commenting. Deliberately absent: merging, approving a review, editing or
 /// labelling issues, filing new ones, requesting reviewers, and retrying or
-/// cancelling pipelines. A run on an issue has one more, see [`tools_of`].
+/// cancelling pipelines. A run on an issue has one more, and a round of review one
+/// less, see [`tools_of`].
 ///
 /// Global `search` is absent too: it answers from every repository the account
 /// can see, so a token confined to one repository is refused its route anyway
@@ -92,7 +93,7 @@ pub const RUN_MCP_TOOLS: &[&str] = &[
     "get_ci_job",
     "get_commit_status",
     "write_file",
-    "create_pr",
+    CREATE_PR_TOOL,
     "comment_issue",
     "create_review_comment",
     "apply_suggestion",
@@ -101,6 +102,9 @@ pub const RUN_MCP_TOOLS: &[&str] = &[
 /// The tool a run on an issue ends with a question by (`super::question`). A round of
 /// review has none: it answers on its pull request.
 pub const ASK_QUESTION_TOOL: &str = "ask_question";
+
+/// The tool a run on an issue opens its pull request with. A round of review has one.
+const CREATE_PR_TOOL: &str = "create_pr";
 
 /// The tool a run may call only when its bot's live agent profile enables
 /// `can_create_issues` (card_ea30e1eef818). Checked against the live profile on
@@ -161,8 +165,13 @@ pub async fn run_may_create_issues(db: &DatabaseConnection, attempt_id: i64) -> 
 
 /// The MCP tools the token of `run` may call.
 pub fn tools_of(run: &agent_run::Model) -> Vec<&'static str> {
-    let asks = run.pull_request_id.is_none().then_some(ASK_QUESTION_TOOL);
-    RUN_MCP_TOOLS.iter().copied().chain(asks).collect()
+    let on_an_issue = run.pull_request_id.is_none();
+    RUN_MCP_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| on_an_issue || *tool != CREATE_PR_TOOL)
+        .chain(on_an_issue.then_some(ASK_QUESTION_TOOL))
+        .collect()
 }
 
 /// How old an active run whose attempt no pipeline carries must be before a

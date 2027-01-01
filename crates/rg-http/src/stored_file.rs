@@ -10,6 +10,8 @@
 //! **A part of it** says nothing about the rest, so the file must have been
 //! checked whole before the first byte of a part goes out. [`CheckedFiles`]
 //! remembers which files were, so that this is done once and not for each part.
+//! Such a check reads all of a file for a client that need not take any of it, so
+//! only a few of them run at a time.
 //!
 //! Who may have the file is settled before this module is reached.
 
@@ -17,16 +19,19 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::FromRequestParts;
 use axum::http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use futures::stream::BoxStream;
 use futures::StreamExt as _;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::Semaphore;
 
+use crate::error::AppError;
 use crate::http_stream::{
     buffered_body_with_idle, outlet, reader_body_with_idle, sha256_verified_stream, Outlet,
     RESPONSE_CHUNK_BYTES,
@@ -34,6 +39,12 @@ use crate::http_stream::{
 
 /// How many files are remembered as checked.
 const REMEMBERED_FILES: usize = 4096;
+
+/// How many files are read whole at a time for a part of them.
+const CHECKS_AT_ONCE: usize = 4;
+
+/// How long a request for a part waits until its file can be checked.
+const WAITS_FOR_CHECK: Duration = Duration::from_secs(30);
 
 type Content = BoxStream<'static, io::Result<Bytes>>;
 
@@ -278,12 +289,38 @@ impl FileId {
 
 /// The files whose content was found to be what its digest says, and how long
 /// that content is. Of every server its own; a clone shares it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CheckedFiles {
     known: Arc<Mutex<Known>>,
     /// Who is checking a file right now, so that several parts asked for at once
     /// do not each read the whole of it.
     turns: Arc<Mutex<HashMap<FileId, Weak<tokio::sync::Mutex<()>>>>>,
+    /// The places of those that read one.
+    places: Arc<Semaphore>,
+}
+
+impl Default for CheckedFiles {
+    fn default() -> Self {
+        Self {
+            known: Arc::default(),
+            turns: Arc::default(),
+            places: Arc::new(Semaphore::new(CHECKS_AT_ONCE)),
+        }
+    }
+}
+
+/// Why it is not known that a file holds its content.
+#[derive(Debug)]
+enum Unchecked {
+    /// As many others are being checked as may be.
+    Busy,
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Unchecked {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 #[derive(Default)]
@@ -346,15 +383,23 @@ impl CheckedFiles {
 
     /// Make sure that the file holds the content with this digest, reading it
     /// whole unless that is known, and return the length of the content.
-    async fn check(&self, opened: &Opened, digest: &str) -> io::Result<u64> {
+    async fn check(&self, opened: &Opened, digest: &str) -> Result<u64, Unchecked> {
         if let Some(size) = self.size_of(opened.id, digest) {
             return Ok(size);
         }
+        // From here on, so that those who wait for one file do not wait one after
+        // another. A place that is free is taken after that as well.
+        let until = tokio::time::Instant::now() + WAITS_FOR_CHECK;
         let turn = self.turn(opened.id);
         let _turn = turn.lock().await;
         if let Some(size) = self.size_of(opened.id, digest) {
             return Ok(size);
         }
+        let place = tokio::time::timeout_at(until, self.places.acquire()).await;
+        // Only a closed semaphore refuses, and nothing closes this one.
+        let Ok(Ok(_place)) = place else {
+            return Err(Unchecked::Busy);
+        };
         let mut hasher = Sha256::new();
         let mut size = 0;
         let mut content = opened.read(0, u64::MAX).await?;
@@ -365,11 +410,13 @@ impl CheckedFiles {
         }
         let verdict = matches(&hex::encode(hasher.finalize()), digest, &opened.file.what);
         self.note(opened.id, digest, verdict.is_ok().then_some(size));
-        verdict.map(|()| size)
+        verdict?;
+        Ok(size)
     }
 
     /// Answer a request for `file`. An error means that nothing was said yet: the
-    /// file is not there, cannot be read, or is not what its digest says.
+    /// file is not there, cannot be read, or is not what its digest says. While too
+    /// many others are being checked, the answer is a `503`.
     pub(crate) async fn send(
         &self,
         file: StoredFile,
@@ -424,7 +471,16 @@ impl CheckedFiles {
             // "There is nothing after that" ends a download as well: of a file cut
             // short on disk it would confirm a piece as the whole.
             if size.is_none_or(|size| part_of(range, size) != Part::Whole) {
-                let size = self.check(&opened, digest).await?;
+                let size = match self.check(&opened, digest).await {
+                    Ok(size) => size,
+                    Err(Unchecked::Failed(error)) => return Err(error),
+                    Err(Unchecked::Busy) => {
+                        let said = "the server is checking as many files as it can before it \
+                                    sends a part of them; try again shortly, or ask for the \
+                                    whole file";
+                        return Ok(AppError::Busy(said.to_string()).into_response());
+                    }
+                };
                 match part_of(range, size) {
                     Part::Whole => {}
                     Part::Outside => return Ok(outside(size)),
@@ -647,6 +703,12 @@ mod tests {
         }
     }
 
+    /// The file of that name and content, which is there already.
+    #[cfg(unix)]
+    fn file_again(dir: &tempfile::TempDir, name: &str) -> StoredFile {
+        stored(&dir.path().join(name), name.as_bytes())
+    }
+
     async fn opened(path: &std::path::Path, content: &[u8]) -> Opened {
         let handle = tokio::fs::File::open(path).await.unwrap();
         let id = FileId::of(&handle.metadata().await.unwrap());
@@ -686,6 +748,64 @@ mod tests {
         let second = opened(&path, b"content").await;
         assert_ne!(first.id, second.id, "a rewritten file is another one");
         assert!(checked.check(&second, &digest).await.is_err());
+    }
+
+    /// The clock of the test goes on by itself while everybody waits.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_files_are_checked_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            stored(&path, name.as_bytes())
+        };
+        let part = Asked {
+            head: false,
+            range: Some("bytes=1-2".to_string()),
+            if_range: None,
+        };
+        let whole = Asked::default();
+        let checked = CheckedFiles::default();
+        let warm = checked.send(file("warm"), &part, 5).await.unwrap();
+        assert_eq!(warm.status(), StatusCode::PARTIAL_CONTENT);
+
+        let taken = checked.places.clone();
+        let taken = taken.acquire_many_owned(CHECKS_AT_ONCE as u32).await;
+        let begun = tokio::time::Instant::now();
+        // Neither a file that was checked nor a whole one needs a place.
+        let warm = checked.send(file_again(&dir, "warm"), &part, 5).await;
+        assert_eq!(warm.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        let sent = checked.send(file("whole"), &whole, 5).await.unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        assert!(begun.elapsed() < WAITS_FOR_CHECK);
+
+        // Two that want the same file wait no longer than one.
+        let cold = file("cold");
+        let (one, other) = tokio::join!(
+            checked.send(file_again(&dir, "cold"), &part, 5),
+            checked.send(cold, &part, 5),
+        );
+        for refused in [one.unwrap(), other.unwrap()] {
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        }
+        let waited = begun.elapsed();
+        assert!(waited >= WAITS_FOR_CHECK && waited < WAITS_FOR_CHECK * 2);
+        let digest = digest_of(b"cold");
+        let id = FileId::of(&std::fs::metadata(dir.path().join("cold")).unwrap());
+        assert_eq!(checked.size_of(id, &digest), None);
+
+        // One that gives up leaves its turn, and a place that is free is enough.
+        let left = checked.send(file_again(&dir, "cold"), &part, 5);
+        assert!(tokio::time::timeout(WAITS_FOR_CHECK / 2, left)
+            .await
+            .is_err());
+        drop(taken);
+        let sent = checked.send(file_again(&dir, "cold"), &part, 5).await;
+        assert_eq!(sent.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(checked.size_of(id, &digest), Some(4));
+        assert_eq!(checked.places.available_permits(), CHECKS_AT_ONCE);
     }
 
     #[test]

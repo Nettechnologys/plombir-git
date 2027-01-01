@@ -321,7 +321,7 @@ const mutations = [
     ),
   },
   {
-    expected: 'GET /api/v1/repos/{owner}/{name}/issues/{number}/assets is still hidden from AttachmentPanel',
+    expected: 'the page of a pull request does not list what CommitStatuses loads by itself',
     apply: (fixture) => patch(
       fixture,
       'scripts/ui-inventory.mjs',

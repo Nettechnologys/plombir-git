@@ -58,6 +58,8 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use rg_core::platform::held_directory::HeldDirectory;
+use rg_core::repo::reading::is_still_its_own;
 use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, JobJoining, Joining};
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
@@ -1155,17 +1157,22 @@ async fn trigger_pipeline_sent_by_with_engine(
         let lookup_root = repo_root.clone();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            // The workflow is read on a blocking thread; the one database
-            // question loading an action asks — which repository of this
-            // instance is `owner/repo`, and may it be read — is answered by
-            // handing it back to the runtime this thread was spawned from.
-            let lookup = move |owner: &str, repo: &str| {
+            // The workflow is read on a blocking thread; the two database
+            // questions loading an action asks — which repository of this
+            // instance is `owner/repo`, and may it be read; and whether it is
+            // still in place — are answered by handing them back to the
+            // runtime this thread was spawned from.
+            let lookup = |owner: &str, repo: &str| {
                 runtime.block_on(instance_action_repository(
                     &lookup_db,
                     &lookup_root,
                     owner,
                     repo,
                 ))
+            };
+            let is_still_its_own = |held: &HeldDirectory, repo_id: i64| {
+                let asked = is_still_its_own(&lookup_db, &lookup_root, held, repo_id);
+                runtime.block_on(asked)
             };
             let loader = actions::RepositoryActionLoader {
                 policy: &policy,
@@ -1174,6 +1181,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                 commit_sha: &commit_sha,
                 repo_root: &repo_root,
                 lookup: &lookup,
+                is_still_its_own: &is_still_its_own,
             };
             read_ci_config_with_inputs(
                 &repo_path,
@@ -25928,6 +25936,56 @@ mod composite_action_tests {
         assert_eq!(of(found.directory.path()), tree);
     }
 
+    /// The repository of an action is renamed before its files are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_action_is_read_while_its_repository_is_renamed() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let fixture = fixture(CALLER).await;
+        let (db, root) = (fixture.db.clone(), fixture.temp.path().to_path_buf());
+        let found = instance_action_repository(&db, &root, "tools", "greet").await;
+        let found = found.unwrap().expect("the action is there");
+        let by_name = found.directory.held.as_ref().unwrap().is_by_name();
+
+        for (name, next) in [("greet", "gone"), ("secret", "greet")] {
+            let at = |name: &str| root.join(format!("tools/{name}.git"));
+            std::fs::rename(at(name), at(next)).unwrap();
+            let row = rg_core::repo::service::find_repo_by_owner_name(&db, "tools", name);
+            let mut row: rg_db::entities::repository::ActiveModel =
+                row.await.unwrap().unwrap().into();
+            row.name = Set(next.to_string());
+            row.update(&db).await.unwrap();
+        }
+
+        let runtime = tokio::runtime::Handle::current();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let uses = actions::ActionReference::parse("tools/greet@v1");
+            let loader = actions::RepositoryActionLoader {
+                policy: &actions::ActionsPolicy::default(),
+                workflow_repo: &root,
+                workflow_repo_id: 0,
+                commit_sha: "",
+                repo_root: &root,
+                lookup: &|_, _| Ok(Some(found.clone())),
+                is_still_its_own: &|held, repo_id| {
+                    runtime.block_on(is_still_its_own(&db, &root, held, repo_id))
+                },
+            };
+            actions::ActionLoader::load(&loader, &uses.unwrap().unwrap())
+        });
+        match loaded.await.unwrap() {
+            Ok(loaded) => assert!(!by_name, "{loaded:?}"),
+            Err(actions::ActionLoadError::Failed(error)) => {
+                assert!(
+                    by_name && error.is::<rg_core::error::TryAgain>(),
+                    "{error:#}"
+                );
+            }
+            Err(refused) => panic!("{refused:?}"),
+        }
+    }
+
     /// An action is deleted, or made private, while its directory is waited for. It is
     /// not there then, or as private as it is by now.
     #[tokio::test]
@@ -26029,6 +26087,66 @@ mod composite_action_tests {
         trigger(&pinned, upstream)
             .await
             .expect("a SHA the cache holds needs no upstream");
+    }
+
+    /// With an action the cache holds, one the policy does not allow and one the
+    /// upstream does not answer for.
+    #[tokio::test]
+    async fn an_upstream_is_named_without_its_user_part() {
+        const USER: &str = "bot:p;a)55w0rd";
+        let policy = |sources: &[&str], host: &str| {
+            let sources: Vec<String> = sources.iter().map(|source| source.to_string()).collect();
+            actions::ActionsPolicy::default()
+                .with_sources("ci.actions_sources", &sources)
+                .unwrap()
+                .with_upstream_url("ci.actions_upstream_url", &format!("https://{USER}@{host}"))
+                .unwrap()
+        };
+
+        let action = tempfile::tempdir().unwrap();
+        let held = action.path().join("greet.git");
+        let sha = bare_with(&held, &[("action.yml", GREET)]);
+        let fixture = fixture(&CALLER.replace("USES", &format!("acme/greet@{sha}"))).await;
+        let cache = fixture.temp.path().join(actions::ACTIONS_CACHE_DIR);
+        let cached = cache.join("forge.invalid/acme/greet.git");
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::rename(&held, &cached).unwrap();
+        let pipeline_id = trigger(&fixture, policy(&["upstream"], "forge.invalid"))
+            .await
+            .expect("the cache holds the action under the host alone");
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(
+            log.contains(&format!(
+                "is commit {sha} from https://forge.invalid/acme/greet"
+            )),
+            "{log}"
+        );
+        let steps = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+            .await
+            .unwrap();
+        assert!(!format!("{steps:?}").contains("55w0rd"), "{steps:?}");
+
+        // Nothing listens on port 1.
+        for (sources, host, said) in [
+            (&["instance"][..], "forge.invalid", "is not allowed"),
+            (&[][..], "forge.invalid", "and neither is"),
+            (&["upstream"][..], "127.0.0.1:1", "did not hand over"),
+        ] {
+            let other = self::fixture(&CALLER.replace("USES", "acme/greet@v1")).await;
+            let refused = format!(
+                "{:#}",
+                trigger(&other, policy(sources, host)).await.unwrap_err()
+            );
+            assert!(
+                refused.contains(said) && refused.contains(&format!("https://{host}")),
+                "{refused}"
+            );
+            assert!(
+                !refused.contains("55w0rd") && !refused.contains("bot:"),
+                "{refused}"
+            );
+        }
     }
 
     /// card_3bf4f00d77c9: composite action status functions (`success()`,
@@ -26254,6 +26372,59 @@ runs:
             has_line(&log, "nested-after outcome=failure conclusion=success"),
             "{log}"
         );
+    }
+
+    /// Called with `if: always()` alone, an action goes on after one of its steps
+    /// fails. A step that asks for the outcome of another step of the action does
+    /// not, and it runs after a step that succeeded though the job had failed
+    /// before the action.
+    #[tokio::test]
+    async fn a_step_of_an_action_called_with_always_may_ask_for_the_one_before_it() {
+        let action = "\
+runs:
+  using: composite
+  steps:
+    - id: ready
+      shell: sh
+      run: echo \"ready-ran\"
+    - id: broken
+      if: steps.ready.outcome == 'success'
+      shell: sh
+      run: |
+        echo \"broken-ran\"
+        exit 1
+    - shell: sh
+      run: echo \"unguarded-ran\"
+    - id: guarded
+      if: steps.broken.outcome == 'success'
+      shell: sh
+      run: echo \"guarded-should-not-run\"
+    - if: steps.guarded.outcome == 'success'
+      shell: sh
+      run: echo \"next-should-not-run\"
+";
+        let fixture = fixture_with(&[
+            (".github/actions/tidy/action.yml", action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - if: always()\n        uses: ./.github/actions/tidy\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        for (line, ran) in [
+            ("ready-ran", true),
+            ("broken-ran", true),
+            ("unguarded-ran", true),
+            ("guarded-should-not-run", false),
+            ("next-should-not-run", false),
+        ] {
+            assert_eq!(log.lines().any(|said| said == line), ran, "{line}: {log}");
+        }
     }
 
     /// card_3bf4f00d77c9: a JavaScript action with `pre` and
@@ -27598,6 +27769,7 @@ mod javascript_action_tests {
             commit_sha: &"0".repeat(40),
             repo_root: &repo_root,
             lookup: &lookup,
+            is_still_its_own: &|_, _| Ok(true),
         };
         // Fetching and packing block, as they do on the trigger's blocking
         // thread; a test may wait on them in place.

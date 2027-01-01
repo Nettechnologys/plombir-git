@@ -13,8 +13,8 @@ const COMMITS_PER_QUERY: usize = 1000;
 /// Record that `pusher_id` is about to leave `ref_name` of the repository at
 /// `new_sha`.
 ///
-/// `pusher_owner_id` is whose bot the pusher is: once the bot is deleted,
-/// nothing else says it.
+/// `pusher_owner_id` is whose bot the pusher is, or who added the deploy key: once
+/// either is deleted, nothing else says it.
 pub async fn record(
     db: &impl ConnectionTrait,
     repository_id: i64,

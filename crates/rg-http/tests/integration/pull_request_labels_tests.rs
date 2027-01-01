@@ -917,7 +917,7 @@ async fn mcp_create_pr_and_update_pr_manage_labels_and_openapi_deprecates_review
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
     use sea_orm::{ActiveModelTrait, QueryOrder, Set};
-    use sea_orm_migration::MigratorTrait;
+    use sea_orm_migration::{MigratorTrait, SchemaManager};
 
     // Single-connection SQLite pool: required when driving `Migrator::down`/`up`
     // directly so no second pooled connection holds a stale schema cache.
@@ -1067,11 +1067,20 @@ async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
     assert_eq!(linked_ids(pr1_id).await, vec![id_256]);
     assert_eq!(linked_ids(pr2_id).await, vec![id_255, id_256]);
 
-    // Roll migration 000075 down and back up on the standard SQLite schema.
-    rg_db::migrations::Migrator::down(&db, Some(1))
+    // Roll migration 000075 down and back up on the standard SQLite schema, with those
+    // that came after it.
+    let migrations = rg_db::migrations::Migrator::migrations();
+    let position = migrations
+        .iter()
+        .position(|migration| migration.name() == "m20261228_000075_pull_request_labels")
+        .expect("migration 000075 is on the list");
+    let steps = u32::try_from(migrations.len() - position).unwrap();
+    rg_db::migrations::Migrator::down(&db, Some(steps))
         .await
         .expect("down migration 000075");
-    rg_db::migrations::Migrator::up(&db, Some(1))
+    let has_table = SchemaManager::new(&db).has_table("pr_labels").await;
+    assert!(!has_table.unwrap(), "migration 000075 was not rolled back");
+    rg_db::migrations::Migrator::up(&db, Some(steps))
         .await
         .expect("up migration 000075");
 

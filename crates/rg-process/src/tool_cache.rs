@@ -736,14 +736,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), whole.join("out")).unwrap();
         std::os::unix::fs::symlink(outside.path(), main.path().join("node/21.0.0")).unwrap();
         let piped = install(&main, "node/22.0.0/x64").join("pipe");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &piped,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RWXU,
-            0,
-        )
-        .unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&piped).status();
+        assert!(made.expect("run mkfifo").success());
         drop(main);
 
         let feature = feature_after_main(root.path());

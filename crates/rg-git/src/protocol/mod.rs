@@ -8,6 +8,9 @@ pub mod upload_pack;
 pub mod v2;
 mod want_check;
 
+use std::future::Future;
+use std::path::Path;
+
 /// Maximum wire bytes retained while parsing one upload-pack negotiation.
 /// Pack data flows in the opposite direction; this bounds only client-supplied
 /// wants, haves, capabilities and command arguments.
@@ -20,6 +23,32 @@ pub const KEPT_IN_MEMORY_BYTES: usize = 64 * 1024;
 /// Independent entry-count backstop for SSH and direct library callers, where
 /// there is no HTTP request-body layer to enforce the byte ceiling above.
 pub const MAX_NEGOTIATION_ENTRIES: usize = 100_000;
+
+/// A repository that is served to a git client and may be renamed meanwhile.
+pub trait ServedRepository: Sync {
+    fn path(&self) -> &Path;
+
+    /// Whether the repository is still in place. If it is not, that is a
+    /// [`ClientRefusal`] where the client may ask again.
+    ///
+    /// To be asked once an answer is read, of a failure too, and before the client is told
+    /// any of it.
+    fn still_in_place(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+/// A repository whose directory is its own for as long as it is served: nobody renames it,
+/// or the caller sees to it that nobody can.
+pub struct KeptInPlace<P>(pub P);
+
+impl<P: AsRef<Path> + Sync> ServedRepository for KeptInPlace<P> {
+    fn path(&self) -> &Path {
+        self.0.as_ref()
+    }
+
+    async fn still_in_place(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 /// A request refused on the client's account: an object the advertisement did
 /// not offer, an argument the protocol forbids, more negotiation than the

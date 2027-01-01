@@ -264,6 +264,7 @@ pub async fn check_ref_push_allowed(
         db,
         repo_id,
         actor_id,
+        None,
         credential.deny_protected_writes,
         None,
         credential.agent_run_attempt_id,
@@ -311,6 +312,7 @@ pub async fn change_ref(
         db,
         repo_id,
         actor_id,
+        None,
         credential.deny_protected_writes,
         None,
         credential.agent_run_attempt_id,
@@ -373,7 +375,8 @@ async fn create_ref(
         change_ref(db, repo_path, repo_id, actor_id, refname, NULL_SHA, &commit).await
     };
     let repo_root = super::objects::root_of(repo_path)?;
-    super::objects::while_kept(repo_root, repo_id, create).await
+    let create = super::objects::while_kept(repo_root, repo_id, create);
+    super::service::while_in_place(db, repo_path, repo_id, create).await
 }
 
 /// Create `refs/heads/<branch>` at the commit `from` names.
@@ -461,15 +464,18 @@ async fn delete_named_ref(
             "'{refname}' is not a valid {kind} name"
         )));
     }
-    let current = run_ref_read(repo_path, "resolve ref deletion", {
-        let refname = refname.to_owned();
-        move |path| ref_value(path, &refname)?.ok_or_else(|| crate::error::not_found(kind))
-    })
-    .await?;
-    change_ref(
-        db, repo_path, repo_id, actor_id, refname, &current, NULL_SHA,
-    )
-    .await
+    let delete = async {
+        let current = run_ref_read(repo_path, "resolve ref deletion", {
+            let refname = refname.to_owned();
+            move |path| ref_value(path, &refname)?.ok_or_else(|| crate::error::not_found(kind))
+        })
+        .await?;
+        change_ref(
+            db, repo_path, repo_id, actor_id, refname, &current, NULL_SHA,
+        )
+        .await
+    };
+    super::service::while_in_place(db, repo_path, repo_id, delete).await
 }
 
 /// The head branch a merge just consumed, deleted — the "delete head branch
@@ -519,16 +525,17 @@ pub async fn delete_merged_head_branch(
     let path = repo_root.join(format!("{owner}/{}.git", head_repo.name));
     crate::auth::credential_context::refuse_protected_write(db, head_repo.id, &pr.head_branch)
         .await?;
-    let update = change_ref(
+    let refname = format!("refs/heads/{}", pr.head_branch);
+    let delete = change_ref(
         db,
         &path,
         head_repo.id,
         Some(actor_id),
-        &format!("refs/heads/{}", pr.head_branch),
+        &refname,
         merged_sha,
         NULL_SHA,
-    )
-    .await?;
+    );
+    let update = super::service::while_in_place(db, &path, head_repo.id, delete).await?;
     Ok((head_repo.id, update))
 }
 

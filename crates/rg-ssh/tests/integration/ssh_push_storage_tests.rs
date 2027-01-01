@@ -103,12 +103,18 @@ impl Names {
     }
 
     fn open(&self, service: &str) -> tokio::process::Child {
+        self.open_speaking("version=0", service)
+    }
+
+    fn open_speaking(&self, protocol: &str, service: &str) -> tokio::process::Child {
         let (host, port) = self.fixture.server.addr().rsplit_once(':').unwrap();
         let mut ssh = self.fixture.owner.ssh_command.split(' ');
         tokio::process::Command::new(ssh.next().unwrap())
             .args(ssh)
+            .args(["-o", "SendEnv=GIT_PROTOCOL"])
             .args(["-p", port, &format!("git@{host}")])
             .arg(format!("{service} '/owner/policy.git'"))
+            .env("GIT_PROTOCOL", protocol)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -474,8 +480,65 @@ async fn a_fetch_is_of_the_repository_it_was_let_in_to() {
         read.expect("the fetch is answered").unwrap();
         let sent = answer.windows(4).any(|it| it == b"PACK");
         let answer = String::from_utf8_lossy(&answer);
-        assert_eq!(sent, wants_its_own, "{answer}");
+        if HOLDS_DIRECTORIES {
+            assert_eq!(sent, wants_its_own, "{answer}");
+        } else {
+            assert!(!sent && answer.contains("being renamed"), "{answer}");
+        }
     }
+}
+
+/// A repository is renamed during a session of protocol v2 that lists its refs twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_lists_refs_while_a_repository_is_renamed() {
+    let names = names(300).await;
+    for name in ["policy", "other"] {
+        let made = git(
+            &names.bare(name),
+            &["branch", &format!("of-{name}"), "one"],
+            None,
+        );
+        assert!(made.success, "{}", made.output);
+    }
+    let mut client = names.open_speaking("version=2", "git-upload-pack");
+    let mut say = client.stdin.take().unwrap();
+    let mut heard = client.stdout.take().unwrap();
+    let offered = answer_of(&mut heard).await;
+    assert!(offered.contains("ls-refs"), "{offered}");
+
+    let ask = b"0014command=ls-refs\n00010000";
+    say.write_all(ask).await.unwrap();
+    let refs = answer_of(&mut heard).await;
+    assert!(
+        refs.contains("refs/heads/of-policy") && !refs.contains("of-other"),
+        "{refs}"
+    );
+
+    assert!(names.swap().await, "a session keeps the name");
+    say.write_all(ask).await.unwrap();
+    let refs = answer_of(&mut heard).await;
+    let expected = if HOLDS_DIRECTORIES {
+        refs.contains("refs/heads/of-policy")
+    } else {
+        refs.contains("being renamed") && refs.contains("try again")
+    };
+    assert!(expected && !refs.contains("of-other"), "{refs}");
+}
+
+/// Whether a directory can be held open here, and read wherever it is by then.
+const HOLDS_DIRECTORIES: bool = cfg!(target_os = "linux");
+
+/// What comes up to the end of an answer, or of the session.
+async fn answer_of(heard: &mut tokio::process::ChildStdout) -> String {
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"0000") {
+        let read = tokio::io::AsyncReadExt::read_buf(heard, &mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+        if read.expect("an answer comes").unwrap() == 0 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// Between the directory and the row of a rename there is nothing to read, and the

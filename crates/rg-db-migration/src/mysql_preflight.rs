@@ -84,9 +84,6 @@ async fn may_create_triggers(db: &DatabaseConnection) -> Result<bool> {
         // Unprepared: MySQL creates no trigger over the prepared protocol.
         db.execute_unprepared(&sql).await
     };
-    let drop = format!("DROP TABLE IF EXISTS {TRIED_ON}");
-    // Whatever the setting is now: an attempt that was cut off left it.
-    run(drop.clone()).await?;
     if !holds(
         db,
         "@@log_bin = 1 AND @@log_bin_trust_function_creators = 0",
@@ -95,6 +92,9 @@ async fn may_create_triggers(db: &DatabaseConnection) -> Result<bool> {
     {
         return Ok(true);
     }
+    let drop = format!("DROP TABLE IF EXISTS {TRIED_ON}");
+    // An attempt that was cut off left it.
+    run(drop.clone()).await?;
     // With a key: a server may have `sql_require_primary_key` on.
     run(format!("CREATE TABLE {TRIED_ON} (id INT PRIMARY KEY)")).await?;
     let tried = run(format!(

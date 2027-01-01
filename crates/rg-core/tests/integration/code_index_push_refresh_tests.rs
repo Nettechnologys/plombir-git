@@ -19,7 +19,7 @@ use std::{path::Path, sync::Arc};
 
 use rg_core::blob_storage::LocalBlobStorage;
 use rg_core::package_registry::oci::storage::OciStorage;
-use rg_core::search::code_indexer::CodeIndexer;
+use rg_core::search::code_indexer::{CodeIndexer, CodeSource};
 
 use crate::common::{accepted_push, git, run_post_push_hooks};
 
@@ -130,7 +130,7 @@ async fn a_push_to_the_default_branch_refreshes_an_existing_code_index() {
     // The one explicit act that creates a snapshot — everything after this is
     // what used to be frozen forever.
     let indexed = CodeIndexer::new(db.clone())
-        .index_repository(repo.id, &bare_path, "main")
+        .index_repository(repo.id, CodeSource::at(&bare_path), "main")
         .await
         .expect("build the initial index");
     assert_eq!(indexed, 1, "the seed commit has exactly one indexable file");
@@ -223,7 +223,7 @@ async fn a_push_that_changes_one_file_rewrites_only_that_row() {
     git(&["push", "-q", "origin", "main"], Some(path));
 
     CodeIndexer::new(db.clone())
-        .index_repository(repo.id, &bare_path, "main")
+        .index_repository(repo.id, CodeSource::at(&bare_path), "main")
         .await
         .expect("build the initial index");
     let before = stored_rows(&db, repo.id).await;
@@ -290,7 +290,7 @@ async fn deleting_a_repository_removes_its_code_index() {
 
     assert_eq!(
         indexer
-            .index_repository(repo.id, &bare_path, "main")
+            .index_repository(repo.id, CodeSource::at(&bare_path), "main")
             .await
             .expect("build the repository code index"),
         1,
@@ -392,7 +392,7 @@ async fn a_push_to_another_branch_leaves_the_code_index_alone() {
     let worktree = seed_worktree(&bare_path);
 
     CodeIndexer::new(db.clone())
-        .index_repository(repo.id, &bare_path, "main")
+        .index_repository(repo.id, CodeSource::at(&bare_path), "main")
         .await
         .expect("build the initial index");
 

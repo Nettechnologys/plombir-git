@@ -450,6 +450,60 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
     server.abort();
 }
 
+/// An open pull request with auto-merge on, which nothing has evaluated yet: from
+/// one branch into another, with `head_sha` for its head.
+async fn seed_waiting_auto_merge(
+    db: &rg_db::DatabaseConnection,
+    repo_id: i64,
+    user_id: i64,
+    number: i64,
+    (head, base): (&str, &str),
+    head_sha: &str,
+) -> rg_db::entities::pull_request::Model {
+    let now = chrono::Utc::now();
+    rg_db::ops::pull_request_ops::create(
+        db,
+        rg_db::entities::pull_request::ActiveModel {
+            id: NotSet,
+            repo_id: Set(repo_id),
+            number: Set(number),
+            title: Set(format!("{head} into {base}, automatically")),
+            body: Set(None),
+            state: Set("open".to_string()),
+            is_draft: Set(false),
+            auto_merge_enabled: Set(true),
+            auto_merge_strategy: Set(Some("merge".to_string())),
+            auto_merge_enabled_by_id: Set(Some(user_id)),
+            auto_merge_enabled_at: Set(Some(now)),
+            author_id: Set(user_id),
+            reviewer_id: Set(None),
+            head_branch: Set(head.to_string()),
+            base_branch: Set(base.to_string()),
+            head_sha: Set(Some(head_sha.to_string())),
+            merge_strategy: Set(None),
+            merge_commit_sha: Set(None),
+            base_sha: Set(None),
+            head_repo_id: Set(None),
+            head_is_external: Set(false),
+            ci_approved_sha: Set(None),
+            ci_approved_by: Set(None),
+            ci_approved_at: Set(None),
+            milestone_id: Set(None),
+            labels: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            closed_at: Set(None),
+            merged_at: Set(None),
+            original_author: NotSet,
+            original_author_id: NotSet,
+            original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
+        },
+    )
+    .await
+    .expect("seed the auto-merge PR")
+}
+
 /// The hooks run auto-merge; auto-merge merges; that merge moves a branch and
 /// owes the hooks again. This is the cycle the card asks to be proven finite:
 /// merging PR #1 into `main` must cascade into the auto-merge of `main` →
@@ -504,49 +558,9 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
     // and then there would be no cascade left to observe. Its head SHA is
     // whatever `main` currently points at — the hooks rewrite it to the merge
     // commit, which is what makes auto-merge pick it up.
-    let now = chrono::Utc::now();
     let main_sha = git(&["rev-parse", "refs/heads/main"], Some(&bare_path));
-    let waiting = rg_db::ops::pull_request_ops::create(
-        &db,
-        rg_db::entities::pull_request::ActiveModel {
-            id: NotSet,
-            repo_id: Set(repo_id),
-            number: Set(2),
-            title: Set("main into release, automatically".to_string()),
-            body: Set(None),
-            state: Set("open".to_string()),
-            is_draft: Set(false),
-            auto_merge_enabled: Set(true),
-            auto_merge_strategy: Set(Some("merge".to_string())),
-            auto_merge_enabled_by_id: Set(Some(user_id)),
-            auto_merge_enabled_at: Set(Some(now)),
-            author_id: Set(user_id),
-            reviewer_id: Set(None),
-            head_branch: Set("main".to_string()),
-            base_branch: Set("release".to_string()),
-            head_sha: Set(Some(main_sha)),
-            merge_strategy: Set(None),
-            merge_commit_sha: Set(None),
-            base_sha: Set(None),
-            head_repo_id: Set(None),
-            head_is_external: Set(false),
-            ci_approved_sha: Set(None),
-            ci_approved_by: Set(None),
-            ci_approved_at: Set(None),
-            milestone_id: Set(None),
-            labels: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            closed_at: Set(None),
-            merged_at: Set(None),
-            original_author: NotSet,
-            original_author_id: NotSet,
-            original_service: NotSet,
-            closing_issues: sea_orm::NotSet,
-        },
-    )
-    .await
-    .expect("seed the auto-merge PR");
+    let branches = ("main", "release");
+    let waiting = seed_waiting_auto_merge(&db, repo_id, user_id, 2, branches, &main_sha).await;
 
     let pull = format!("{base}/api/v1/repos/cascade/cascade-repo/pulls/1");
     let head = crate::common::head_of(&pull, &jwt).await;
@@ -606,6 +620,95 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
          raises, and the chain stops there — a repeat would mean the work list \
          re-ran a ref move"
     );
+
+    server.abort();
+}
+
+/// Ten merges, each of which allows the next one: more than one hook run makes. It
+/// leaves the last one unmade, and each of the others has its `push` pipeline. The
+/// next regular pass makes the last one, with its pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_of_merges_longer_than_the_limit_leaves_no_merge_without_its_hooks() {
+    let (db, dir) = setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let ci_engine = Arc::new(RecordingCiEngine::default());
+    let mut state = build_test_app_state(db.clone(), repo_root.clone());
+    state.ci_engine = ci_engine.clone();
+    let app = rg_http::create_router_for_test(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let _dir = dir;
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr).await;
+    let base = format!("http://{addr}");
+
+    let (jwt, user_id) = register_full(&base, "chain", "chain@example.com").await;
+    let repo_id = crate::common::create_repo(&base, &jwt, "chain-repo").await;
+    let bare_path = repo_root.join("chain/chain-repo.git");
+    let _worktree = seed_branches(&bare_path, None);
+    let client = reqwest::Client::new();
+    let opened = client
+        .post(format!("{base}/api/v1/repos/chain/chain-repo/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "title": "first", "head": "feature", "base": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), 201, "{}", opened.text().await.unwrap());
+    drain_delivery_tracker(&state.delivery_tracker).await;
+
+    let main_sha = git(&["rev-parse", "refs/heads/main"], Some(&bare_path));
+    let mut head = "main".to_string();
+    for number in 2..=10 {
+        let next = format!("step-{number}");
+        git(&["branch", &next, "main"], Some(&bare_path));
+        let branches = (head.as_str(), next.as_str());
+        seed_waiting_auto_merge(&db, repo_id, user_id, number, branches, &main_sha).await;
+        head = next;
+    }
+
+    let pull = format!("{base}/api/v1/repos/chain/chain-repo/pulls/1");
+    let seen = crate::common::head_of(&pull, &jwt).await;
+    let merged = client
+        .post(format!("{pull}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": seen }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merged.status(), 200, "{}", merged.text().await.unwrap());
+    drain_delivery_tracker(&state.delivery_tracker).await;
+
+    // The pull requests merged by now, each of which must have had its pipeline.
+    let merged_with_hooks = || async {
+        let ran = ci_engine.triggered.lock().unwrap().clone();
+        let mut merged = Vec::new();
+        for number in 1..=10 {
+            let pr = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, repo_id, number)
+                .await
+                .unwrap()
+                .unwrap();
+            if pr.state != "merged" {
+                continue;
+            }
+            let push = (
+                pr.merge_commit_sha.expect("the commit of a merge"),
+                format!("refs/heads/{}", pr.base_branch),
+                "push".to_string(),
+            );
+            assert!(ran.contains(&push), "no pipeline for {push:?} in {ran:?}");
+            merged.push(number);
+        }
+        merged
+    };
+    assert_eq!(merged_with_hooks().await, (1..=9).collect::<Vec<_>>());
+
+    state.run_auto_merges(&mut Default::default()).await;
+    drain_delivery_tracker(&state.delivery_tracker).await;
+    assert_eq!(merged_with_hooks().await, (1..=10).collect::<Vec<_>>());
 
     server.abort();
 }
@@ -881,6 +984,7 @@ async fn assert_broken_enqueue_event_is_best_effort(event_type: &str, auto_merge
     if auto_merge_enabled {
         rg_core::pull_request::enable_auto_merge(
             &db,
+            &repo_root,
             repo_id,
             1,
             rg_core::pull_request::MergeStrategy::Merge,
@@ -1039,6 +1143,7 @@ async fn assert_auto_merge_toggle_survives_broken_timeline(enable: bool) {
         let head = crate::common::head_of(&pull, &jwt).await;
         rg_core::pull_request::enable_auto_merge(
             &db,
+            &repo_root,
             repo_id,
             1,
             rg_core::pull_request::MergeStrategy::Merge,

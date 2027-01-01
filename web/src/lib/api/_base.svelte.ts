@@ -151,12 +151,15 @@ async function responseError(res: Response): Promise<ApiError> {
   // consumers need it to separate a real absence from a failed read.
   const detail = body?.error && typeof body.error === 'object' ? body.error : null;
   const message = detail?.message || body?.error || body?.message;
+  // The addresses npm reads answer `{ error: message, code }`, unless the browser
+  // says that it is one, which it does over HTTPS only.
+  const code = detail ? detail.code : typeof body?.error === 'string' ? body.code : null;
   const requestId = typeof detail?.request_id === 'string'
     ? detail.request_id : diagnosticHeader(res, 'x-request-id');
   return new ApiError(
     typeof message === 'string' && message ? message : fallbackResponseMessage(res, requestId),
     res.status,
-    typeof detail?.code === 'string' ? detail.code : null,
+    typeof code === 'string' ? code : null,
     requestId,
     typeof detail?.reason === 'string' ? detail.reason : null,
   );

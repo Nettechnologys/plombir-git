@@ -38,8 +38,10 @@ create)
     done
     echo "$id" ;;
 start)
-    echo $$ > "$state/client"
     : > "$state/running"
+    # The container of a job of steps is started without anybody attached.
+    [ "$2" = --attach ] || exit 0
+    echo $$ > "$state/client"
     exec sleep 60 ;;
 ps)
     [ -f "$state/name" ] || exit 0
@@ -52,7 +54,7 @@ ps)
 rm)
     [ -f "$state/name" ] || exit 0
     if [ -f "$state/stuck" ]; then
-        : > "$state/refused"
+        echo "$*" >> "$state/refused"
         echo "removal is already in progress" >&2
         exit 1
     fi
@@ -95,16 +97,27 @@ impl Host {
     }
 
     fn with_timeout(image: Option<&str>, timeout: u64) -> Self {
-        Self::of_a_server(image, timeout, Some(1))
+        Self::of_a_server(image, timeout, Some(1), None)
+    }
+
+    /// Whose job is one step that ends at once, in a container.
+    fn of_a_step() -> Self {
+        let steps = serde_json::json!([{ "name": "Short", "run": "true" }]);
+        Self::of_a_server(Some("alpine:3.20"), 600, Some(1), Some(steps))
     }
 
     /// Whose server is of v0.4.6: it counts no attempts and does not read which
     /// jobs a runner names, so a runner that stops gives back all it has there.
     fn of_an_old_server(image: Option<&str>) -> Self {
-        Self::of_a_server(image, 600, None)
+        Self::of_a_server(image, 600, None, None)
     }
 
-    fn of_a_server(image: Option<&str>, timeout: u64, attempt: Option<i64>) -> Self {
+    fn of_a_server(
+        image: Option<&str>,
+        timeout: u64,
+        attempt: Option<i64>,
+        steps: Option<serde_json::Value>,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().unwrap();
@@ -126,6 +139,7 @@ impl Host {
             "cache_paths": null,
             "artifact_name": null,
             "artifact_paths": null,
+            "steps": steps,
             "timeout": timeout
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -446,6 +460,30 @@ fn a_canceled_job_has_ended_once_its_container_is_gone() {
 fn a_job_out_of_time_has_ended_once_its_container_is_gone() {
     let host = Host::with_timeout(Some("alpine:3.20"), 3);
     the_end_is_told_once_the_container_is_gone(&host, || {});
+}
+
+#[test]
+fn a_job_of_steps_has_ended_once_its_container_is_gone() {
+    let host = Host::of_a_step();
+    let state = host.root.path().join("docker-state");
+    std::fs::write(state.join("stuck"), "").unwrap();
+    let _runner = host.start_runner();
+    // Where the steps run it is asked once, and then twenty times more.
+    host.wait_until("a removal by the runner itself", || {
+        std::fs::read_to_string(state.join("refused"))
+            .is_ok_and(|refused| refused.lines().count() > 21)
+    });
+    assert_eq!(*host.finished.lock().unwrap(), Vec::<Vec<String>>::new());
+    std::fs::remove_file(state.join("stuck")).unwrap();
+
+    host.wait_until("the end of the job", || {
+        !host.finished.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        host.finished.lock().unwrap()[0],
+        Vec::<String>::new(),
+        "the runner said that the job has ended while this was at work"
+    );
 }
 
 /// Nor does a runner say it that is told to stop meanwhile. The next one here

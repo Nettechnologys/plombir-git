@@ -420,7 +420,7 @@ mod tests {
                 2,
                 &[
                     "create_dir_all",
-                    "create_dir",
+                    "directory_name::create",
                     "into",
                     "set_bare_repo_head_to_branch",
                     "auto_init_repo",

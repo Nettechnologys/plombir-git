@@ -906,10 +906,12 @@ const repoBoards = privileged(
     );
     await context.waitForEnabled('.kanban-column:nth-child(2) .card button[title="Delete"]');
     await context.clickWithin('.card', 'Browser board card one updated', 'button', '×');
+    await context.click('.confirm-modal-accept');
     await waitForBoardCardAbsent(context, browserBoard.id, 'Browser board card one updated');
     await context.waitForTextAbsent('.kanban-column', 'Browser board card one updated');
     await context.waitForEnabled('.card button[title="Delete"]');
     await context.click('.kanban-column:nth-child(2) .col-header button[title="Delete"]');
+    await context.click('.confirm-modal-accept');
     await waitForBoardColumnAbsent(context, browserBoard.id, browserTargetColumnId);
     await context.waitForTextAbsent('.kanban-board', 'In Progress');
     await context.waitForEnabled('.card button[title="Delete"]');
@@ -1446,6 +1448,7 @@ const repoRetention = privileged(
     await context.fill('#log-days', '90');
     await context.clickByText('form button', 'Save policy');
     await context.clickByText('form button', 'Clean expired storage now');
+    await context.click('.confirm-modal-accept');
   },
   (context) => requestSequence(context, [
     [settingsApi(context, '/actions/retention')],

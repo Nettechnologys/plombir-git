@@ -14,7 +14,8 @@ import IssuePage from '../../routes/[owner]/[repo]/issues/[number]/+page.svelte'
 import PullRequestPage from '../../routes/[owner]/[repo]/pulls/[number]/+page.svelte';
 import { setTestPage } from '../test/app';
 import { attachments, issues, pulls, repos, resetTestClient, reviews } from '../test/client';
-import { change, click, element, renderComponent, settle, type RenderedComponent } from '../test/render';
+import AttachmentPanelRouteHarness from '../test/AttachmentPanelRouteHarness.svelte';
+import { answerConfirm, change, click, element, renderComponent, settle, type RenderedComponent } from '../test/render';
 
 const at = '2026-10-01T10:00:00Z';
 const COMMENTS = 42;
@@ -72,6 +73,73 @@ afterEach(async () => {
 	document.body.innerHTML = '';
 });
 
+describe('the panel of an issue', () => {
+	const open = (number: number) => setTestPage(`/alice/demo/issues/${number}`, { owner: 'alice', repo: 'demo', number: String(number) });
+	const files = () => filesOf('.attachment-panel');
+
+	function later<T>() {
+		let resolve!: (value: T) => void;
+		return { promise: new Promise<T>((done) => (resolve = done)), resolve: (value: T) => resolve(value) };
+	}
+
+	beforeEach(() => open(5));
+
+	it('shows no file of the issue it showed before', async () => {
+		const late = later<unknown>();
+		attachments.list.mockReturnValueOnce(late.promise);
+		rendered = await renderComponent(AttachmentPanelRouteHarness);
+		attachments.list.mockResolvedValue([file(6)]);
+		open(6);
+		await settle();
+		late.resolve([file(5)]);
+		await settle();
+		expect(files()).toEqual(['file-6.txt']);
+	});
+
+	it('puts a file into no other issue than the one it was uploaded to', async () => {
+		const uploaded = later<unknown>();
+		attachments.upload.mockReturnValueOnce(uploaded.promise);
+		rendered = await renderComponent(AttachmentPanelRouteHarness);
+		await choose('.attachment-panel', 'new.txt');
+		attachments.list.mockResolvedValue([file(6)]);
+		open(6);
+		await settle();
+		uploaded.resolve(file(7, 'new.txt'));
+		await settle();
+		expect(files()).toEqual(['file-6.txt']);
+	});
+
+	it('reads its files again when an upload overtook the read', async () => {
+		const read = later<unknown>();
+		attachments.list.mockReturnValueOnce(read.promise);
+		rendered = await renderComponent(AttachmentPanelRouteHarness);
+		attachments.list.mockResolvedValue([file(5), file(7, 'new.txt')]);
+		attachments.upload.mockResolvedValue(file(7, 'new.txt'));
+		await choose('.attachment-panel', 'new.txt');
+		read.resolve([file(5)]);
+		await settle();
+		expect(files()).toEqual(['file-5.txt', 'new.txt']);
+	});
+
+	it('asks before a file is deleted, and deletes nothing once it shows another issue', async () => {
+		attachments.list.mockResolvedValue([file(5)]);
+		attachments.remove.mockResolvedValue(undefined);
+		rendered = await renderComponent(AttachmentPanelRouteHarness);
+		const remove = () => click(element(rendered!.container, '.attachment-panel li button'));
+		await remove();
+		expect(await answerConfirm(false)).toContain('file-5.txt');
+		await remove();
+		open(6);
+		await settle();
+		await answerConfirm();
+		expect(attachments.remove).not.toHaveBeenCalled();
+		await remove();
+		await answerConfirm();
+		expect(attachments.remove).toHaveBeenCalledWith('alice', 'demo', 'issues', 6, 5);
+		expect(rendered.container.querySelectorAll('.attachment-panel li')).toHaveLength(0);
+	});
+});
+
 describe('the files of the comments of an issue', () => {
 	beforeEach(() => {
 		setTestPage('/alice/demo/issues/5', { owner: 'alice', repo: 'demo', number: '5' });
@@ -101,6 +169,7 @@ describe('the files of the comments of an issue', () => {
 
 		attachments.remove.mockResolvedValue(undefined);
 		await click(element(rendered.container, '#comment-2 .attachment-panel li button'));
+		await answerConfirm();
 		expect(filesOf('#comment-2')).toEqual(['new.txt']);
 		expect(issues.comments).toHaveBeenCalledTimes(1);
 	});
@@ -113,6 +182,7 @@ describe('the files of the comments of an issue', () => {
 		attachments.remove.mockReturnValue(new Promise((resolve) => (removed = resolve)));
 		await choose('#comment-2', 'new.txt');
 		await click(element(rendered.container, '#comment-2 .attachment-panel li button'));
+		await answerConfirm();
 		uploaded(file(7, 'new.txt'));
 		removed(undefined);
 		await settle();
@@ -123,6 +193,7 @@ describe('the files of the comments of an issue', () => {
 		rendered = await renderComponent(IssuePage);
 		attachments.remove.mockRejectedValue(new Error('refused'));
 		await click(element(rendered.container, '#comment-2 .attachment-panel li button'));
+		await answerConfirm();
 		expect(filesOf('#comment-2')).toEqual(['file-1002.txt']);
 		expect(element(rendered.container, '#comment-2').textContent).toContain('refused');
 	});

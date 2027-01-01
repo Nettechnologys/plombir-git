@@ -223,6 +223,7 @@ pub async fn complete_password_reset(
                 .await
                 .context("db: invalidate password reset tokens")?;
             super::email_confirmation_ops::invalidate_email_changes(&transaction, user_id).await?;
+            super::notification_delivery_ops::forget_known_browsers(&transaction, user_id).await?;
 
             user::Entity::find()
                 .filter(user::Column::Id.eq(user_id))

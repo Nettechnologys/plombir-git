@@ -93,6 +93,16 @@ pub fn title(event: Event, locale: Locale) -> &'static str {
             "Отключена двухфакторная аутентификация",
             "双重验证已停用",
         ),
+        Event::AccountLocked => (
+            "Account temporarily locked",
+            "Аккаунт временно заблокирован",
+            "账户已暂时锁定",
+        ),
+        Event::BackupCodeUsed => (
+            "Recovery code used",
+            "Использован резервный код",
+            "恢复代码已使用",
+        ),
         Event::BackupCodesRegenerated => (
             "Recovery codes replaced",
             "Перевыпущены резервные коды",
@@ -221,6 +231,18 @@ fn field_label(field: &str, locale: Locale) -> String {
             "Telegram disabled",
             "Telegram отключён",
             "Telegram 已停用",
+        ),
+        "deploy_key_read_only" => translated(
+            locale,
+            "Read-only key",
+            "Ключ только для чтения",
+            "只读密钥",
+        ),
+        "deploy_key_push" => translated(
+            locale,
+            "Key with push access",
+            "Ключ с правом push",
+            "具有推送权限的密钥",
         ),
         "locale" => translated(locale, "Language", "Язык", "语言"),
         "enabled" => translated(locale, "Agent enabled", "Агент включён", "代理启用状态"),
@@ -585,6 +607,25 @@ pub fn render(
                     "由于等待发送的通知过多，另有 {count} 条安全通知未发送。请检查你的账户、组织和仓库的近期更改。"
                 ),
             }
+        ));
+    }
+    if event == Event::AccountLocked {
+        detail.push_str(translated(
+            locale,
+            "Sign-in attempts may continue. Lockout notices are limited to one every 24 hours.\n",
+            "Попытки входа могут продолжаться. Уведомления о блокировке приходят не чаще раза в 24 часа.\n",
+            "登录尝试可能仍在继续。每 24 小时最多发送一次锁定通知。\n",
+        ));
+    }
+    if let Some(count) = metadata.remaining_codes {
+        detail.push_str(&format!(
+            "{}: {count}\n",
+            translated(
+                locale,
+                "Recovery codes remaining",
+                "Осталось резервных кодов",
+                "剩余恢复代码"
+            )
         ));
     }
     let method = metadata.method.as_deref().map(|value| {

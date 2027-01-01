@@ -86,6 +86,44 @@ pub(crate) fn repository_with_server_private_refs(dir: &std::path::Path) -> std:
     repo_path
 }
 
+/// The working tree of a CI job: `name` in `dir`, at `commit` of the bare repository
+/// `repo_path`. Returns the file that is its `HEAD`.
+pub(crate) fn working_tree(
+    repo_path: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+    commit: &str,
+) -> std::path::PathBuf {
+    let path = dir.join(name);
+    crate::cli_gateway::global_gateway()
+        .as_ref()
+        .expect("git gateway")
+        .run(
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &path.to_string_lossy(),
+                commit,
+            ],
+            Some(repo_path),
+        )
+        .expect("run git worktree add")
+        .ensure_success()
+        .expect("git worktree add");
+    let head = repo_path.join("worktrees").join(name).join("HEAD");
+    assert!(head.is_file(), "git registered the working tree elsewhere");
+    head
+}
+
+/// [`working_tree`] of `main` as it is when `git worktree add` has just begun: git
+/// writes a `HEAD` of zeros first.
+pub(crate) fn starting_working_tree(repo_path: &std::path::Path, dir: &std::path::Path) {
+    let head = working_tree(repo_path, dir, "starting", "refs/heads/main");
+    std::fs::write(head, format!("{}\n", "0".repeat(40))).expect("write HEAD");
+}
+
 /// Every server-private ref name `text` mentions.
 pub(crate) fn server_private_refs_in(text: &str) -> Vec<&'static str> {
     [

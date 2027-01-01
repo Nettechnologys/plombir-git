@@ -83,29 +83,32 @@ pub async fn current_change_requesters(
 }
 
 /// Each reviewer's latest verdict — an approval or a request for changes; a
-/// plain comment is neither.
+/// plain comment is neither, and is not read: a pull request can have thousands.
+///
+/// A verdict an import brought is history from another platform: given
+/// there, on a commit nobody verified here, and stored under the account
+/// that ran the import (card_04088376105b). It neither approves nor
+/// blocks. Counted, an imported approval on a pull request with no
+/// recorded head — every GitLab merge request imported before its head
+/// was kept — authorized a merge as the importer, and would authorize
+/// it as whoever the review is later re-attributed to.
 async fn latest_verdicts(
     db: &DatabaseConnection,
     pr_id: i64,
 ) -> Result<std::collections::HashMap<i64, PrReview>> {
-    let reviews = list_by_pr(db, pr_id).await?;
-    let mut latest = std::collections::HashMap::new();
-    for review in reviews {
-        // A verdict an import brought is history from another platform: given
-        // there, on a commit nobody verified here, and stored under the account
-        // that ran the import (card_04088376105b). It neither approves nor
-        // blocks. Counted, an imported approval on a pull request with no
-        // recorded head — every GitLab merge request imported before its head
-        // was kept — authorized a merge as the importer, and would authorize
-        // it as whoever the review is later re-attributed to.
-        if review.original_service.is_some() {
-            continue;
-        }
-        if matches!(review.action.as_str(), "approve" | "request_changes") {
-            latest.insert(review.reviewer_id, review);
-        }
-    }
-    Ok(latest)
+    let verdicts = ReviewEntity::find()
+        .filter(pr_review::Column::PrId.eq(pr_id))
+        .filter(pr_review::Column::Action.is_in(["approve", "request_changes"]))
+        .filter(pr_review::Column::OriginalService.is_null())
+        .order_by_asc(pr_review::Column::CreatedAt)
+        .order_by_asc(pr_review::Column::Id)
+        .all(db)
+        .await
+        .context("db: list the verdicts on a PR")?;
+    Ok(verdicts
+        .into_iter()
+        .map(|review| (review.reviewer_id, review))
+        .collect())
 }
 
 /// The accounts of `ids` that can still act.

@@ -57,7 +57,7 @@ fn is_bad_tree_ish(stderr: &str) -> bool {
         (status = 200, description = "Archive binary stream", content_type = "application/zip"),
         (status = 400, description = "Unsupported archive format, or invalid ref/SHA"),
         (status = 404, description = "Repository not found"),
-        (status = 413, description = "The commit has more files and directories than an archive is made of; clone the repository instead"),
+        (status = 413, description = "The commit has more files and directories than an archive is made of, or a path that is too long for a zip; clone the repository instead"),
         (status = 500, description = "The archive could not be produced"),
         (status = 503, description = "`SERVER_BUSY`: the server, or this client, runs as many git operations as it may; retry after `Retry-After` seconds"),
     ),
@@ -148,6 +148,10 @@ pub async fn download_archive(
         let repo_path = directory.path().to_path_buf();
         let name = sha.clone();
         let scratch = rg_core::staging::StagingArea::ArchiveRefs.path_in(&state.repo_root);
+        let longest_name = match format_flag {
+            "zip" => crate::archive_lfs::LONGEST_ZIP_NAME,
+            _ => usize::MAX,
+        };
         let resolved = tokio::task::spawn_blocking(move || {
             let repo = rg_git::repository::open(&repo_path)
                 .map_err(|error| crate::error::repository_storage_open_error(&repo_path, error))?;
@@ -156,7 +160,7 @@ pub async fn download_archive(
             // and a few bytes any amount of text (card_74f1177fd892).
             // Where git fills files in it may list the refs at the commit, and is
             // not to name those the server keeps for itself (card_efd3f9accb8f).
-            let refs = match rg_git::tree_walk::judge_archive(&repo, id.detach())? {
+            let refs = match rg_git::tree_walk::judge_archive(&repo, id.detach(), longest_name)? {
                 ArchiveVerdict::AsCommitted => None,
                 ArchiveVerdict::FilledIn => Some(ClientRefs::of(&repo, &scratch)?),
                 ArchiveVerdict::Refused(refusal) => return Ok(Err(refusal)),

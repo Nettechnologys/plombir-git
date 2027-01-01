@@ -8,7 +8,7 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::{add_column_if_absent, has_this_column};
+use super::resumable::{add_column_if_absent, drop_column_if_present, has_this_column};
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -32,22 +32,8 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(Issues::Table)
-                    .drop_column(Issues::ClosedByPullId)
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .alter_table(
-                Table::alter()
-                    .table(PullRequests::Table)
-                    .drop_column(PullRequests::ClosingIssues)
-                    .to_owned(),
-            )
-            .await
+        drop_column_if_present(manager, Issues::Table, Issues::ClosedByPullId).await?;
+        drop_column_if_present(manager, PullRequests::Table, PullRequests::ClosingIssues).await
     }
 }
 

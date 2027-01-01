@@ -20,7 +20,8 @@ pub struct Model {
     pub new_sha: String,
     /// `None` for a push no account made, as with a deploy key.
     pub pusher_id: Option<i64>,
-    /// Whose bot the pusher was at that moment; `None` for a person.
+    /// Whose bot the pusher was at that moment, or who had added the deploy key;
+    /// `None` for a person, and for a key whose account was gone.
     pub pusher_owner_id: Option<i64>,
     /// The attempt of an agent run whose token pushed, when one did.
     pub agent_run_attempt_id: Option<i64>,

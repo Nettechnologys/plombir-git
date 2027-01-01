@@ -62,16 +62,51 @@ pub(crate) async fn resolve(db: &DatabaseConnection, pr: &pull_request::Model) -
     Ok(Source::Available(Box::new(repository)))
 }
 
+/// The directory of a fork that is being read.
+pub(super) struct OpenFork {
+    repo_id: i64,
+    directory: HeldDirectory,
+}
+
+impl OpenFork {
+    pub(super) fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn is_by_name(&self) -> bool {
+        self.directory.is_by_name()
+    }
+
+    /// Ask to try again when the fork was moved while it was read
+    /// ([`is_still_its_own`](crate::repo::reading::is_still_its_own)).
+    pub(super) async fn still_in_place(
+        &self,
+        db: &DatabaseConnection,
+        repo_root: &Path,
+    ) -> Result<()> {
+        let (directory, id) = (&self.directory, self.repo_id);
+        if crate::repo::reading::is_still_its_own(db, repo_root, directory, id).await? {
+            return Ok(());
+        }
+        Err(crate::error::try_again(
+            "the head repository was renamed, transferred or deleted while it was read; \
+             try again",
+        ))
+    }
+}
+
 /// Open the directory of `fork`, which the caller has found readable. Everything of a
 /// fork is read through what is open here, until the last of it is read: its name can be
-/// another repository's by then, and a private one's.
+/// another repository's by then, and a private one's. Then the caller asks whether it is
+/// [`still_in_place`](OpenFork::still_in_place).
 pub(super) async fn open(
     db: &DatabaseConnection,
     repo_root: &Path,
     fork: &repository::Model,
-) -> Result<HeldDirectory> {
+) -> Result<OpenFork> {
     let held = crate::repo::reading::hold_directory_of_for_request(db, repo_root, fork.id).await;
-    held.map_err(|error| {
+    let directory = held.map_err(|error| {
         // It was there a moment ago. Whoever asks again is told what a pull request
         // without its fork is.
         if error.is::<crate::error::NotFound>() {
@@ -79,6 +114,10 @@ pub(super) async fn open(
         } else {
             error
         }
+    })?;
+    Ok(OpenFork {
+        repo_id: fork.id,
+        directory,
     })
 }
 

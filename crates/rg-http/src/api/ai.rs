@@ -15,6 +15,7 @@ use utoipa::ToSchema;
 use crate::api::repo_access::{RepoRead, RepoWrite};
 use crate::error::AppError;
 use crate::AppState;
+use rg_core::search::code_indexer::{CodeIndexer, CodeSource};
 
 // ── Response types ───────────────────────────────────
 
@@ -393,7 +394,7 @@ pub async fn ai_search_code(
         }
     }
 
-    let indexer = rg_core::search::code_indexer::CodeIndexer::new(state.db.clone());
+    let indexer = CodeIndexer::new(state.db.clone());
 
     // Check if repo is indexed.
     //
@@ -475,6 +476,7 @@ pub struct IndexResponse {
         (status = 404, description = "Repository not found"),
         (status = 409, description = "HEAD points at a branch that does not exist while other branches do"),
         (status = 500, description = "Indexing error"),
+        (status = 503, description = "The repository is being renamed or moved; try again"),
     ),
     tag = "ai",
 )]
@@ -487,6 +489,12 @@ pub async fn ai_index_repository(
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
         return AppError::from(e).into_response();
     }
+    let directory =
+        rg_core::repo::reading::hold_directory_of_for_request(&state.db, &state.repo_root, repo.id);
+    let directory = match directory.await {
+        Ok(directory) => directory,
+        Err(error) => return AppError::from(error).into_response(),
+    };
 
     // A repository nobody has pushed to yet has an unborn HEAD, and the indexer
     // resolves the default branch before it walks anything — so handing it an
@@ -499,7 +507,7 @@ pub async fn ai_index_repository(
     // is a history to index and no branch name to reach it by. Reporting zero
     // indexed files there would quietly leave the repository unsearchable.
     let emptiness = match classify_index_repo_emptiness_with(
-        &repo_path,
+        directory.path(),
         crate::api::repo_content::classify_repo_emptiness,
     )
     .await
@@ -507,6 +515,12 @@ pub async fn ai_index_repository(
         Ok(emptiness) => emptiness,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let (db, root) = (&state.db, &state.repo_root);
+    match rg_core::repo::reading::is_still_its_own(db, root, &directory, repo.id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::from(rg_core::repo::reading::is_moving()).into_response(),
+        Err(error) => return AppError::from(error).into_response(),
+    }
     match emptiness {
         crate::api::repo_content::RepoEmptiness::Empty => {
             return (StatusCode::OK, Json(IndexResponse { indexed_files: 0 })).into_response();
@@ -518,10 +532,13 @@ pub async fn ai_index_repository(
         crate::api::repo_content::RepoEmptiness::NotEmpty => {}
     }
 
-    let indexer = rg_core::search::code_indexer::CodeIndexer::new(state.db.clone())
-        .with_write_pool(state.db_write.clone());
+    let indexer = CodeIndexer::new(state.db.clone()).with_write_pool(state.db_write.clone());
     match indexer
-        .index_repository(repo.id, &repo_path, &repo.default_branch)
+        .index_repository(
+            repo.id,
+            CodeSource::of_repository(&state.repo_root, &directory),
+            &repo.default_branch,
+        )
         .await
     {
         Ok(count) => (

@@ -39,7 +39,9 @@
 //   6. the root Dockerfile builds on the Rust image of the version
 //      `rust-toolchain.toml` names. Dependabot bumps the image alone, and then
 //      every image build downloads a second compiler and needs the network for it
-//      (card_d7ce7958f733).
+//      (card_d7ce7958f733);
+//   7. the workflow builds the image for a pull request that changes any file the
+//      root Dockerfile copies into it.
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -57,6 +59,7 @@ const PROXY_SCRIPT = 'scripts/check-reverse-proxy-examples.sh';
 const LIVE_IMPORT_SCRIPT = 'scripts/gitea-import-live.sh';
 const ROOT_DOCKERFILE = 'Dockerfile';
 const TOOLCHAIN_FILE = 'rust-toolchain.toml';
+const IMAGE_WORKFLOW = '.github/workflows/regression.yml';
 
 // The stages the pin file must declare, and why each is there. A new pin is a
 // new entry here, so the reader that consumes it is named in review.
@@ -254,6 +257,27 @@ if (toolchain !== null && rootDockerfile !== null) {
         `${ROOT_DOCKERFILE}:${line} builds on Rust ${version}, ${TOOLCHAIN_FILE} names ${channel} — `
           + 'move both in one commit, or the build downloads the second compiler every time',
       );
+    }
+  }
+}
+
+// ── 7. What the image is built from is what its build is run for ──
+if (parser && rootDockerfile !== null) {
+  const imageWorkflow = parseYamlFile(parser, join(root, IMAGE_WORKFLOW));
+  const filter = Object.values(imageWorkflow.document?.jobs ?? {})
+    .flatMap((job) => job?.steps ?? [])
+    .map((step) => /grep -qE '(\^\(Dockerfile\|[^']+\))'/.exec(step?.run ?? '')?.[1])
+    .find((found) => found !== undefined);
+  const copied = rootDockerfile
+    .split('\n')
+    .map((line) => /^\s*COPY\s+(.+)$/i.exec(line)?.[1].split(/\s+/) ?? [])
+    .filter((words) => !words.some((word) => word.startsWith('--from=')))
+    .flatMap((words) => words.filter((word) => !word.startsWith('--')).slice(0, -1));
+  if (filter === undefined) failures.push(`${IMAGE_WORKFLOW} has no filter of the image's inputs this check can read`);
+  if (copied.length === 0) failures.push(`${ROOT_DOCKERFILE} has no \`COPY\` this check can read`);
+  for (const source of filter === undefined ? [] : copied) {
+    if (!new RegExp(filter).test(source)) {
+      failures.push(`${ROOT_DOCKERFILE} copies \`${source}\`, and ${IMAGE_WORKFLOW} builds no image when that changes — add it to the filter`);
     }
   }
 }

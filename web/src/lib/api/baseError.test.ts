@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { isGone } from './error';
 import { ApiError, downloadApiFile, request, requestBytes, getToken, setToken, setIdentityConflictHandler } from './_base.svelte';
+import { packages } from './packages';
 
 const fetchMock = vi.fn();
 
@@ -76,6 +78,19 @@ describe('API response errors', () => {
 		expect(JSON.stringify(error)).not.toContain('private-');
 		expect(getToken()).toBe('private-session');
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['the envelope', { error: { code: 'NOT_FOUND', message: 'package not found' } }, 'NOT_FOUND'],
+		['the words for npm', { error: 'package not found', code: 'NOT_FOUND' }, 'NOT_FOUND'],
+		['a plain error', { error: 'package not found' }, null],
+	])('reads the code of %s', async (_name, body, code) => {
+		fetchMock.mockResolvedValue(new Response(JSON.stringify(body), {
+			status: 404, headers: { 'content-type': 'application/json' },
+		}));
+		const error = await packages.get('a', 'b', 'npm', 'c').catch((cause: unknown) => cause);
+		expect(error).toMatchObject({ status: 404, message: 'package not found', code });
+		expect(isGone(error)).toBe(code !== null);
 	});
 
 	it('keeps a header request id when an API refusal omits it', async () => {

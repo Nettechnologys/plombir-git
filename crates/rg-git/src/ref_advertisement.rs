@@ -63,8 +63,14 @@ pub const SERVER_PRIVATE_NAMESPACES: &[&str] = &[
     "refs/plombir/",
 ];
 
-/// Before `--all` on a command line of git: every ref but those in
-/// [`SERVER_PRIVATE_NAMESPACES`].
+/// Every ref, on the command line of a git that walks a repository of this server.
+///
+/// By itself `--all` means the `HEAD` of every linked working tree as well. A job of
+/// CI starts with a `git worktree add`, and for a moment that `HEAD` names no commit:
+/// git then refuses to walk at all.
+pub(crate) const EVERY_REF: [&str; 2] = ["--single-worktree", "--all"];
+
+/// Before [`EVERY_REF`]: every ref but those in [`SERVER_PRIVATE_NAMESPACES`].
 pub(crate) const EXCEPT_SERVER_PRIVATE: [&str; SERVER_PRIVATE_NAMESPACES.len()] = [
     "--exclude=refs/forks/*",
     "--exclude=refs/merge-queue/*",
@@ -147,7 +153,7 @@ pub fn commit_visible_to_clients(repo_path: &Path, commit: &str) -> Result<bool>
 fn reachable_from_advertised_refs(repo_path: &Path, commit: &str) -> Result<bool> {
     let mut args = vec!["rev-list", "-n1", commit, "--not"];
     args.extend(EXCEPT_SERVER_PRIVATE);
-    args.push("--all");
+    args.extend(EVERY_REF);
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?

@@ -1794,7 +1794,14 @@
       "cleanup": "立即清理过期存储",
       "saved": "保留策略已保存。新上传的内容将使用更新后的保留时间，日志则立即生效。",
       "cleaned": "已删除 {artifacts} 个产物、{caches} 个缓存条目和 {logs} 个任务的日志。",
-      "cleanup_failures": "{count} 项无法安全删除。"
+      "cleanup_failures": "{count} 项无法安全删除。",
+      "cleanup_title": "清理过期存储",
+      "cleanup_confirm": "所有超过已保存保留时间的内容会立即删除，且无法恢复。表单中未保存的更改不生效。",
+      "cleanup_what": "将从此仓库删除：",
+      "cleanup_artifacts": "过期的产物",
+      "cleanup_caches": "长时间未被访问的缓存",
+      "cleanup_logs": "很久以前结束的任务的日志（日志永久保留时除外）",
+      "cleanup_accept": "删除过期数据"
     },
     "label_color_swatch": "颜色 {color}",
     "confirm_delete_title": "确认删除",
@@ -2135,7 +2142,11 @@
     "page_title": "看板",
     "move_card_up": "上移卡片",
     "move_card_down": "下移卡片",
-    "identity_mismatch": "看板响应与请求的看板不一致"
+    "identity_mismatch": "看板响应与请求的看板不一致",
+    "deleteColumn": "删除列",
+    "confirmDeleteColumn": "删除列“{name}”？其中的 {count} 张卡片也会被删除，关联的问题会保留。",
+    "deleteCard": "删除卡片",
+    "confirmDeleteCard": "删除卡片“{name}”？关联的问题会保留。"
   },
   "packages": {
     "oci_images": "容器镜像",
@@ -2190,7 +2201,9 @@
     "hint": "允许的文件类型，单文件最大 100 MiB",
     "upload": "上传文件",
     "uploading": "上传中…",
-    "delete": "删除"
+    "delete": "删除",
+    "delete_title": "删除附件",
+    "confirm_delete": "删除文件“{name}”？删除后无法恢复。"
   },
   "time_tracking": {
     "title": "时间跟踪",
@@ -2741,6 +2754,8 @@
       "mfa_enabled": "双重验证已启用",
       "mfa_replaced": "第二验证因素已更换",
       "mfa_disabled": "双重验证已停用",
+      "account_locked": "账户已暂时锁定",
+      "backup_code_used": "恢复代码已使用",
       "backup_codes_regenerated": "恢复代码已重新生成",
       "password_changed": "密码已更改",
       "password_reset": "密码已重置",

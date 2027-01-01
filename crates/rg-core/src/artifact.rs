@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use rg_db::ops::artifact_ops::Publication;
+use rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB;
 use uuid::Uuid;
 
 use crate::blob_storage::{BlobKey, BlobStorage};
@@ -27,6 +29,23 @@ impl std::fmt::Display for JobNotRunning {
 }
 
 impl std::error::Error for JobNotRunning {}
+
+/// Returned by [`publish_from_file_for_running_job`] when the job has
+/// [`MAX_ARTIFACTS_PER_JOB`] artifacts already. Its blob is dealt with as for
+/// [`JobNotRunning`].
+#[derive(Debug)]
+pub struct TooManyArtifacts;
+
+impl std::fmt::Display for TooManyArtifacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "job has reached the limit of {MAX_ARTIFACTS_PER_JOB} artifacts"
+        )
+    }
+}
+
+impl std::error::Error for TooManyArtifacts {}
 
 /// Publish a staged artifact file and create the row that owns its blob.
 ///
@@ -64,7 +83,8 @@ pub async fn publish_from_file(
 /// Same as [`publish_from_file`], but atomically verifies under an exclusive
 /// `pipeline_jobs` row lock that `job_id` is still running at `expected_attempt`
 /// in the same transaction as the artifact insert. On mismatch, rolls back and
-/// removes the just-written blob, returning [`JobNotRunning`].
+/// removes the just-written blob, returning [`JobNotRunning`]. A job that has all
+/// the artifacts it may have gets [`TooManyArtifacts`] the same way.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_from_file_for_running_job(
     db: &rg_db::DatabaseConnection,
@@ -135,6 +155,7 @@ async fn publish_from_file_inner(
                 size,
                 sha256,
                 expires_at,
+                MAX_ARTIFACTS_PER_JOB as u64,
             )
             .await
         } else {
@@ -148,11 +169,11 @@ async fn publish_from_file_inner(
                 expires_at,
             )
             .await
-            .map(Some)
+            .map(Publication::Created)
         };
 
         match inserted {
-            Ok(Some(artifact)) => {
+            Ok(Publication::Created(artifact)) => {
                 if let Err(error) =
                     crate::deletion_recovery::mark_committed(storage, &publication_id).await
                 {
@@ -168,7 +189,7 @@ async fn publish_from_file_inner(
                 crate::deletion_recovery::close(storage, &publication_id).await;
                 Ok(artifact)
             }
-            Ok(None) => {
+            Ok(Publication::NotRunning) => {
                 cleanup_uncommitted_artifact(
                     storage,
                     &key,
@@ -177,6 +198,11 @@ async fn publish_from_file_inner(
                 )
                 .await;
                 Err(JobNotRunning.into())
+            }
+            Ok(Publication::TooMany) => {
+                cleanup_uncommitted_artifact(storage, &key, &publication_id, "too many artifacts")
+                    .await;
+                Err(TooManyArtifacts.into())
             }
             Err(error) => {
                 if !crate::deletion_recovery::left_for_recovery(

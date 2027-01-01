@@ -160,7 +160,8 @@ pub async fn create_pr(
                 .ok_or_else(|| {
                     crate::error::forbidden("the agent run this token was issued for is gone")
                 })?;
-            if run.result_pull_request_id.is_some() {
+            // A round of review works on the one it was started for.
+            if run.result_pull_request_id.or(run.pull_request_id).is_some() {
                 return Err(crate::error::conflict(
                     "this agent run already has its pull request",
                 ));
@@ -212,6 +213,9 @@ pub async fn create_pr(
         ))
     })
     .await;
+    if let Some(fork) = &fork {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (head_sha, base_sha) = read?;
     let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
@@ -231,7 +235,15 @@ pub async fn create_pr(
     let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
         match fork {
             Some(fork) => {
-                super::held_commits::bring_from_fork(&target_path, fork, &head_branch, None).await
+                super::held_commits::bring_from_fork(
+                    db,
+                    repo_root,
+                    &target_path,
+                    fork,
+                    &head_branch,
+                    None,
+                )
+                .await
             }
             None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }
@@ -1726,6 +1738,8 @@ pub async fn compute_diff(
         Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
         None => None,
     };
+    let fork = fork.map(std::sync::Arc::new);
+    let read_from = fork.clone();
     let diff = crate::blocking::change_repository("diffing a pull request", move || {
         if !base_repo_path.exists() {
             bail!("repository path does not exist: {:?}", base_repo_path);
@@ -1798,6 +1812,9 @@ pub async fn compute_diff(
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
     };
+    if let Some(fork) = read_from {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (diff, key) = read?;
     if let Some(key) = key {
         pr_diff_cache()
@@ -2355,6 +2372,8 @@ pub async fn compare_branches(
         Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
         None => None,
     };
+    let fork = fork.map(std::sync::Arc::new);
+    let read_from = fork.clone();
     let comparison = crate::blocking::change_repository("comparing branches", move || {
         // The name of a fork is for the key alone.
         let head_from = fork.as_ref().map_or(&*head_path, |fork| fork.path());
@@ -2435,6 +2454,9 @@ pub async fn compare_branches(
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
     };
+    if let Some(fork) = read_from {
+        fork.still_in_place(db, repo_root).await?;
+    }
     let (comparison, key) = read?;
     if let Some(key) = key {
         comparison_cache()
@@ -5574,9 +5596,10 @@ pub(super) fn check_same_head(
 }
 
 /// Merge the pull request once its rules allow it. `seen_head` is the commit
-/// `actor_id` looked at ([`check_same_head`]).
+/// `actor_id` looked at ([`check_same_head`]). It leaves the merge queue for that.
 pub async fn enable_auto_merge(
     db: &DatabaseConnection,
+    repo_root: &std::path::Path,
     repo_id: i64,
     number: i64,
     strategy: MergeStrategy,
@@ -5584,7 +5607,7 @@ pub async fn enable_auto_merge(
     seen_head: Option<&str>,
 ) -> Result<PullRequest> {
     let pr = get_pr(db, repo_id, number).await?;
-    let updated = rg_db::contention::retry_transaction(
+    let (updated, left_queue) = rg_db::contention::retry_transaction(
         "handoff PR from merge queue to auto-merge",
         || async {
             let transaction = db
@@ -5655,10 +5678,15 @@ pub async fn enable_auto_merge(
                 .commit()
                 .await
                 .context("db: commit merge-queue to auto-merge handoff")?;
-            Ok(updated)
+            Ok((updated, canceled))
         },
     )
     .await?;
+    if let Some(entry) = left_queue {
+        let details = serde_json::json!({});
+        super::merge_queue::after_cancel(db, repo_root, &updated, &entry, Some(actor_id), details)
+            .await;
+    }
     if let Err(error) = rg_db::ops::pr_event_ops::record(
         db,
         updated.repo_id,
@@ -6069,6 +6097,7 @@ pub async fn try_auto_merge(
             actor_id,
             strategy,
             pr.head_sha.as_deref(),
+            None,
             Some(&pr),
             storage_limits,
             &lock,
@@ -6329,6 +6358,7 @@ pub async fn merge_pr(
         strategy,
         expected_head_sha,
         None,
+        None,
         delivery_tracker,
         storage_limits,
         &lock,
@@ -6338,6 +6368,9 @@ pub async fn merge_pr(
 
 /// [`merge_pr`] for whoever holds `lock`, the one of this merge, already: the
 /// merge queue for as long as it has the entry, an auto-merge for its attempts.
+///
+/// `expected_base_sha` is the tip of the base branch the merge was checked on. On any
+/// other one it is not made ([`lost_the_base`]).
 ///
 /// `auto_merge` is the row an auto-merge was read from. One that is called off
 /// before the merge is claimed does not take place.
@@ -6350,6 +6383,7 @@ pub(super) async fn merge_pr_holding(
     actor_id: i64,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
@@ -6363,6 +6397,7 @@ pub(super) async fn merge_pr_holding(
         Actor::Away(actor_id),
         strategy,
         expected_head_sha,
+        expected_base_sha,
         auto_merge,
         None,
         storage_limits,
@@ -6383,6 +6418,7 @@ async fn merge_in_place(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
@@ -6398,6 +6434,7 @@ async fn merge_in_place(
         merger,
         strategy,
         expected_head_sha,
+        expected_base_sha,
         auto_merge,
         delivery_tracker,
         storage_limits,
@@ -6417,6 +6454,7 @@ async fn merge_under_lock(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
@@ -6499,6 +6537,7 @@ async fn merge_under_lock(
         merger,
         strategy,
         pinned_head.as_deref(),
+        expected_base_sha,
         delivery_tracker,
         storage_limits,
     );
@@ -6948,6 +6987,7 @@ async fn merge_claimed_pr(
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    expected_base_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<MergeResult> {
@@ -6966,6 +7006,7 @@ async fn merge_claimed_pr(
         .await
         .context("load the LFS locks other people hold")?;
     let identity = merge_identity(db, &pr, merger.id()).await?;
+    let expected_base_sha = expected_base_sha.map(str::to_owned);
 
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
@@ -7070,6 +7111,7 @@ async fn merge_claimed_pr(
                 &repo_path_for_git,
                 &pr_for_git,
                 &head_sha,
+                expected_base_sha.as_deref(),
                 strategy,
                 &identity,
                 &marks,
@@ -7099,7 +7141,15 @@ async fn merge_claimed_pr(
     let merged = {
         let (pr, marks) = (pr.clone(), marks.clone());
         crate::blocking::change_repository("merging a pull request", move || {
-            merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity, &marks)
+            merge_and_hold(
+                &repo_path,
+                &pr,
+                &head_sha,
+                expected_base_sha.as_deref(),
+                strategy,
+                &identity,
+                &marks,
+            )
         })
         .await?
     };
@@ -7131,16 +7181,23 @@ async fn refuse_locked_paths(
 
 /// [`merge_head_rev`], with the commits the merge is shown from on refs that
 /// keep them before the base branch moves.
+///
+/// Each strategy reads the tip it merges onto by itself, and moves the branch from that
+/// one alone. So that tip is what `expected_base` is compared with.
 fn merge_and_hold(
     repo_path: &std::path::Path,
     pr: &PullRequest,
     head_rev: &str,
+    expected_base: Option<&str>,
     strategy: MergeStrategy,
     identity: &MergeIdentity,
     marks: &MergeMarks,
 ) -> Result<LandedMerge> {
     let held = std::cell::OnceCell::new();
     let hold = |base: &str, merge: &str| -> Result<()> {
+        if expected_base.is_some_and(|expected| expected != base) {
+            return Err(base_moved(BASE_MOVED));
+        }
         super::held_commits::hold_merge(repo_path, pr.id, base, head_rev, merge)?;
         held.get_or_init(|| base.to_string());
         Ok(())

@@ -828,6 +828,13 @@ expect(
     )),
   `attachment downloads must remain explicit response-link evidence, got ${JSON.stringify(responseLinks)}`,
 );
+// The commit statuses of a pull request are read by a component no control of which
+// reads them again, so only what a mounted component loads by itself lists them.
+expect(
+  inventory.pages.find((page) => page.route === '/[owner]/[repo]/pulls/[number]')
+    ?.passive.some((call) => call.symbol === 'repos.listCommitStatuses') === true,
+  'the page of a pull request does not list what CommitStatuses loads by itself',
+);
 for (const [pageRoute, forbidden] of [
   ['/[owner]/[repo]/issues/[number]', '/pulls/'],
   ['/[owner]/[repo]/pulls/[number]', '/issues/'],

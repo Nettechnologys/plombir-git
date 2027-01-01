@@ -69,7 +69,7 @@ pub(crate) async fn migrated_memory_database() -> sea_orm::DatabaseConnection {
 
 /// The repositories `app` and `other` of `alice`, each with a directory that says whose
 /// it is, in a database with one connection.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) struct TwoRepositories {
     pub(crate) db: sea_orm::DatabaseConnection,
     pub(crate) root: tempfile::TempDir,
@@ -77,7 +77,7 @@ pub(crate) struct TwoRepositories {
     pub(crate) other: rg_db::entities::repository::Model,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl TwoRepositories {
     pub(crate) async fn new() -> Self {
         use sea_orm::Set;
@@ -142,13 +142,13 @@ impl TwoRepositories {
 }
 
 /// A file of a repository, which whoever opens it has to wait for.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) struct AwaitedFile {
     name: &'static str,
     content: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl AwaitedFile {
     pub(crate) fn head(bare: &std::path::Path) -> Self {
         let content = std::fs::read(bare.join("HEAD")).unwrap();
@@ -158,6 +158,7 @@ impl AwaitedFile {
 
     /// The `packed-refs` of a repository that has none. The git that serves a fetch opens
     /// `HEAD` while it still looks for the repository, and this once it is in there.
+    #[cfg(target_os = "linux")]
     pub(crate) fn packed_refs(bare: &std::path::Path) -> Self {
         Self::made(bare, "packed-refs", Vec::new())
     }

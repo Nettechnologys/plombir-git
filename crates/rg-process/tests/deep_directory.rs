@@ -5,11 +5,11 @@
 
 use std::path::Path;
 
-use rustix::fs::{fchmod, mkdirat, openat, Mode, OFlags};
+use rustix::fs::{fchmod, mkdirat, openat, Mode, OFlags, RawMode};
 
 /// `depth` directories in one another with a file in each, closed where `mode`
 /// says so.
-fn make(root: &Path, depth: usize, mode: impl Fn(usize) -> Option<u32>) {
+fn make(root: &Path, depth: usize, mode: impl Fn(usize) -> Option<RawMode>) {
     std::fs::create_dir(root).unwrap();
     let mut here = std::fs::File::open(root).unwrap();
     for level in 1..=depth {
@@ -41,16 +41,18 @@ fn a_tree_of_any_depth_is_deleted() {
     let kept = temp.path().join("kept");
     std::fs::write(&kept, "kept").unwrap();
 
-    let few = |level: usize| match level {
-        1 => Some(0o555_u32),
-        200 => Some(0),
-        270 => Some(0o111),
-        _ => None,
+    let few = |level: usize| -> Option<RawMode> {
+        match level {
+            1 => Some(0o555),
+            200 => Some(0),
+            270 => Some(0o111),
+            _ => None,
+        }
     };
-    let every = |level: usize| Some([0_u32, 0o555, 0o111, 0o300][level % 4]);
+    let every = |level: usize| -> Option<RawMode> { Some([0, 0o555, 0o111, 0o300][level % 4]) };
     let deep = temp.path().join("deep");
     for (depth, mode) in [
-        (270, &few as &dyn Fn(usize) -> Option<u32>),
+        (270, &few as &dyn Fn(usize) -> Option<RawMode>),
         (20_000, &|_| None),
         (20_000, &every),
     ] {

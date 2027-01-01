@@ -1794,7 +1794,14 @@
       "cleanup": "Clean expired storage now",
       "saved": "Retention policy saved. New uploads use the updated lifetime; for logs it holds at once.",
       "cleaned": "Deleted {artifacts} artifact(s), {caches} cache entry(s) and the logs of {logs} job(s).",
-      "cleanup_failures": "{count} item(s) could not be safely removed."
+      "cleanup_failures": "{count} item(s) could not be safely removed.",
+      "cleanup_title": "Clean expired storage",
+      "cleanup_confirm": "Everything past its saved lifetime is deleted now and cannot be brought back. Changes of this form that are not saved do not count.",
+      "cleanup_what": "This deletes, of this repository:",
+      "cleanup_artifacts": "expired artifacts",
+      "cleanup_caches": "caches that nothing has used for too long",
+      "cleanup_logs": "the logs of jobs that ended too long ago, unless logs are kept for good",
+      "cleanup_accept": "Delete expired data"
     },
     "label_color_swatch": "Color {color}",
     "confirm_delete_title": "Confirm Delete",
@@ -2135,7 +2142,11 @@
     "page_title": "Board",
     "move_card_up": "Move card up",
     "move_card_down": "Move card down",
-    "identity_mismatch": "Board response identity mismatch"
+    "identity_mismatch": "Board response identity mismatch",
+    "deleteColumn": "Delete column",
+    "confirmDeleteColumn": "Delete the column “{name}”? Cards in it that go too: {count}. Linked issues stay.",
+    "deleteCard": "Delete card",
+    "confirmDeleteCard": "Delete the card “{name}”? A linked issue stays."
   },
   "packages": {
     "oci_images": "Container images",
@@ -2190,7 +2201,9 @@
     "hint": "Allowed files up to 100 MiB",
     "upload": "Upload file",
     "uploading": "Uploading…",
-    "delete": "Delete"
+    "delete": "Delete",
+    "delete_title": "Delete attachment",
+    "confirm_delete": "Delete the file “{name}”? It cannot be brought back."
   },
   "time_tracking": {
     "title": "Time Tracking",
@@ -2741,6 +2754,8 @@
       "mfa_enabled": "Two-factor authentication enabled",
       "mfa_replaced": "Second factor replaced",
       "mfa_disabled": "Two-factor authentication disabled",
+      "account_locked": "Account temporarily locked",
+      "backup_code_used": "Recovery code used",
       "backup_codes_regenerated": "Recovery codes replaced",
       "password_changed": "Password changed",
       "password_reset": "Password reset",

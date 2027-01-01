@@ -67,6 +67,28 @@ const MAX_EXPANDED_STEPS: usize = 1000;
 /// The largest `action.yml` read, the same ceiling a workflow file has.
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+/// Where the authority of `url` stands in it.
+fn authority(url: &str) -> std::ops::Range<usize> {
+    let start = url.find("://").map_or(0, |at| at + "://".len());
+    let end = url[start..].find('/').map_or(url.len(), |at| start + at);
+    start..end
+}
+
+/// `url` without the user part of its authority, and that part if it has one.
+fn without_user(url: &str) -> (String, Option<&str>) {
+    let authority = authority(url);
+    match url[authority.clone()].rfind('@') {
+        Some(at) => {
+            let at = authority.start + at;
+            (
+                format!("{}{}", &url[..authority.start], &url[at + 1..]),
+                Some(&url[authority.start..at]),
+            )
+        }
+        None => (url.to_string(), None),
+    }
+}
+
 /// Where `uses: owner/repo@ref` may be loaded from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionSource {
@@ -150,8 +172,9 @@ impl ActionsPolicy {
                 .any(|ch| ch.is_whitespace() || ch.is_control())
         {
             return Err(format!(
-                "{setting} = {value:?} is not an upstream forge: write an https:// URL such as \
-                 \"{DEFAULT_ACTIONS_UPSTREAM_URL}\", or a file:// directory of mirrors"
+                "{setting} = {:?} is not an upstream forge: write an https:// URL such as \
+                 \"{DEFAULT_ACTIONS_UPSTREAM_URL}\", or a file:// directory of mirrors",
+                without_user(value).0
             ));
         }
         self.upstream_url = trimmed.to_string();
@@ -174,8 +197,39 @@ impl ActionsPolicy {
         self.sources.contains(&source)
     }
 
+    /// As the operator wrote it: what git is given, and no text for people.
     pub fn upstream_url(&self) -> &str {
         &self.upstream_url
+    }
+
+    /// The upstream forge without its user part.
+    fn shown_upstream(&self) -> String {
+        without_user(&self.upstream_url).0
+    }
+
+    /// `text`, which may quote git, with the upstream forge as
+    /// [`Self::shown_upstream`] has it.
+    ///
+    /// The user part is looked for as it was written and as git reads it: the
+    /// general mask ends an address at signs that this one may hold.
+    fn shown(&self, text: &str) -> String {
+        let mut shown = text.to_string();
+        if let (bare, Some(written)) = without_user(&self.upstream_url) {
+            let host = &bare[authority(&bare)];
+            let read = rg_core::net::strip_url_credentials(&self.upstream_url);
+            let name = read.username.unwrap_or_default();
+            let read = match read.password {
+                Some(password) => format!("{name}:{password}"),
+                None => name.clone(),
+            };
+            let written_name = written.split(':').next().unwrap_or(written);
+            for user in [written, read.as_str(), written_name, name.as_str()] {
+                if !user.is_empty() {
+                    shown = shown.replace(&format!("{user}@{host}"), host);
+                }
+            }
+        }
+        rg_core::net::mask_url_credentials(&shown)
     }
 
     pub fn require_full_sha(&self) -> bool {
@@ -319,7 +373,7 @@ pub(crate) struct LoadedAction {
     /// The commit the reference resolved to.
     pub sha: String,
     /// Where it came from, for the job log: `this repository`, `this
-    /// instance`, or the upstream URL.
+    /// instance`, or the upstream URL without its user part.
     pub origin: String,
     /// The `action.yml` text.
     pub manifest: String,
@@ -2568,6 +2622,11 @@ pub(crate) struct InstanceRepository {
 pub(crate) type InstanceLookup<'a> =
     dyn Fn(&str, &str) -> anyhow::Result<Option<InstanceRepository>> + Send + Sync + 'a;
 
+/// Whether the directory of that repository is still in place
+/// ([`rg_core::repo::reading::is_still_its_own`]).
+pub(crate) type StillItsOwn<'a> =
+    dyn Fn(&HeldDirectory, i64) -> anyhow::Result<bool> + Send + Sync + 'a;
+
 /// Loads actions for one trigger of one workflow repository.
 pub(crate) struct RepositoryActionLoader<'a> {
     pub policy: &'a ActionsPolicy,
@@ -2580,6 +2639,7 @@ pub(crate) struct RepositoryActionLoader<'a> {
     /// it in [`ACTIONS_CACHE_DIR`].
     pub repo_root: &'a Path,
     pub lookup: &'a InstanceLookup<'a>,
+    pub is_still_its_own: &'a StillItsOwn<'a>,
 }
 
 /// The directory under the repository root that holds the upstream cache.
@@ -2804,26 +2864,33 @@ impl ActionLoader for RepositoryActionLoader<'_> {
                 }
                 let instance = (self.lookup)(owner, repo)?;
                 if let Some(instance) = instance {
-                    return self.load_from_instance(owner, repo, path, git_ref, &instance);
+                    let loaded = self.load_from_instance(owner, repo, path, git_ref, &instance);
+                    // Asked of a refusal as well.
+                    if let Some(held) = &instance.directory.held {
+                        if !(self.is_still_its_own)(held, instance.id)? {
+                            return Err(rg_core::repo::reading::is_moving().into());
+                        }
+                    }
+                    return loaded;
                 }
                 if !self.policy.allows(ActionSource::Upstream) {
                     let mut reason = format!(
                         "no repository {owner}/{repo} on this instance, and source \"upstream\" \
                          ({}) is not allowed (ci.actions_sources = {})",
-                        self.policy.upstream_url(),
+                        self.policy.shown_upstream(),
                         self.policy.allowed_names()
                     );
                     if !self.policy.allows(ActionSource::Instance) {
                         reason = format!(
                             "source \"upstream\" ({}) is not allowed, and neither is \
                              \"instance\" (ci.actions_sources = {})",
-                            self.policy.upstream_url(),
+                            self.policy.shown_upstream(),
                             self.policy.allowed_names()
                         );
                     }
                     return Err(ActionLoadError::Refused(reason));
                 }
-                self.load_from_upstream(owner, repo, path, git_ref)
+                self.load_shown_from_upstream(owner, repo, path, git_ref)
             }
         }
     }
@@ -2887,6 +2954,32 @@ impl RepositoryActionLoader<'_> {
         })
     }
 
+    /// [`Self::load_from_upstream`], whose errors quote git and name what it
+    /// was asked for: they are told with [`ActionsPolicy::shown`].
+    fn load_shown_from_upstream(
+        &self,
+        owner: &str,
+        repo: &str,
+        path: &str,
+        git_ref: &str,
+    ) -> Result<LoadedAction, ActionLoadError> {
+        self.load_from_upstream(owner, repo, path, git_ref)
+            .map_err(|error| match error {
+                ActionLoadError::Refused(reason) => {
+                    ActionLoadError::Refused(self.policy.shown(&reason))
+                }
+                ActionLoadError::Failed(error) => {
+                    let said = format!("{error:#}");
+                    let shown = self.policy.shown(&said);
+                    ActionLoadError::Failed(if shown == said {
+                        error
+                    } else {
+                        anyhow::anyhow!(shown)
+                    })
+                }
+            })
+    }
+
     fn load_from_upstream(
         &self,
         owner: &str,
@@ -2894,10 +2987,11 @@ impl RepositoryActionLoader<'_> {
         path: &str,
         git_ref: &str,
     ) -> Result<LoadedAction, ActionLoadError> {
+        let shown_upstream = self.policy.shown_upstream();
         let url = format!("{}/{owner}/{repo}", self.policy.upstream_url());
         let cache_root = self.repo_root.join(ACTIONS_CACHE_DIR);
         let cached = cache_root
-            .join(cache_host(self.policy.upstream_url()))
+            .join(cache_host(&shown_upstream))
             .join(owner.to_ascii_lowercase())
             .join(format!("{}.git", repo.to_ascii_lowercase()));
         let _guard = UPSTREAM_CACHE_LOCK
@@ -2968,8 +3062,7 @@ impl RepositoryActionLoader<'_> {
                     .unwrap_or("no reason given")
                     .to_string();
                 return Err(ActionLoadError::Refused(format!(
-                    "the upstream {url} did not hand over `{git_ref}`: {}",
-                    rg_core::net::mask_url_credentials(&said)
+                    "the upstream {url} did not hand over `{git_ref}`: {said}"
                 )));
             }
             let head = rg_git::invocation::local(git)
@@ -3001,7 +3094,7 @@ impl RepositoryActionLoader<'_> {
         evict(&cache_root, &cached, self.policy.cache_max_mb());
         Ok(LoadedAction {
             sha,
-            origin: url,
+            origin: format!("{shown_upstream}/{owner}/{repo}"),
             manifest,
             source: Some(ActionDirectory {
                 named: cached,
@@ -4399,6 +4492,50 @@ jobs:
                 .unwrap()
                 .upstream_url(),
             "https://gitea.example"
+        );
+    }
+
+    /// However the user part is spelled, and whatever signs it holds.
+    #[test]
+    fn an_upstream_is_shown_without_its_user_part() {
+        const WRITTEN: &str = "https://bo't:s;e,c)r%40t@forge.example:8443/actions";
+        let policy = ActionsPolicy::default()
+            .with_upstream_url("ci.actions_upstream_url", WRITTEN)
+            .unwrap();
+        assert_eq!(policy.upstream_url(), WRITTEN);
+        assert_eq!(
+            policy.shown_upstream(),
+            "https://forge.example:8443/actions"
+        );
+        for user in ["bo't:s;e,c)r%40t", "bo't:s;e,c)r@t", "bo't"] {
+            for path in ["", "/", "/actions/acme/greet", "/actions/acme/greet.git/"] {
+                assert_eq!(
+                    policy.shown(&format!(
+                        "unable to access 'https://{user}@forge.example:8443{path}': no answer"
+                    )),
+                    format!("unable to access 'https://forge.example:8443{path}': no answer")
+                );
+            }
+        }
+        // Another address in the same text keeps the general mask.
+        assert_eq!(
+            policy.shown("sent on to https://bob:pw@other.example/x"),
+            "sent on to https://***@other.example/x"
+        );
+
+        let plain = ActionsPolicy::default()
+            .with_upstream_url("ci.actions_upstream_url", "https://forge.example/a@b")
+            .unwrap();
+        assert_eq!(plain.shown_upstream(), "https://forge.example/a@b");
+        let refused = ActionsPolicy::default()
+            .with_upstream_url(
+                "ci.actions_upstream_url",
+                "http://bot:s;ecret@forge.example",
+            )
+            .unwrap_err();
+        assert!(
+            refused.contains("http://forge.example") && !refused.contains("ecret"),
+            "{refused}"
         );
     }
 

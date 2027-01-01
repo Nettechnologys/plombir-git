@@ -39,15 +39,26 @@ pub async fn create_artifact(
     Ok(created)
 }
 
+/// What [`create_artifact_if_job_running`] came to.
+#[derive(Debug)]
+pub enum Publication {
+    Created(Artifact),
+    /// The job was canceled, settled, or superseded by a newer attempt.
+    NotRunning,
+    /// The job has as many artifacts as it may have.
+    TooMany,
+}
+
 /// Create a new artifact record only if `job_id` is still running at
-/// `expected_attempt` — verified under an exclusive lock on the `pipeline_jobs`
-/// row inside the same transaction as the insert.
+/// `expected_attempt` and has fewer than `most` artifacts — verified under an
+/// exclusive lock on the `pipeline_jobs` row inside the same transaction as the
+/// insert.
 ///
 /// The write-first `UPDATE` on `pipeline_jobs` acquires the row lock on
 /// PostgreSQL/MySQL/MariaDB and immediately upgrades SQLite to a write lock
 /// before reading, serializing cleanly against `requeue_job`, `cancel_pipeline`,
-/// and `finish_job` on every backend. Returns `Ok(None)` without inserting a
-/// row when the job was canceled, settled, or superseded by a newer attempt.
+/// and `finish_job` on every backend, and against the other artifacts of the job,
+/// so that no two of them take the last place.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_artifact_if_job_running(
     db: &DatabaseConnection,
@@ -58,7 +69,8 @@ pub async fn create_artifact_if_job_running(
     size: i64,
     sha256: Option<String>,
     expires_at: Option<DateTime<Utc>>,
-) -> Result<Option<Artifact>> {
+    most: u64,
+) -> Result<Publication> {
     let now = Utc::now();
     let transaction = db.begin().await.context("db: begin create artifact")?;
     if !lock_running_attempt(&transaction, job_id, expected_attempt).await? {
@@ -66,7 +78,14 @@ pub async fn create_artifact_if_job_running(
             .rollback()
             .await
             .context("db: roll back stale artifact publication")?;
-        return Ok(None);
+        return Ok(Publication::NotRunning);
+    }
+    if count_by_job(&transaction, job_id).await? >= most {
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back an artifact publication over the limit")?;
+        return Ok(Publication::TooMany);
     }
 
     let active_model = ActiveModel {
@@ -84,7 +103,7 @@ pub async fn create_artifact_if_job_running(
         .await
         .context("db: create artifact")?;
     crate::commit_transaction(transaction, "db: commit create artifact").await?;
-    Ok(Some(created))
+    Ok(Publication::Created(created))
 }
 
 /// List expired artifacts owned by `job_id` so requeue/retry cleanup can retire
@@ -157,7 +176,7 @@ pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Resu
 }
 
 /// Count non-expired artifacts published by `job_id`.
-pub async fn count_by_job(db: &DatabaseConnection, job_id: i64) -> Result<u64> {
+pub async fn count_by_job(db: &impl ConnectionTrait, job_id: i64) -> Result<u64> {
     ArtifactEntity::find()
         .filter(Column::JobId.eq(job_id))
         .filter(

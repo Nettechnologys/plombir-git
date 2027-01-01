@@ -261,6 +261,124 @@ mod tests {
         );
         assert_eq!(known_browser::Entity::find().count(&db).await.unwrap(), 4);
     }
+
+    /// card_ad9c9eb98d8d (L26): whoever made a browser known may be the reason
+    /// the password changed. Their next completed login from it with the new
+    /// password alerts again — after a change, an administrator's reset and a
+    /// reset link alike — while signing out everywhere forgets nothing.
+    #[tokio::test]
+    async fn a_password_change_or_reset_makes_known_browsers_new_again() {
+        let db = rg_db::connect_with_pool(
+            "sqlite::memory:",
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        rg_db::run_migrations(&db).await.unwrap();
+        let now = chrono::Utc::now();
+        let user = rg_db::ops::user_ops::create(
+            &db,
+            rg_db::entities::user::ActiveModel {
+                username: Set("browser-password".into()),
+                email: Set("browser-password@example.invalid".into()),
+                password_hash: Set("hash-0".into()),
+                is_active: Set(true),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let witness = Witness::issue("fixture", now.timestamp());
+        let alerts = || async {
+            rg_db::entities::notification_delivery::Entity::find()
+                .filter(rg_db::entities::notification_delivery::Column::EventKey.eq("new_device"))
+                .count(&db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            complete(&db, user.id, user.session_version, &witness, "password")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+
+        // Baseline in the same run: signing out everywhere moves the session
+        // generation and keeps the browser known.
+        let user = rg_db::ops::user_ops::invalidate_sessions(&db, user.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            complete(&db, user.id, user.session_version, &witness, "password")
+                .await
+                .unwrap(),
+            Some(false),
+            "signing out everywhere forgot a known browser"
+        );
+        assert_eq!(alerts().await, 1);
+
+        let user = rg_db::ops::user_ops::change_password(&db, user.id, "hash-0", "hash-1")
+            .await
+            .unwrap()
+            .expect("the holder's own change");
+        assert_eq!(
+            complete(&db, user.id, user.session_version, &witness, "password")
+                .await
+                .unwrap(),
+            Some(true),
+            "a browser known before a password change logged in again unannounced"
+        );
+        assert_eq!(alerts().await, 2);
+
+        let user =
+            rg_db::ops::user_ops::set_password_by_administrator(&db, None, user.id, "hash-2")
+                .await
+                .unwrap()
+                .expect("an administrator's reset");
+        assert_eq!(
+            complete(&db, user.id, user.session_version, &witness, "password")
+                .await
+                .unwrap(),
+            Some(true),
+            "a browser known before an administrator's reset logged in again unannounced"
+        );
+        assert_eq!(alerts().await, 3);
+
+        let token = rg_db::ops::password_reset_token_ops::create(
+            &db,
+            user.id,
+            "fixture-reset-digest",
+            chrono::Utc::now() + chrono::Duration::minutes(15),
+        )
+        .await
+        .unwrap();
+        let user = rg_db::ops::password_reset_token_ops::complete_password_reset(
+            &db, token.id, user.id, "hash-3",
+        )
+        .await
+        .unwrap()
+        .expect("a reset link");
+        assert_eq!(
+            complete(
+                &db,
+                user.id,
+                user.session_version,
+                &witness,
+                "password_reset"
+            )
+            .await
+            .unwrap(),
+            Some(true),
+            "a browser known before a reset link logged in again unannounced"
+        );
+        assert_eq!(alerts().await, 4);
+        assert_eq!(known_browser::Entity::find().count(&db).await.unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn failed_outbox_does_not_mark_browser_known() {
         let db = rg_db::connect_with_pool(

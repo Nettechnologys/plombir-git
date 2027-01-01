@@ -6,8 +6,16 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
-Two migrations run on the first start: one for the labels of pull requests, one for
-the issues an agent creates.
+## [0.5.4] - 2027-01-01
+
+Pull requests have labels, an agent can create issues, and CI, branch rules, the merge
+queue and the renaming of repositories are corrected. A rollback is a restore from backup;
+see the [v0.5.4 notes](docs/releases/v0.5.4.md).
+
+Three migrations run on the first start: one for the labels of pull requests, one for
+the issues an agent creates, and one (`m20261229_000001_retired_notification_warnings`)
+that creates a table with two indexes for pending previous-destination warnings that
+outlive account deletion.
 
 ### Added
 
@@ -20,6 +28,10 @@ the issues an agent creates.
   an issue starts no agent. The *Agent runs* panels link the issues. A run that
   created one and ends without an error has succeeded, even without a pull request.
   See [Letting an agent create issues](docs/agents.md#letting-an-agent-create-issues).
+- Accounts can receive email and Telegram alerts when a lockout starts and
+  when a recovery code is spent, including the remaining code count. Lockout
+  alerts are limited to one per account every 24 hours across all channels.
+  A queue error is logged and the lock or code spend still takes effect.
 
 ### Changed
 
@@ -28,11 +40,103 @@ the issues an agent creates.
 - The right to write is checked again in the transaction that sets labels, a milestone
   or assignees of an issue. An assignee somebody else changed at the same time is a
   `409`.
+- In a job with an `image:`, a step gets a secret only when the workflow names it for
+  that step, as in a job on the host. A script that reads one the step does not name
+  finds it empty: name it in the step's `env:`, or in the job's `env:` for every step.
 
 ### Fixed
 
 - Editing an issue or a pull request, and reopening a pull request whose branch moved,
   answers and sends webhooks with what was stored, not with what was read before.
+- Deleting an active account keeps pending mandatory warnings to previously
+  confirmed destinations until delivery, terminal failure or their original
+  expiry. Deleting a deactivated account discards its pending warnings.
+- When someone with repository administration access adds or removes a deploy
+  key, the repository or organization owners receive its title, fingerprint,
+  repository name and whether it allows push.
+- A worker that cannot decrypt a previous destination or its saved token
+  logs `encryption_unavailable` and keeps the warning for retry with the
+  correct key until its original expiry.
+- `restore-db` on SQLite refuses to overwrite the database when another process
+  holds a POSIX lock on an existing `-wal` or `-shm` sidecar, even without a
+  `.plombir-git.lock` lease.
+- A MySQL URL with a `charset` other than `utf8mb4` and no `collation` no longer has
+  `utf8mb4_unicode_ci` sent with it: `utf8` gets `utf8_unicode_ci`, and any other
+  character set is left to the default of the server.
+- A comparison with a fork, the diff of a pull request from one and the opening of
+  such a pull request may answer `503` with `Retry-After` when the fork is renamed,
+  transferred or deleted meanwhile. Repeat the request.
+- A clone, a fetch or a listing of refs whose repository is renamed, transferred or
+  deleted meanwhile may be asked to try again: `503` with `Retry-After` for the refs over
+  HTTP, and an error of the remote that says so for the rest and over SSH. Repeat the
+  command.
+- The approval of whoever added a deploy key does not count for a pull request with
+  commits that were pushed with the key, as that of a bot's owner does not. It takes
+  effect for pushes from now on. See [branch protection](docs/branch-protection.md).
+- A login to an account that has been locked or disabled by the time it ends is refused.
+- A branch that becomes the default branch while a push or a merge is deleting it is kept,
+  and the deletion is refused as that of any default branch.
+- A change of a file, a branch or a tag through the website or the API waits up to ten
+  seconds for a rename or a transfer of the repository under way, and can be repeated if
+  it is refused then. At an address the repository no longer has, the answer is `404`.
+- Deleting a column or a card of a board, or an attachment, and cleaning expired CI
+  storage ask first.
+- A refusal that comes from a proxy and not from Plombir Git no longer empties the page of
+  an issue, a pull request or a package.
+- The attachments and the agent runs of a page are those of the last answer that was asked
+  for, and the runs stay on the screen when they cannot be read again.
+- An agent's round of review opens no second pull request: it is not offered the tool
+  `create_pr`, and a call of it is refused.
+- `label:` in the search finds pull requests as well. It found none.
+- A zip of a commit with a path of more than 65,535 bytes is refused with `413` and a
+  reason. The file that was sent could not be read.
+- A part of a stored file is sent once the whole file was checked. The server checks four
+  files at a time for that; a request that waits longer than 30 seconds gets `503` with
+  `Retry-After`. A file that was checked, and a whole one, are sent as before.
+- An index for code search that is made while the repository is renamed, transferred or
+  deleted may be refused: `503` with `Retry-After` for the endpoint. Search answers from
+  the index there was.
+- The merge queue merges onto the commit of the base branch that the merge group was
+  checked on. When the branch has moved since, the group is built and checked again on
+  the new tip, by whichever strategy the pull request is merged.
+- When Docker refuses to remove the container of a job of steps, the runner tries again
+  for up to five minutes before it reports the end of the job. It does not delete the
+  workspace beside a container that may still be at work, and the server's own runner
+  starts no other job of the pipeline there.
+- Opening a pull request, a push or a fetch no longer fails now and then because a CI job
+  of the same repository starts at that moment.
+- Turning on auto-merge for a pull request in the merge queue cancels the pipeline of
+  its merge group and deletes the ref of the group, as taking it out of the queue does,
+  and the timeline says so.
+- A chain of merges that make each other possible gets the pipeline and the webhooks of
+  every branch it moves. The ninth automatic merge in a row got none; it now waits for
+  the next regular pass of the server.
+- A merge into a branch whose rule requires approvals is refused with a reason when the
+  pull request brings more than 80,000 commits. A large one ended in a server error.
+- Artifacts that a job uploads at the same time cannot take it past its limit of 128.
+- A transfer or a rename to an address where a repository is being created or forked at
+  that moment is refused with `409`, and both repositories stay as they are.
+- `github.event.pull_request.draft`, `github.event.release.draft` and
+  `github.event.release.prerelease` are booleans, and `github.event.pull_request.number`
+  is a number, in `concurrency:`, in the `with:` of a call and in a matrix, as in an
+  `if:`: `draft && 'a' || 'b'` gives `b` for a pull request that is no draft. A comparison
+  with the text `'true'` no longer holds there; write the name without the comparison.
+- The last owner of an organization who can sign in cannot leave it, give the role up or
+  delete the account while the other owners are blocked. Give the role to another member
+  first.
+- `scripts/docker-pull.sh`, which the checks that start a container use, works on a
+  machine without `timeout`, as macOS, and ends a pull that hangs there too.
+
+### Security
+
+- A password change or reset — the holder's own, through a reset link or by
+  an administrator — forgets the browsers the account has logged in from, so
+  the next completed login from each sends a new-device alert again. Whoever
+  had logged in before the change no longer comes back unannounced with the
+  new password. Logout and signing out everywhere keep the list.
+- Security notices drop invisible format characters, line separators and
+  characters that change the direction of text from the names they quote, such
+  as the title of a key.
 
 ## [0.5.3] - 2026-12-29
 
@@ -2958,7 +3062,8 @@ See the [v0.1.1 release notes](docs/releases/v0.1.1.md) for upgrade and
 rollback guidance. Publication of a release does not establish that a registry
 package is publicly accessible.
 
-[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.4
 [0.5.3]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.3
 [0.5.2]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.2
 [0.5.1]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.1

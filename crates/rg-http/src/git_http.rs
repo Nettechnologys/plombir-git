@@ -671,6 +671,7 @@ async fn current_git_push_policy(
         &state.db_pools(),
         repo_id,
         actor_id,
+        None,
         token_kept_off_protected,
         grant.and_then(|grant| grant.write_ref_prefix()),
         grant.and_then(|grant| grant.agent_run_attempt_id()),
@@ -1030,7 +1031,7 @@ enum UploadPackOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn stream_upload_pack_response(
     protocol: UploadPackProtocol,
-    directory: impl AsRef<std::path::Path> + Send + Sync + 'static,
+    repository: impl rg_git::protocol::ServedRepository + Send + 'static,
     staged: StagedGitBody,
     session: rg_core::git_sessions::GitSessionPermit,
     stream_timeout_secs: u64,
@@ -1055,15 +1056,14 @@ async fn stream_upload_pack_response(
             match protocol {
                 UploadPackProtocol::V1 => {
                     rg_git::protocol::upload_pack::handle_upload_pack_http(
-                        directory.as_ref(),
+                        &repository,
                         bytes,
                         &mut buf_writer,
                     )
                     .await
                 }
                 UploadPackProtocol::V2 => {
-                    rg_git::protocol::v2::handle_v2_http(directory.as_ref(), bytes, &mut buf_writer)
-                        .await
+                    rg_git::protocol::v2::handle_v2_http(&repository, bytes, &mut buf_writer).await
                 }
             }
         })
@@ -1526,11 +1526,27 @@ pub(crate) async fn handle_info_refs(
             };
 
             let service_for_refs = service.to_string();
+            let directory = std::sync::Arc::new(directory);
+            let read = std::sync::Arc::clone(&directory);
             let info_refs = rg_core::blocking::run_blocking_git(
                 "building HTTP Git ref advertisement",
-                move || build_info_refs(directory.path(), &service_for_refs),
+                move || build_info_refs(read.path(), &service_for_refs),
             )
             .await;
+            let in_place = rg_core::repo::reading::is_still_its_own(
+                &state.db,
+                &state.repo_root,
+                &directory,
+                repository.id,
+            );
+            match in_place.await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let moved = rg_core::repo::reading::is_moving();
+                    return refused_storage(&moved, actor_id);
+                }
+                Err(error) => return refused_storage(&error, actor_id),
+            }
             match info_refs {
                 Ok(data) => (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], data),
                 Err(e) => (
@@ -1746,9 +1762,15 @@ pub(crate) async fn handle_git_upload_pack(
         Err(saturated) => return git_busy_response(&saturated),
     };
 
+    let served = rg_core::repo::reading::ServedDirectory {
+        db: state.db.clone(),
+        repo_root: state.repo_root.to_path_buf(),
+        repo_id: repository.id,
+        held: directory,
+    };
     stream_upload_pack_response(
         protocol,
-        directory,
+        served,
         staged,
         session,
         state.git_stream_timeout_secs,
@@ -2218,6 +2240,7 @@ mod tests {
     use futures::StreamExt as _;
     use http_body_util::BodyExt;
     use rg_git::protocol::receive_pack::{AppliedRefUpdates, ReceivePackOutcome, RefUpdate};
+    use rg_git::protocol::KeptInPlace;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3144,7 +3167,7 @@ mod tests {
     async fn upload_pack_failing_before_any_output_is_a_sanitized_500() {
         let response = super::stream_upload_pack_response(
             super::UploadPackProtocol::V1,
-            std::path::PathBuf::from("/nonexistent-repo.git"),
+            KeptInPlace("/nonexistent-repo.git"),
             staged_request(b"0010short").await,
             rg_core::git_sessions::global().try_acquire(None).unwrap(),
             30,
@@ -3219,7 +3242,7 @@ mod tests {
 
         let response = super::stream_upload_pack_response(
             super::UploadPackProtocol::V1,
-            repo,
+            KeptInPlace(repo),
             staged_request(&request).await,
             rg_core::git_sessions::global().try_acquire(None).unwrap(),
             30,
@@ -3268,7 +3291,7 @@ mod tests {
             let label = protocol.operation();
             let response = super::stream_upload_pack_response(
                 protocol,
-                repo.clone(),
+                KeptInPlace(repo.clone()),
                 staged_request(&request).await,
                 rg_core::git_sessions::global().try_acquire(None).unwrap(),
                 30,
@@ -3303,7 +3326,7 @@ mod tests {
             let label = protocol.operation();
             let response = super::stream_upload_pack_response(
                 protocol,
-                repo.clone(),
+                KeptInPlace(repo.clone()),
                 staged_request(b"zzzz").await,
                 rg_core::git_sessions::global().try_acquire(None).unwrap(),
                 30,
@@ -3389,7 +3412,7 @@ mod tests {
     async fn upload_pack_producing_no_output_is_an_empty_200() {
         let response = super::stream_upload_pack_response(
             super::UploadPackProtocol::V2,
-            std::path::PathBuf::from("/nonexistent-repo.git"),
+            KeptInPlace("/nonexistent-repo.git"),
             staged_request(b"0000").await,
             rg_core::git_sessions::global().try_acquire(None).unwrap(),
             30,

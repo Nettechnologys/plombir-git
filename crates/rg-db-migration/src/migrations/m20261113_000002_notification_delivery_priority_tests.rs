@@ -8,6 +8,8 @@ use super::{Migration, ACCOUNT_EVENTS, SHARED_EVENTS};
 fn keys(class: i16) -> Vec<&'static str> {
     let mut keys: Vec<_> = Event::ALL
         .iter()
+        // These events first appeared after this migration.
+        .filter(|event| !matches!(event, Event::AccountLocked | Event::BackupCodeUsed))
         .filter(|event| event.priority() == class)
         .map(|event| event.key())
         .collect();

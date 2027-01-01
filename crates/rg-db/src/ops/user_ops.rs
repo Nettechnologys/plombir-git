@@ -337,8 +337,8 @@ async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64
         .await
         .context("db: begin user retirement")?;
     // Pending notifications stay queued: the dispatcher does not touch an
-    // account being retired, an aborted retirement delivers them, and a
-    // completed one removes them with the account (ON DELETE CASCADE).
+    // account being retired. Aborting resumes delivery. On deletion, eligible
+    // mandatory warnings move to the retired queue before the rest cascade.
     // Cancelling here let a deletion that was made to fail erase a pending
     // security warning while the account lived on.
     txn.commit().await?;
@@ -1899,12 +1899,6 @@ async fn finalize_authentication_state_if_open(
             };
             let update = if let Some(proved) = proved {
                 let update = update
-                    .filter(user::Column::IsActive.eq(true))
-                    .filter(
-                        sea_orm::Condition::any()
-                            .add(user::Column::LockedUntil.is_null())
-                            .add(user::Column::LockedUntil.lte(now)),
-                    )
                     .filter(user::Column::SessionVersion.eq(proved.session_version))
                     .filter(user::Column::PasswordHash.eq(proved.password_hash.clone()))
                     .filter(user::Column::MfaEnabled.eq(proved.mfa_enabled));
@@ -1919,9 +1913,16 @@ async fn finalize_authentication_state_if_open(
             } else {
                 update
             };
+            // Whoever asks has looked at these before, and both can have changed since.
             let update = update
                 .filter(user::Column::Id.eq(user_id))
                 .filter(user::Column::DeletedAt.is_null())
+                .filter(user::Column::IsActive.eq(true))
+                .filter(
+                    sea_orm::Condition::any()
+                        .add(user::Column::LockedUntil.is_null())
+                        .add(user::Column::LockedUntil.lte(now)),
+                )
                 .exec(&transaction)
                 .await
                 .with_context(|| format!("db: {operation}"))?;
@@ -1930,18 +1931,20 @@ async fn finalize_authentication_state_if_open(
                     .await?;
             // MySQL may report zero changed rows for an unchanged update. Keep
             // that lifecycle classifier, but also classify a lost proof CAS.
-            Ok(updated.filter(|current| match finalization {
-                AuthenticationFinalization::Reauthentication(proved)
-                | AuthenticationFinalization::CompletedFor(proved) => {
-                    current.is_usable()
-                        && current.locked_until.is_none_or(|until| until <= now)
-                        && password_still_stands(current, proved)
-                        && current.mfa_enabled == proved.mfa_enabled
-                        && current.totp_secret == proved.totp_secret
-                }
-                _ => finalization
-                    .checked_password()
-                    .is_none_or(|checked| password_still_stands(current, checked)),
+            Ok(updated.filter(|current| {
+                current.is_usable()
+                    && current.locked_until.is_none_or(|until| until <= now)
+                    && match finalization {
+                        AuthenticationFinalization::Reauthentication(proved)
+                        | AuthenticationFinalization::CompletedFor(proved) => {
+                            password_still_stands(current, proved)
+                                && current.mfa_enabled == proved.mfa_enabled
+                                && current.totp_secret == proved.totp_secret
+                        }
+                        _ => finalization
+                            .checked_password()
+                            .is_none_or(|checked| password_still_stands(current, checked)),
+                    }
             }))
         }
         .await;
@@ -1968,6 +1971,8 @@ async fn finalize_authentication_state_if_open(
 /// Finalize the first factor an identity provider vouched for, while the account
 /// remains open. For a password see [`finalize_password_login`].
 ///
+/// `None` is an account that is closed, disabled or locked by now, and its lock stands.
+///
 /// The MFA flag is read by the same conditional UPDATE which resets the
 /// failures. A non-MFA account records a completed login; an MFA account does
 /// not advance `last_login_at` until its second factor succeeds. The returned
@@ -1983,8 +1988,9 @@ pub async fn finalize_primary_login(db: &DatabaseConnection, user_id: i64) -> Re
 
 /// [`finalize_primary_login`] for a password that was checked against `checked`.
 ///
-/// `None` is also an account whose password or session generation is another one
-/// by now: the session would be born after the change that was to end it.
+/// `None` is also an account whose password or session generation is another one by
+/// now, besides what it is for [`finalize_primary_login`]: the session would be born
+/// after the change that was to end it.
 pub async fn finalize_password_login(
     db: &DatabaseConnection,
     checked: &User,
@@ -2019,8 +2025,9 @@ pub async fn record_successful_login_for_proved_account(
 /// when MFA is off; a correct password must not erase second-factor failures.
 ///
 /// `checked` is the row the password was checked against. `None` covers a
-/// retirement claim, a physical DELETE, and an account whose password or session
-/// generation has changed since `checked` was read. The update and
+/// retirement claim, a physical DELETE, an account that is disabled or locked by
+/// now, and one whose password or session generation has changed since `checked`
+/// was read. The update and
 /// its verification read share one retryable transaction so a successful reset
 /// cannot be reported absent merely because retirement started immediately
 /// after it, while a MySQL unchanged-update result still re-reads as success.
@@ -2171,52 +2178,72 @@ pub async fn record_failed_login(
     user_id: i64,
     max_attempts: i32,
 ) -> Result<bool> {
-    let now = chrono::Utc::now();
     let threshold = Ord::max(max_attempts, 1);
-    let locked_until = now + chrono::Duration::minutes(15);
-    // A statement of its own: MySQL reads what an UPDATE has assigned already,
-    // so one that clears the lock could not tell afterwards that there was one.
-    // Strikes that arrive together clear it once, and each of them counts.
-    UserEntity::update_many()
-        .col_expr(user::Column::LoginAttempts, Expr::value(0))
-        .col_expr(
-            user::Column::LockedUntil,
-            Expr::value(None::<chrono::DateTime<chrono::Utc>>),
-        )
-        .filter(user::Column::Id.eq(user_id))
-        .filter(user::Column::LockedUntil.lte(now))
-        .exec(db)
-        .await
-        .context("db: clear a login lock that is over")?;
-    UserEntity::update_many()
-        // Keep this assignment before LoginAttempts. MySQL evaluates UPDATE
-        // assignments left-to-right, while PostgreSQL/SQLite use the old row;
-        // this ordering therefore makes the threshold expression portable.
-        .col_expr(
-            user::Column::LockedUntil,
-            Expr::case(
-                Expr::col(user::Column::LoginAttempts).gte(threshold - 1),
-                Expr::value(locked_until),
+    crate::contention::retry_transaction("record failed login", || async {
+        let txn = db.begin().await?;
+        let now = chrono::Utc::now();
+        let locked_until = now + chrono::Duration::minutes(15);
+        // A statement of its own: MySQL reads what an UPDATE has assigned already,
+        // so one that clears the lock could not tell afterwards that there was one.
+        // Strikes that arrive together clear it once, and each of them counts.
+        UserEntity::update_many()
+            .col_expr(user::Column::LoginAttempts, Expr::value(0))
+            .col_expr(
+                user::Column::LockedUntil,
+                Expr::value(None::<chrono::DateTime<chrono::Utc>>),
             )
-            .finally(Expr::col(user::Column::LockedUntil))
-            .into(),
-        )
-        .col_expr(
-            user::Column::LoginAttempts,
-            Expr::col(user::Column::LoginAttempts).add(1),
-        )
-        .col_expr(user::Column::UpdatedAt, Expr::value(now))
-        .filter(user::Column::Id.eq(user_id))
-        .filter(user::Column::LockedUntil.is_null())
-        .exec(db)
-        .await
-        .context("db: atomically record failed login")?;
-    let updated = find_by_id(db, user_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("user {} not found", user_id))?;
-    Ok(updated
-        .locked_until
-        .is_some_and(|locked_until| locked_until > now))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::LockedUntil.lte(now))
+            .exec(&txn)
+            .await
+            .context("db: clear a login lock that is over")?;
+        let struck = UserEntity::update_many()
+            // Keep this assignment before LoginAttempts. MySQL evaluates UPDATE
+            // assignments left-to-right, while PostgreSQL/SQLite use the old row;
+            // this ordering therefore makes the threshold expression portable.
+            .col_expr(
+                user::Column::LockedUntil,
+                Expr::case(
+                    Expr::col(user::Column::LoginAttempts).gte(threshold - 1),
+                    Expr::value(locked_until),
+                )
+                .finally(Expr::col(user::Column::LockedUntil))
+                .into(),
+            )
+            .col_expr(
+                user::Column::LoginAttempts,
+                Expr::col(user::Column::LoginAttempts).add(1),
+            )
+            .col_expr(user::Column::UpdatedAt, Expr::value(now))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::LockedUntil.is_null())
+            .exec(&txn)
+            .await
+            .context("db: atomically record failed login")?;
+        let updated = UserEntity::find_by_id(user_id)
+            .one(&txn)
+            .await
+            .context("db: read user after failed login update")?
+            .ok_or_else(|| {
+                anyhow::anyhow!("user {} not found after failed login update", user_id)
+            })?;
+        let locked = updated
+            .locked_until
+            .is_some_and(|locked_until| locked_until > now);
+        // Only the writer whose strike opened a new window owns the account row
+        // and owes the account a notice.
+        if struck.rows_affected != 0 && locked {
+            super::notification_delivery_ops::enqueue_login_notice(
+                &txn,
+                user_id,
+                crate::notification::Event::AccountLocked,
+            )
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(locked)
+    })
+    .await
 }
 
 /// Delete a user by ID, returning whether a row existed. Refused with
@@ -2307,6 +2334,10 @@ where
         let starred = crate::ops::repo_star_ops::list_starred_repo_ids(&transaction, id).await?;
         after_read().await?;
 
+        // Match dispatcher eligibility before detaching a prior destination.
+        if model.is_active && !model.is_bot() {
+            super::retired_notification_warning_ops::preserve(&transaction, id).await?;
+        }
         crate::serialized_user_grants::remove_user(&transaction, id).await?;
         let bot_owner = model.is_bot().then_some(model.bot_owner_id).flatten();
         let bot_name = model.username.clone();
@@ -2353,8 +2384,10 @@ where
 /// longer exists. `None` covers that, and an account that is gone or retiring.
 ///
 /// In the same commit: every bearer session issued before is revoked
-/// (`session_version`), any reset link still in a mailbox stops working, and
-/// the requirement to change an administrator-chosen password is met.
+/// (`session_version`), any reset link still in a mailbox stops working, the
+/// requirement to change an administrator-chosen password is met, and the
+/// account's known browsers are forgotten, so each alerts again at its next
+/// login.
 /// Personal access tokens and SSH keys survive, as they survive a reset — see
 /// [`invalidate_sessions`].
 pub async fn change_password(
@@ -2379,9 +2412,9 @@ pub async fn change_password(
 /// to replace before it opens a session.
 ///
 /// Local accounts only: a directory or identity-provider account has no
-/// password here to set. Revokes the account's sessions and reset links in the
-/// same commit. `None` when there is no such local, open account. `by` as in
-/// [`begin_on_instance`].
+/// password here to set. Revokes the account's sessions and reset links and
+/// forgets its known browsers in the same commit. `None` when there is no such
+/// local, open account. `by` as in [`begin_on_instance`].
 pub async fn set_password_by_administrator(
     db: &DatabaseConnection,
     by: Option<i64>,
@@ -2448,6 +2481,7 @@ async fn write_password(
                 .await
                 .with_context(|| format!("db: invalidate reset links on {what}"))?;
             super::email_confirmation_ops::invalidate_email_changes(&transaction, user_id).await?;
+            super::notification_delivery_ops::forget_known_browsers(&transaction, user_id).await?;
             UserEntity::find_by_id(user_id)
                 .one(&transaction)
                 .await
@@ -3332,6 +3366,45 @@ mod contention_tests {
         }
 
         assert!(record_failed_login(&db, user.id + 1, 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_login_does_not_lift_a_lock_that_came_after_the_check() {
+        let (db, _directory) = scratch_db("login-meets-lock.db").await;
+        let user = create_user(&db, "locked", "locked@example.invalid", "", "Locked")
+            .await
+            .expect("seed the account");
+        assert!(record_failed_login(&db, user.id, 1).await.unwrap());
+        let locked = find_by_id(&db, user.id).await.unwrap().unwrap();
+        let refused = async |stands: &User| {
+            for login in [
+                finalize_primary_login(&db, user.id).await,
+                finalize_password_login(&db, &user).await,
+                reset_login_failures_if_open(&db, &user).await,
+            ] {
+                assert!(login.unwrap().is_none());
+            }
+            assert_eq!(
+                &find_by_id(&db, user.id).await.unwrap().unwrap(),
+                stands,
+                "a refused login changed the account"
+            );
+        };
+        refused(&locked).await;
+
+        let mut over = locked.into_active_model();
+        over.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+        over.is_active = Set(false);
+        over.update(&db).await.unwrap();
+        let disabled = find_by_id(&db, user.id).await.unwrap().unwrap();
+        refused(&disabled).await;
+
+        let mut enabled = disabled.into_active_model();
+        enabled.is_active = Set(true);
+        enabled.update(&db).await.unwrap();
+        let login = finalize_primary_login(&db, user.id).await.unwrap();
+        let login = login.expect("the lock is over");
+        assert_eq!((login.login_attempts, login.locked_until), (0, None));
     }
 
     #[tokio::test]

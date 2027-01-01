@@ -22,6 +22,7 @@ use rg_git::protocol::receive_pack::{
 };
 use rg_git::protocol::upload_pack::handle_upload_pack_stream;
 use rg_git::protocol::v2::handle_v2_stream;
+use rg_git::protocol::ServedRepository as _;
 
 /// Wall-clock guard around a streaming git protocol handler.
 ///
@@ -1425,7 +1426,7 @@ impl OpenPush {
         if self.shared.instance_settings.get(db).await.maintenance_mode {
             return Err(GitServiceError::NotOffered(PUSH_UNDER_MAINTENANCE));
         }
-        load_push_policy(&self.shared, repo.id, self.identity.user_id()).await
+        load_push_policy(&self.shared, repo.id, &self.identity).await
     }
 }
 
@@ -1437,7 +1438,7 @@ impl OpenPush {
 /// written, not until the client has heard of it. If the time of the push is up before
 /// that, the step that still writes keeps it.
 async fn receive_push(
-    opened: &std::path::Path,
+    served: &rg_core::repo::reading::ServedDirectory,
     stream: &mut IdleTimeout<ChannelStream<Msg>>,
     policy: PushPolicy,
     push: &OpenPush,
@@ -1452,7 +1453,7 @@ async fn receive_push(
     };
     let idle_secs = push.shared.git_idle_timeout_secs;
     let mut arrived =
-        ArrivedPush::receive(opened, stream, &staging, &policy, idle_secs, find_room).await?;
+        ArrivedPush::receive(served, stream, &staging, &policy, idle_secs, find_room).await?;
     if arrived.is_pending() {
         if let Err(saturated) = session.take() {
             arrived.refuse(saturated.client_message().to_string());
@@ -1468,10 +1469,10 @@ async fn receive_push(
             let publish = arrived.publish(&place.directory, &place.policy, applied);
             place.lock.scope_with_steps(publish).await?
         }
-        Ok(None) => arrived.publish(opened, &policy, applied).await?,
+        Ok(None) => arrived.publish(served.path(), &policy, applied).await?,
         Err(reason) => {
             arrived.refuse(reason);
-            arrived.publish(opened, &policy, applied).await?
+            arrived.publish(served.path(), &policy, applied).await?
         }
     };
     Ok(published.report(stream).await)
@@ -1565,6 +1566,13 @@ impl AuthenticatedIdentity {
         match self {
             Self::User { user_id, .. } => Some(*user_id),
             Self::DeployKey { .. } => None,
+        }
+    }
+
+    fn deploy_key_id(&self) -> Option<i64> {
+        match self {
+            Self::User { .. } => None,
+            Self::DeployKey { key_id } => Some(*key_id),
         }
     }
 }
@@ -2107,6 +2115,12 @@ impl Handler for SshHandler {
                 return Ok(());
             }
         };
+        let served = rg_core::repo::reading::ServedDirectory {
+            db: db.clone(),
+            repo_root: root.to_path_buf(),
+            repo_id: repo.id,
+            held: directory,
+        };
 
         // A place in the git-session limiter the HTTP transport shares,
         // charged to the account (or, for a deploy key, to the address):
@@ -2245,7 +2259,7 @@ impl Handler for SshHandler {
                         let context = receive_pack_context
                             .context("receive-pack accepted without its protection context")?;
                         let outcome = receive_push(
-                            directory.path(),
+                            &served,
                             &mut stream,
                             context.policy,
                             &context.open,
@@ -2257,11 +2271,9 @@ impl Handler for SshHandler {
                     }
                     "git-upload-pack" if git_protocol_version == "2" => {
                         tracing::info!(%service_name, "Using Protocol V2");
-                        handle_v2_stream(directory.path(), &mut stream)
-                            .await
-                            .map(|_| None)
+                        handle_v2_stream(&served, &mut stream).await.map(|_| None)
                     }
-                    "git-upload-pack" => handle_upload_pack_stream(directory.path(), &mut stream)
+                    "git-upload-pack" => handle_upload_pack_stream(&served, &mut stream)
                         .await
                         .map(|_| None),
                     _ => Err(anyhow::anyhow!("Unknown git service: {}", service_name)),
@@ -3177,7 +3189,7 @@ async fn load_receive_pack_context(
     let actor_id = identity.user_id();
 
     Ok(ReceivePackContext {
-        policy: load_push_policy(shared, repo_id, actor_id).await?,
+        policy: load_push_policy(shared, repo_id, identity).await?,
         open: OpenPush {
             shared: shared.clone(),
             identity: identity.clone(),
@@ -3190,7 +3202,7 @@ async fn load_receive_pack_context(
     })
 }
 
-/// The policy a push of `actor_id` meets at this moment.
+/// The policy a push of `identity` meets at this moment.
 ///
 /// A rule whose stored allow-list does not decode refuses the push as a server
 /// failure: rejecting the ref instead would blame the pusher for a broken row,
@@ -3199,12 +3211,13 @@ async fn load_receive_pack_context(
 async fn load_push_policy(
     shared: &SharedState,
     repo_id: i64,
-    actor_id: Option<i64>,
+    identity: &AuthenticatedIdentity,
 ) -> std::result::Result<PushPolicy, GitServiceError> {
     rg_core::branch_protection::push_rules::load_receive_pack_policy(
         &rg_core::db::Db::new(shared.db.as_ref().clone(), shared.db_write.as_ref().clone()),
         repo_id,
-        actor_id,
+        identity.user_id(),
+        identity.deploy_key_id(),
         false,
         None,
         None,

@@ -73,6 +73,153 @@ fn token_model(id: i64, name: &str) -> access_token::ActiveModel {
 }
 
 #[tokio::test]
+async fn account_lock_notice_is_emitted_at_most_once_in_24_hours() {
+    let (db, user) = fixture().await;
+    for _ in 0..4 {
+        assert!(!user_ops::record_failed_login(&db, user.id, 5)
+            .await
+            .unwrap());
+    }
+    assert!(events(&db, user.id).await.is_empty());
+    for _ in 0..2 {
+        assert!(user_ops::record_failed_login(&db, user.id, 5)
+            .await
+            .unwrap());
+    }
+    assert_eq!(events(&db, user.id).await.get("account_locked"), Some(&1));
+    // Switch channels after the first notice. The email delivery still
+    // starts the same 24-hour window for the newly enabled Telegram channel.
+    let mut profile = notification_delivery_ops::profile(&db, user.id)
+        .await
+        .unwrap();
+    profile.telegram_token_encrypted = Some("fixture-ciphertext".into());
+    profile.chat_id = Some(42);
+    profile.choices = r#"{"account_locked":{"email":false,"telegram":true}}"#.into();
+    notification_delivery_ops::put_profile(&db, profile)
+        .await
+        .unwrap();
+    let mut active: user::ActiveModel = user.clone().into();
+    active.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    active.update(&db).await.unwrap();
+    for _ in 0..4 {
+        assert!(!user_ops::record_failed_login(&db, user.id, 5)
+            .await
+            .unwrap());
+    }
+    assert!(user_ops::record_failed_login(&db, user.id, 5)
+        .await
+        .unwrap());
+    assert_eq!(events(&db, user.id).await.get("account_locked"), Some(&1));
+    let recent = notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::UserId.eq(user.id))
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut previous: notification_delivery::ActiveModel = recent.into();
+    previous.created_at = Set(chrono::Utc::now() - chrono::Duration::hours(24));
+    previous.update(&db).await.unwrap();
+    let mut active: user::ActiveModel = user.clone().into();
+    active.locked_until = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(1)));
+    active.update(&db).await.unwrap();
+    for _ in 0..4 {
+        assert!(!user_ops::record_failed_login(&db, user.id, 5)
+            .await
+            .unwrap());
+    }
+    assert!(user_ops::record_failed_login(&db, user.id, 5)
+        .await
+        .unwrap());
+    let rows = notification_delivery::Entity::find()
+        .filter(notification_delivery::Column::UserId.eq(user.id))
+        .filter(notification_delivery::Column::EventKey.eq("account_locked"))
+        .order_by_asc(notification_delivery::Column::Id)
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.channel.as_str()).collect::<Vec<_>>(),
+        ["email", "telegram"]
+    );
+}
+
+#[tokio::test]
+async fn locking_a_bot_does_not_report_its_owner_as_locked() {
+    let (db, owner) = fixture().await;
+    let bot = user_ops::create_bot(&db, owner.id, "lock-bot", "bot@example.invalid", None)
+        .await
+        .unwrap();
+    assert!(user_ops::record_failed_login(&db, bot.id, 1).await.unwrap());
+    assert!(!events(&db, owner.id).await.contains_key("account_locked"));
+    assert!(events(&db, bot.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn backup_code_notice_records_only_a_successful_spend() {
+    let (db, user) = fixture().await;
+    let codes = ["backup-secret".to_string(), "second-code".to_string()];
+    mfa_backup_code_ops::set_codes(&db, user.id, &codes)
+        .await
+        .unwrap();
+    assert!(
+        mfa_backup_code_ops::verify_and_consume(&db, user.id, &codes[0])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !mfa_backup_code_ops::verify_and_consume(&db, user.id, &codes[0])
+            .await
+            .unwrap()
+    );
+    assert_eq!(events(&db, user.id).await.get("backup_code_used"), Some(&1));
+    let row = notification_delivery::Entity::find()
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&row.metadata).unwrap();
+    assert_eq!(meta["remaining_codes"], 1);
+}
+
+async fn reject_notices(db: &DatabaseConnection) {
+    db.execute_unprepared("CREATE TRIGGER refuse_notices BEFORE INSERT ON notification_deliveries BEGIN SELECT RAISE(ABORT, 'fixture notification failure'); END").await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_outbox_insert_preserves_backup_code_spend() {
+    let (db, user) = fixture().await;
+    mfa_backup_code_ops::set_codes(&db, user.id, &["backup-secret".into()])
+        .await
+        .unwrap();
+    reject_notices(&db).await;
+    assert!(
+        mfa_backup_code_ops::verify_and_consume(&db, user.id, "backup-secret")
+            .await
+            .unwrap()
+    );
+    assert!(mfa_backup_code_ops::list_codes(&db, user.id).await.unwrap()[0].used);
+    assert!(
+        !mfa_backup_code_ops::verify_and_consume(&db, user.id, "backup-secret")
+            .await
+            .unwrap()
+    );
+    assert!(events(&db, user.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_outbox_insert_preserves_lock() {
+    let (db, user) = fixture().await;
+    reject_notices(&db).await;
+    assert!(user_ops::record_failed_login(&db, user.id, 1)
+        .await
+        .unwrap());
+    let saved = user_ops::find_by_id(&db, user.id).await.unwrap().unwrap();
+    assert_eq!(saved.login_attempts, 1);
+    assert!(saved.locked_until.unwrap() > chrono::Utc::now());
+    assert!(events(&db, user.id).await.is_empty());
+}
+
+#[tokio::test]
 async fn credential_mutations_emit_once_and_bot_events_reach_only_the_human_owner() {
     let (db, user) = fixture().await;
     let token = token_ops::create(&db, token_model(user.id, "laptop"), &[])
@@ -527,6 +674,58 @@ async fn a_deploy_key_is_reported_to_the_owners_of_the_repository() {
             assert!(told[0].admin_only, "the notice outlives the ownership");
             let metadata: Metadata = serde_json::from_str(&told[0].metadata).unwrap();
             assert_eq!(metadata.name.as_deref(), Some(title.as_str()));
+            assert_eq!(metadata.organization_owner_id, org_id);
+            let expected_repo = if org_id.is_some() {
+                format!("key-org/{}", repo.name)
+            } else {
+                format!("{}/{}", owner.username, repo.name)
+            };
+            assert_eq!(metadata.subject.as_deref(), Some(expected_repo.as_str()));
+            assert_eq!(metadata.changed, vec!["deploy_key_push"]);
+            assert_eq!(
+                metadata.link.as_deref(),
+                Some(format!("/{expected_repo}/settings/deploy-keys").as_str())
+            );
+        }
+        // When the owner themselves adds/removes a read-only key, they are
+        // notified once (no duplicate) and without organization_owner_id.
+        let own_title = format!("own-ro-{}", repo.id);
+        rg_db::notification::scope(Some(owner.id), Metadata::default(), async {
+            let key = deploy_key_ops::create(
+                &db,
+                deploy_key::ActiveModel {
+                    repo_id: Set(repo.id),
+                    created_by_id: Set(Some(owner.id)),
+                    title: Set(own_title.clone()),
+                    public_key: Set("private-key-material-own".into()),
+                    fingerprint: Set(format!("SHA256:{own_title}")),
+                    read_only: Set(true),
+                    created_at: Set(chrono::Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(deploy_key_ops::delete_by_id(&db, None, key.id)
+                .await
+                .unwrap());
+        })
+        .await;
+        for event in [Event::DeployKeyAdded, Event::DeployKeyRemoved] {
+            let own_rows: Vec<_> = access_rows(&db, event)
+                .await
+                .into_iter()
+                .filter(|row| row.repo_id == Some(repo.id) && row.source_actor_id == Some(owner.id))
+                .collect();
+            assert_eq!(
+                own_rows.len(),
+                1,
+                "owner acting alone must be notified once"
+            );
+            assert_eq!(own_rows[0].user_id, owner.id);
+            let metadata: Metadata = serde_json::from_str(&own_rows[0].metadata).unwrap();
+            assert_eq!(metadata.organization_owner_id, None);
+            assert_eq!(metadata.changed, vec!["deploy_key_read_only"]);
         }
     }
 }

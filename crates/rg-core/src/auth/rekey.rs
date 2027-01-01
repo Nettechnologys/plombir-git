@@ -39,8 +39,8 @@ use sea_orm::{
 
 use rg_db::entities::{
     agent_profile, ci_secret, encryption_key_check, instance_signing_key, mirror,
-    notification_delivery, notification_profile, pipeline_job, push_mirror, sso_provider, user,
-    webhook,
+    notification_delivery, notification_profile, pipeline_job, push_mirror,
+    retired_notification_warning, sso_provider, user, webhook,
 };
 
 use rg_db::server_presence::ServersKeptOut;

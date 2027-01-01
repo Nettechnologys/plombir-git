@@ -1501,11 +1501,20 @@ pub(crate) async fn cmd_index_repo(
         "Indexing repository"
     );
 
+    let root = std::path::Path::new(&repo_root);
+    let directory = rg_core::repo::reading::hold_directory_of(&db, root, repo.id)
+        .await
+        .context("Failed to open repository")?;
+
     // Create indexer and index repository
     let indexer = rg_core::search::code_indexer::CodeIndexer::new(db.clone());
     let start_time = std::time::Instant::now();
     let indexed_count = indexer
-        .index_repository(repo.id, &repo_path, ref_to_index)
+        .index_repository(
+            repo.id,
+            rg_core::search::code_indexer::CodeSource::of_repository(root, &directory),
+            ref_to_index,
+        )
         .await
         .context("Failed to index repository")?;
     let elapsed = start_time.elapsed();

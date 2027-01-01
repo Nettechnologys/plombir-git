@@ -6,10 +6,10 @@
 //! # Usage
 //!
 //! ```rust,ignore
-//! use rg_core::search::code_indexer::CodeIndexer;
+//! use rg_core::search::code_indexer::{CodeIndexer, CodeSource};
 //!
 //! let indexer = CodeIndexer::new(db.clone());
-//! indexer.index_repository(repo_id, repo_path, "main").await?;
+//! indexer.index_repository(repo_id, CodeSource::at(path), "main").await?;
 //! ```
 
 use anyhow::{Context, Result};
@@ -20,6 +20,8 @@ use sea_orm::{
 use std::path::{Path, PathBuf};
 
 use crate::db_retry::{classify, classify_anyhow};
+use crate::platform::held_directory::HeldDirectory;
+use crate::repo::reading;
 use crate::search::dialect::{
     check_query, code_fts_snippet_expr, fts_match, search_terms, CODE_FTS_COLS, CODE_FTS_TABLE,
 };
@@ -643,6 +645,44 @@ fn settle_round(outcome: RoundOutcome) -> Result<Option<usize>> {
     }
 }
 
+/// The git directory an index is made from.
+#[derive(Clone, Copy)]
+pub struct CodeSource<'a> {
+    path: &'a Path,
+    /// The directory of a repository, and the root it is looked for under.
+    of_repository: Option<(&'a Path, &'a HeldDirectory)>,
+}
+
+impl<'a> CodeSource<'a> {
+    /// A path that stays what it is, unlike that of a repository of the server.
+    pub fn at(path: &'a Path) -> Self {
+        Self {
+            path,
+            of_repository: None,
+        }
+    }
+
+    /// The directory of the repository that is indexed.
+    pub fn of_repository(repo_root: &'a Path, held: &'a HeldDirectory) -> Self {
+        Self {
+            path: held.path(),
+            of_repository: Some((repo_root, held)),
+        }
+    }
+
+    /// To be asked before what was read is stored for repository `repo_id`.
+    async fn is_of(&self, db: &DatabaseConnection, repo_id: i64) -> Result<()> {
+        let Some((repo_root, held)) = self.of_repository else {
+            return Ok(());
+        };
+        if reading::is_still_its_own(db, repo_root, held, repo_id).await? {
+            Ok(())
+        } else {
+            Err(reading::is_moving())
+        }
+    }
+}
+
 impl CodeIndexer {
     /// Create a new code indexer.
     pub fn new(db: DatabaseConnection) -> Self {
@@ -677,12 +717,12 @@ impl CodeIndexer {
     pub async fn index_repository(
         &self,
         repo_id: i64,
-        repo_path: &Path,
+        source: CodeSource<'_>,
         ref_name: &str,
     ) -> Result<usize> {
         self.index_repository_with_limits(
             repo_id,
-            repo_path,
+            source,
             ref_name,
             RefreshMode::Rebuild,
             production_limits(),
@@ -701,7 +741,7 @@ impl CodeIndexer {
     pub async fn refresh_repository(
         &self,
         repo_id: i64,
-        repo_path: &Path,
+        source: CodeSource<'_>,
         ref_name: &str,
     ) -> Result<Option<usize>> {
         let state = read_state(&self.db, repo_id, false).await?;
@@ -714,7 +754,7 @@ impl CodeIndexer {
         }
         self.index_repository_with_limits(
             repo_id,
-            repo_path,
+            source,
             ref_name,
             RefreshMode::Incremental,
             production_limits(),
@@ -726,7 +766,7 @@ impl CodeIndexer {
     async fn index_repository_with_limits(
         &self,
         repo_id: i64,
-        repo_path: &Path,
+        source: CodeSource<'_>,
         ref_name: &str,
         mode: RefreshMode,
         limits: IndexLimits,
@@ -734,7 +774,7 @@ impl CodeIndexer {
         let mut mode = mode;
         for _ in 0..MAX_CONVERGENCE_ROUNDS {
             if let Some(count) = settle_round(
-                self.refresh_round(repo_id, repo_path, ref_name, mode, limits)
+                self.refresh_round(repo_id, source, ref_name, mode, limits)
                     .await?,
             )? {
                 return Ok(count);
@@ -762,7 +802,7 @@ impl CodeIndexer {
     async fn refresh_round(
         &self,
         repo_id: i64,
-        repo_path: &Path,
+        source: CodeSource<'_>,
         ref_name: &str,
         mode: RefreshMode,
         limits: IndexLimits,
@@ -776,15 +816,16 @@ impl CodeIndexer {
         // The walk and every blob read run on the blocking pool: a tree of a
         // hundred thousand files is seconds of synchronous I/O that would
         // otherwise park an async worker and everything scheduled on it.
-        let path = repo_path.to_path_buf();
+        let path = source.path.to_path_buf();
         let reference = ref_name.to_string();
         let plan = tokio::task::spawn_blocking(move || {
             plan_refresh(&path, &reference, base_tree.as_deref(), limits)
         })
         .await
-        .context("code index traversal task failed")??;
+        .context("code index traversal task failed")?;
+        source.is_of(&self.db, repo_id).await?;
 
-        match plan {
+        match plan? {
             TreePlan::Current => Ok(RoundOutcome::Current {
                 files: base.indexed_files,
             }),
@@ -2342,7 +2383,7 @@ mod tests {
 
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "main")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "main")
                 .await
                 .expect("push refresh during the first manual build"),
             None,
@@ -2599,7 +2640,7 @@ mod tests {
         let found = |query: &'static str| search_paths(&indexer, query, Some(repo_id));
 
         let files = indexer
-            .index_repository(repo_id, &worktree, "HEAD")
+            .index_repository(repo_id, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("index a repository with a file of very many words");
         assert_eq!(files as i64, 3 - left_out);
@@ -2612,7 +2653,7 @@ mod tests {
         std::fs::write(worktree.join("z.rs"), b"fn zzpushed() {}\n").expect("change one beside");
         commit_all(&worktree, "more words");
         let files = indexer
-            .refresh_repository(repo_id, &worktree, "HEAD")
+            .refresh_repository(repo_id, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("refresh with another file of very many words")
             .expect("the repository is indexed");
@@ -2831,7 +2872,7 @@ mod tests {
         let (_dir, worktree) = committed_files(&files);
         let indexed = tokio::time::timeout(
             Duration::from_secs(60),
-            indexer.index_repository(TEST_REPO_ID, &worktree, "HEAD"),
+            indexer.index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD"),
         )
         .await
         .expect("the rebuild hung on its own write pool")
@@ -2841,7 +2882,7 @@ mod tests {
         commit_all(&worktree, "change one file");
         tokio::time::timeout(
             Duration::from_secs(60),
-            indexer.refresh_repository(TEST_REPO_ID, &worktree, "HEAD"),
+            indexer.refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD"),
         )
         .await
         .expect("the refresh hung on its own write pool")
@@ -3045,7 +3086,7 @@ mod tests {
         let indexer = test_indexer().await;
         assert_eq!(
             indexer
-                .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("take the first snapshot"),
             40
@@ -3060,7 +3101,7 @@ mod tests {
 
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("refresh after the push"),
             Some(40)
@@ -3098,19 +3139,56 @@ mod tests {
         assert_eq!(state.indexed_files, 40);
     }
 
+    /// A repository is renamed while its index is made.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_index_is_made_while_the_repository_is_renamed() {
+        let repos = crate::test_support::TwoRepositories::new().await;
+        let ours: &[(&str, &[u8])] = &[("ours.rs", b"fn ours() {}\n")];
+        let theirs: &[(&str, &[u8])] = &[("theirs.rs", b"fn theirs() {}\n"), ("b.rs", b"\n")];
+        for (name, files) in [("app", ours), ("other", theirs)] {
+            let (_dir, worktree) = committed_repository(files);
+            let bare = repos.at(name);
+            std::fs::remove_dir_all(&bare).unwrap();
+            let bare = bare.to_str().unwrap();
+            run_git(&worktree, &["clone", "-q", "--bare", ".", bare]);
+        }
+        let (root, id) = (repos.root.path(), repos.app.id);
+        let indexer = CodeIndexer::new(repos.db.clone());
+        let held = reading::hold_directory_of(&repos.db, root, id)
+            .await
+            .unwrap();
+        let source = CodeSource::of_repository(root, &held);
+        assert_eq!(
+            indexer.index_repository(id, source, "main").await.unwrap(),
+            1
+        );
+
+        repos.swap().await;
+        let refreshed = indexer.refresh_repository(id, source, "main").await;
+        let rebuilt = indexer.index_repository(id, source, "main").await;
+        if held.is_by_name() {
+            let refused = [refreshed.unwrap_err(), rebuilt.unwrap_err()];
+            assert!(refused.iter().all(|it| it.is::<crate::error::TryAgain>()));
+        } else {
+            assert_eq!((refreshed.unwrap(), rebuilt.unwrap()), (Some(1), 1));
+        }
+        assert_eq!(indexed_paths(&indexer, id).await, ["ours.rs"]);
+    }
+
     #[tokio::test]
     async fn a_refresh_of_an_unchanged_tree_writes_nothing() {
         let (_dir, worktree) = committed_files(&forty_files());
         let indexer = test_indexer().await;
         indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("take the first snapshot");
         let before = state(&indexer, TEST_REPO_ID).await;
 
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("refresh an unchanged tree"),
             Some(40)
@@ -3126,7 +3204,7 @@ mod tests {
         let (_dir, worktree) = committed_files(&forty_files());
         let indexer = test_indexer().await;
         indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("take the first snapshot");
         let stale = state(&indexer, TEST_REPO_ID).await;
@@ -3134,7 +3212,7 @@ mod tests {
         std::fs::write(worktree.join("dir0/file00.rs"), b"fn zzmoved() {}\n").expect("edit");
         commit_all(&worktree, "moved");
         indexer
-            .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("move the published snapshot");
         let moved = state(&indexer, TEST_REPO_ID).await;
@@ -3166,7 +3244,7 @@ mod tests {
         let (_dir, worktree) = committed_files(&forty_files());
         let indexer = test_indexer().await;
         indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("take the first snapshot");
         let before = stored_rows(&indexer.db, TEST_REPO_ID).await;
@@ -3182,7 +3260,7 @@ mod tests {
         indexer
             .index_repository_with_limits(
                 TEST_REPO_ID,
-                &worktree,
+                CodeSource::at(&worktree),
                 "HEAD",
                 RefreshMode::Incremental,
                 tight,
@@ -3209,7 +3287,7 @@ mod tests {
         let (_dir, worktree) = committed_files(&forty_files());
         let indexer = test_indexer().await;
         indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("take the first snapshot");
         indexer
@@ -3229,7 +3307,7 @@ mod tests {
 
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("refresh against a lost tree"),
             Some(40)
@@ -3252,7 +3330,7 @@ mod tests {
         let indexer = test_indexer().await;
         assert_eq!(
             indexer
-                .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("index two identical directories"),
             2
@@ -3262,7 +3340,7 @@ mod tests {
         std::fs::write(worktree.join("third/same.rs"), b"fn zzsame() {}\n").expect("third copy");
         commit_all(&worktree, "third copy");
         indexer
-            .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("refresh with a third copy");
         assert_eq!(
@@ -3277,7 +3355,7 @@ mod tests {
         let indexer = test_indexer().await;
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("refresh an unindexed repository"),
             None
@@ -3307,7 +3385,7 @@ mod tests {
 
         assert_eq!(
             indexer
-                .refresh_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .refresh_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("refresh a pre-generation snapshot"),
             Some(1)
@@ -3331,7 +3409,7 @@ mod tests {
         indexer
             .index_repository_with_limits(
                 TEST_REPO_ID,
-                &worktree,
+                CodeSource::at(&worktree),
                 "HEAD",
                 RefreshMode::Rebuild,
                 limits(40, MAX_INDEXED_FILE_COUNT),
@@ -3348,7 +3426,7 @@ mod tests {
         let error = indexer
             .index_repository_with_limits(
                 TEST_REPO_ID,
-                &worktree,
+                CodeSource::at(&worktree),
                 "HEAD",
                 RefreshMode::Incremental,
                 limits(40, MAX_INDEXED_FILE_COUNT),
@@ -3380,7 +3458,7 @@ mod tests {
         let indexer = test_indexer().await;
 
         let count = indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("healthy repository must index");
         assert_eq!(count, 2, "binary and oversized files must be excluded");
@@ -3403,7 +3481,7 @@ mod tests {
         let (_dir, worktree) = committed_repository(&[("old.rs", b"fn old() {}\n")]);
         let indexer = test_indexer().await;
         indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect("seed the previous complete code index");
 
@@ -3419,7 +3497,7 @@ mod tests {
         let error = indexer
             .index_repository_with_limits(
                 TEST_REPO_ID,
-                &worktree,
+                CodeSource::at(&worktree),
                 "HEAD",
                 RefreshMode::Rebuild,
                 limits(max_total_bytes, MAX_INDEXED_FILE_COUNT),
@@ -3450,7 +3528,7 @@ mod tests {
             .await
             .index_repository_with_limits(
                 TEST_REPO_ID,
-                &worktree,
+                CodeSource::at(&worktree),
                 "HEAD",
                 RefreshMode::Rebuild,
                 limits(2, MAX_INDEXED_FILE_COUNT),
@@ -3572,7 +3650,7 @@ mod tests {
 
         let error = test_indexer()
             .await
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect_err("a malformed tree entry must fail the complete index job");
         let rendered = format!("{error:#}");
@@ -3595,7 +3673,7 @@ mod tests {
 
         let error = test_indexer()
             .await
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect_err("a missing subtree must fail the complete index job");
         let rendered = format!("{error:#}");
@@ -3620,7 +3698,7 @@ mod tests {
         let indexer = test_indexer().await;
         assert_eq!(
             indexer
-                .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+                .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
                 .await
                 .expect("initial healthy index must succeed"),
             1
@@ -3629,7 +3707,7 @@ mod tests {
             .expect("fixture blob must be removable");
 
         let error = indexer
-            .index_repository(TEST_REPO_ID, &worktree, "HEAD")
+            .index_repository(TEST_REPO_ID, CodeSource::at(&worktree), "HEAD")
             .await
             .expect_err("a missing blob must fail the complete index job");
         let rendered = format!("{error:#}");

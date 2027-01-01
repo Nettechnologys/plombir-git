@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct HeldDirectory {
     path: PathBuf,
+    is_by_name: bool,
     #[cfg(target_os = "linux")]
     held: std::os::fd::OwnedFd,
 }
@@ -39,13 +40,15 @@ impl HeldDirectory {
         let by_number = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
         let mut opened = Self {
             path: name.to_path_buf(),
+            is_by_name: false,
             held,
         };
-        opened.path = if opened.is_at(Path::new(&by_number)) {
-            by_number.into()
+        if opened.is_at(Path::new(&by_number)) {
+            opened.path = by_number.into();
         } else {
-            by_name(name)
-        };
+            opened.path = by_name(name);
+            opened.is_by_name = true;
+        }
         Ok(opened)
     }
 
@@ -54,6 +57,7 @@ impl HeldDirectory {
         if std::fs::metadata(name)?.is_dir() {
             Ok(Self {
                 path: by_name(name),
+                is_by_name: true,
             })
         } else {
             Err(io::ErrorKind::NotADirectory.into())
@@ -62,6 +66,11 @@ impl HeldDirectory {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether [`path`](Self::path) is the name the directory was opened by.
+    pub fn is_by_name(&self) -> bool {
+        self.is_by_name
     }
 
     /// Whether `name` leads to this directory now, and not to another one that has
@@ -101,7 +110,7 @@ mod tests {
             std::fs::write(at(name).join("whose"), name).unwrap();
         }
         let held = HeldDirectory::open(&at("ours")).unwrap();
-        assert!(held.is_at(&at("ours")));
+        assert!(held.is_at(&at("ours")) && !held.is_by_name());
         std::fs::rename(at("ours"), at("gone")).unwrap();
         assert!(!held.is_at(&at("ours")));
         std::fs::rename(at("theirs"), at("ours")).unwrap();

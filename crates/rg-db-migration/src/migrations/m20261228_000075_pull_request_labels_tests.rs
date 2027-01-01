@@ -975,6 +975,61 @@ async fn missing_long_label_collision_disambiguates_without_merging_and_is_idemp
     assert_eq!(pr_label_ids(&db, pr_2).await, pr2_ids);
 }
 
+/// The labels are shown in the order they are linked in, whichever of them the
+/// repository had before. A rollback leaves the column of a pull request nobody has
+/// changed the labels of as an import wrote it.
+#[tokio::test]
+async fn labels_keep_their_order_and_an_unchanged_column_its_text() {
+    let temp = TempDb::new();
+    let db = rg_db::connect_with_pool(&temp.url(), rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect to throwaway SQLite database");
+    migrate_to_just_before(&db).await;
+    seed(&db).await;
+    let mixed = BASE;
+    let texts = [
+        (mixed, r#"[ "new-label", "bug", "another", "bug", " " ]"#),
+        (BASE + 2, "[]"),
+        (BASE + 4, r#"["shared-name", "bug"]"#),
+    ];
+    for (pr_id, text) in texts {
+        db.execute_unprepared(&format!(
+            "UPDATE pull_requests SET labels = '{text}' WHERE id = {pr_id}"
+        ))
+        .await
+        .unwrap();
+    }
+
+    crate::migrations::Migrator::up(&db, Some(1))
+        .await
+        .expect("apply migration 000075");
+    let linked = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!(
+                "SELECT l.name FROM pr_labels pl JOIN labels l ON l.id = pl.label_id \
+                 WHERE pl.pr_id = {mixed} ORDER BY pl.id"
+            ),
+        ))
+        .await
+        .unwrap();
+    let linked: Vec<String> = linked
+        .iter()
+        .map(|row| row.try_get_by_index(0).unwrap())
+        .collect();
+    assert_eq!(linked, ["new-label", "bug", "another"]);
+
+    super::Migration
+        .down(&SchemaManager::new(&db))
+        .await
+        .unwrap();
+    for (pr_id, text) in texts {
+        let query = format!("SELECT labels FROM pull_requests WHERE id = {pr_id}");
+        let kept = scalar::<Option<String>>(&db, &query).await;
+        assert_eq!(kept.as_deref(), Some(text));
+    }
+}
+
 #[tokio::test]
 async fn pull_request_labels_backfill_and_resume_on_sqlite() {
     let temp = TempDb::new();

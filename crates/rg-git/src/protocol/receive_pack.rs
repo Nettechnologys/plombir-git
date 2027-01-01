@@ -327,7 +327,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let staging = std::env::temp_dir();
-    let arrived = ArrivedPush::receive(repo_path, stream, &staging, &policy, 0, || Ok(())).await?;
+    let repo = super::KeptInPlace(repo_path);
+    let arrived = ArrivedPush::receive(&repo, stream, &staging, &policy, 0, || Ok(())).await?;
     let published = arrived.publish(repo_path, &policy, applied).await?;
     Ok(published.report(stream).await)
 }
@@ -872,11 +873,6 @@ fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushP
         }
     }
 
-    let to_delete = |update: &RefUpdate| update.status == "ok" && deletes(update);
-    if !updates.iter().any(to_delete) {
-        return;
-    }
-    let current = current_branch(repo_path);
     for update in updates.iter_mut().filter(|update| to_delete(update)) {
         if let Some((_, message)) = policy
             .undeletable_refs
@@ -885,8 +881,24 @@ fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushP
         {
             update.status = "error".to_string();
             update.message = message.clone();
-            continue;
         }
+    }
+    refuse_deletion_of_current(repo_path, updates);
+}
+
+fn to_delete(update: &RefUpdate) -> bool {
+    update.status == "ok" && deletes(update)
+}
+
+/// Refuse to delete the branch `HEAD` names. Asked before the objects of a push are
+/// read, and once more before its refs are written: `HEAD` can have moved to one of them
+/// by then.
+fn refuse_deletion_of_current(repo_path: &Path, updates: &mut [RefUpdate]) {
+    if !updates.iter().any(to_delete) {
+        return;
+    }
+    let current = current_branch(repo_path);
+    for update in updates.iter_mut().filter(|update| to_delete(update)) {
         match &current {
             Ok(Some(current)) if *current == update.refname => {
                 update.status = "error".to_string();
@@ -1360,6 +1372,7 @@ where
             }
         }
 
+        refuse_deletion_of_current(&repo, &mut updates);
         write_ref_updates(&repo, &mut updates);
         // Here, and not where the push waits: that one may be gone by now.
         drop(held);
@@ -2363,18 +2376,13 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
     let env = [env, &[crate::kept_refs::SKIP_GONE_REFS]].concat();
+    let mut args = vec!["rev-list", "--objects", "--quiet", "--stdin", "--not"];
+    args.extend(crate::ref_advertisement::EVERY_REF);
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .run_with_input(
-            &[
-                "rev-list",
-                "--objects",
-                "--quiet",
-                "--stdin",
-                "--not",
-                "--all",
-            ],
+            &args,
             Some(repo_path),
             &env,
             (tips.join("\n") + "\n").as_bytes(),
@@ -6392,6 +6400,41 @@ mod push_policy_tests {
         }
     }
 
+    /// A job of CI starts with a working tree whose `HEAD` names no commit yet. A push
+    /// lands meanwhile, and one that is incomplete still does not.
+    #[tokio::test]
+    async fn a_push_is_checked_while_a_job_of_ci_starts() {
+        let served = Served::new();
+        let next = commit(&served.work, "next.txt", "next\n");
+        served.deliver_objects(&next);
+        let hollow = write_object(
+            &served.bare,
+            "commit",
+            "tree 1111111111111111111111111111111111111111\n\
+             author a <a@example.invalid> 0 +0000\n\
+             committer a <a@example.invalid> 0 +0000\n\nhollow\n",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        crate::test_support::starting_working_tree(&served.bare, temp.path());
+
+        let updates = push(
+            &served.bare,
+            &[
+                (&served.base, &next, "refs/heads/main"),
+                (NULL_SHA1, &hollow, "refs/heads/hollow"),
+            ],
+            &PushPolicy::default(),
+        )
+        .await;
+
+        let main = outcome(&updates, "refs/heads/main");
+        assert_eq!(main.status, "ok", "{}", main.message);
+        assert_eq!(branch(&served.bare, "main"), Some(next));
+        let hollow = outcome(&updates, "refs/heads/hollow");
+        assert_eq!(hollow.message, super::INCOMPLETE_PUSH);
+        assert_eq!(branch(&served.bare, "hollow"), None);
+    }
+
     /// The refs that are broken are still told from those that are not, and what
     /// that costs is bounded: a push cannot buy a process with every ref.
     #[tokio::test]
@@ -6895,6 +6938,38 @@ mod push_policy_tests {
         assert_eq!(branch(&served.bare, "feature"), None);
         assert_eq!(branch(&served.bare, "main"), Some(served.base.clone()));
         drop(client_write);
+    }
+
+    /// The rules let the deletions go, and then `HEAD` moves to one of the branches.
+    #[tokio::test]
+    async fn a_branch_that_became_the_current_one_is_not_deleted() {
+        let served = Served::new();
+        git(&served.bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        served.publish(&served.base, "next");
+        served.publish(&served.base, "gone");
+        let command = |branch: &str| {
+            let refname = format!("refs/heads/{branch}");
+            super::checked_command(served.base.clone(), NULL_SHA1.to_string(), refname)
+        };
+        let updates = vec![command("next"), command("gone")];
+        let policy = PushPolicy::default();
+        let updates = super::enforce_ref_rules_off_worker(&served.bare, updates, &policy).await;
+        let updates = updates.unwrap();
+        assert!(updates.iter().all(|update| update.status == "ok"));
+
+        let bare = served.bare.clone();
+        let publication =
+            super::publish_ref_updates_with(bare.clone(), updates, None, None, None, move || {
+                git(&bare, &["symbolic-ref", "HEAD", "refs/heads/next"]);
+            });
+        let updates = publication.await.unwrap();
+
+        let next = outcome(&updates, "refs/heads/next");
+        assert_eq!(next.status, "error");
+        assert_eq!(next.message, super::CURRENT_BRANCH_DELETION);
+        assert_eq!(outcome(&updates, "refs/heads/gone").status, "ok");
+        assert_eq!(branch(&served.bare, "next"), Some(served.base.clone()));
+        assert_eq!(branch(&served.bare, "gone"), None);
     }
 
     /// The branch `HEAD` names, a protected branch, and a branch that moved

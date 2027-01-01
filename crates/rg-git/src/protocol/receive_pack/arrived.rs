@@ -23,7 +23,7 @@ use super::{
 use crate::pkt_line::{write_flush, write_pkt_line};
 use crate::protocol::pace::Paced;
 use crate::protocol::pack_end::OnePack;
-use crate::protocol::KEPT_IN_MEMORY_BYTES;
+use crate::protocol::{tell_client_of_refusal, ServedRepository, KEPT_IN_MEMORY_BYTES};
 
 /// A push all of which has been read, and none of which has happened. `P` is the place
 /// its pack has on the disk.
@@ -37,7 +37,7 @@ pub struct ArrivedPush<P> {
 type KeptPack<P> = (Box<dyn AsyncRead + Send + Unpin>, Option<P>);
 
 impl<P> ArrivedPush<P> {
-    /// Advertise the refs of the repository at `repo_path`, and read what the client
+    /// Advertise the refs of `repo`, if it is in place, and read what the client
     /// sends then. A pack that is not small waits in a file without a name in
     /// `staging`, for which `find_room` has a place, or a refusal in words for the pusher.
     ///
@@ -47,7 +47,7 @@ impl<P> ArrivedPush<P> {
     /// `idle_secs` is how long `stream` may be silent before it fails, 0 for as long as
     /// it likes: see [`crate::protocol::pace::Pace`].
     pub async fn receive<S>(
-        repo_path: &Path,
+        repo: &impl ServedRepository,
         stream: &mut S,
         staging: &Path,
         policy: &PushPolicy,
@@ -57,12 +57,14 @@ impl<P> ArrivedPush<P> {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let repo_path_for_refs = repo_path.to_path_buf();
+        let repo_path_for_refs = repo.path().to_path_buf();
         let ref_list = crate::ref_advertisement::run_blocking_ref_read(move || {
             build_ref_list(&repo_path_for_refs)
         })
-        .await?;
-        for pkt in &build_ref_advertisement(&ref_list, "git-receive-pack") {
+        .await;
+        let in_place = repo.still_in_place().await;
+        tell_client_of_refusal(stream, in_place).await?;
+        for pkt in &build_ref_advertisement(&ref_list?, "git-receive-pack") {
             write_pkt_line(stream, pkt).await?;
         }
         write_flush(stream).await?;
@@ -71,7 +73,7 @@ impl<P> ArrivedPush<P> {
         let mut commands = read_update_commands(&mut reader).await?;
         let is_wanted = commands.pack_follows
             && commands.refusal.is_none()
-            && is_pack_wanted(repo_path, &mut commands, policy).await?;
+            && is_pack_wanted(repo.path(), &mut commands, policy).await?;
 
         let mut kept = None;
         if is_wanted {

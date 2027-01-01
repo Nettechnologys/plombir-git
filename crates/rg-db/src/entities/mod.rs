@@ -97,6 +97,7 @@ pub mod repository;
 pub mod repository_purge;
 pub mod repository_redirect;
 pub mod repository_transfer_lease;
+pub mod retired_notification_warning;
 pub mod review_comment;
 pub mod runner;
 pub mod runner_job_stop;

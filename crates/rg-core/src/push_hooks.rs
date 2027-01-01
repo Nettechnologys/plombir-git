@@ -23,6 +23,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::ci::CiTrigger;
 use crate::email::SmtpConfig;
+use crate::search::code_indexer::{CodeIndexer, CodeSource};
 use rg_git::protocol::receive_pack::RefUpdate;
 
 /// Sink for the real-time notifications a push produces (`ci_triggered`,
@@ -588,12 +589,19 @@ pub async fn evaluate_merges_for_head_commit(
     merged_refs
 }
 
-/// How deep a chain of hook-triggered merges may run before it is cut off.
+/// How deep a chain of hook-triggered merges may run in one hook run.
 ///
 /// Each step of a legitimate chain closes a pull request, so a real workflow
 /// converges in a couple of hops; anything longer is a cycle somebody built by
-/// accident. Eight is far above any sane fan-out and still a hard stop.
+/// accident. Eight is far above any sane fan-out and still a hard stop. The last
+/// move gets its hooks like the others, and no merge is evaluated for it: a merge
+/// that waits is left to the regular pass of the server.
 const MAX_MERGE_CASCADE_DEPTH: usize = 8;
+
+/// Whether the hooks of a move at `depth` may merge what its new head allows.
+fn may_merge_at(depth: usize) -> bool {
+    depth < MAX_MERGE_CASCADE_DEPTH
+}
 
 /// The work list of ref updates one hook run has left to process.
 ///
@@ -605,7 +613,9 @@ const MAX_MERGE_CASCADE_DEPTH: usize = 8;
 /// down in one place where a test can hold them:
 ///
 /// * every `(refname, new_sha)` is processed **at most once** per run, and
-/// * a chain of merges may not run deeper than [`MAX_MERGE_CASCADE_DEPTH`].
+/// * a chain of merges may not run deeper than [`MAX_MERGE_CASCADE_DEPTH`]: the
+///   hooks at that depth make no merge ([`may_merge_at`]), so every move of a branch
+///   that was made has its hooks.
 ///
 /// The first bound is what actually makes an infinite cascade impossible: a
 /// merge produces a *new* commit, so a repeat can only come from a cycle. The
@@ -670,8 +680,8 @@ impl RefUpdateCascade {
         cascade
     }
 
-    /// Queue follow-up updates discovered at `depth`, dropping the ones that
-    /// break either bound.
+    /// Queue follow-up updates discovered at `depth`, dropping the ones handled
+    /// before.
     fn extend(
         &mut self,
         repo_id: i64,
@@ -680,15 +690,6 @@ impl RefUpdateCascade {
         sender_id: Option<i64>,
     ) {
         for update in updates {
-            if depth > MAX_MERGE_CASCADE_DEPTH {
-                tracing::warn!(
-                    refname = %update.refname,
-                    new_sha = %update.new_sha,
-                    depth,
-                    "post-push cascade cut off at the depth limit — a merge chain this long is a loop, not a workflow"
-                );
-                continue;
-            }
             if !self
                 .seen
                 .insert((repo_id, update.refname.clone(), update.new_sha.clone()))
@@ -958,6 +959,7 @@ async fn run_ref_move_hooks(
                     ),
                     heads.mover,
                     Some(&heads.pull_requests),
+                    may_merge_at(heads.depth),
                 )
                 .await;
                 queue_merged_refs(&mut cascade, synchronized.merged, heads.depth + 1);
@@ -1017,6 +1019,7 @@ async fn run_ref_move_hooks(
                 sender_id,
                 PullRequestRuns::of_move(pull_request_ci, origin, depth, &mut pipelines),
                 mover,
+                may_merge_at(depth),
             )
             .await;
             queue_merged_refs(&mut cascade, synchronized.merged, depth + 1);
@@ -1468,17 +1471,21 @@ fn refresh_code_index_for_push(
                 return;
             }
         };
-        let indexer = crate::search::code_indexer::CodeIndexer::new(db).with_write_pool(db_write);
-        match indexer
-            .refresh_repository(repo_id, directory.path(), &ref_name)
-            .await
-        {
+        let source = CodeSource::of_repository(&repo_root, &directory);
+        let indexer = CodeIndexer::new(db).with_write_pool(db_write);
+        match indexer.refresh_repository(repo_id, source, &ref_name).await {
             // Never indexed — see "refresh, not build" above.
             Ok(None) => {}
             Ok(Some(indexed_files)) => tracing::info!(
                 repo_id,
                 indexed_files,
                 "Post-push: code search index refreshed"
+            ),
+            // It was renamed, transferred or deleted while it was read.
+            Err(error) if error.is::<crate::error::TryAgain>() => tracing::info!(
+                repo_id,
+                "Post-push: the repository was moved meanwhile; code search keeps answering \
+                 out of the previous snapshot until the next push or an explicit re-index"
             ),
             // The push is already accepted and the previous snapshot survives a
             // failed refresh intact, so this is the only place an operator
@@ -1814,6 +1821,10 @@ async fn hold_head_of_branch<'a>(
 /// Section 0 of the post-push hook (branch updates only): synchronise the open
 /// pull requests of the branch and emit the protected-branch acceptance audit
 /// log. See [`synchronize_pull_requests`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one ref move and what it owes its pull requests"
+)]
 async fn post_push_branch_maintenance(
     params: &PostPushParams<'_>,
     target: &HookTarget,
@@ -1822,6 +1833,7 @@ async fn post_push_branch_maintenance(
     sender_id: Option<i64>,
     pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
+    may_merge: bool,
 ) -> SynchronizedPullRequests {
     let synchronized = synchronize_pull_requests(
         params,
@@ -1832,6 +1844,7 @@ async fn post_push_branch_maintenance(
         pull_request_runs,
         mover,
         None,
+        may_merge,
     )
     .await;
     match rg_db::ops::protected_branch_ops::find_by_repo_and_branch(
@@ -1872,6 +1885,8 @@ async fn post_push_branch_maintenance(
 /// left behind, and to those this one moves; the others have had their webhook and
 /// their pipeline.
 ///
+/// Without `may_merge` nothing is merged, whatever the new head allows.
+///
 /// A move nobody can name the maker of was found by looking, and several may be
 /// looking. Only the run that moved a pull request's row announces it then.
 #[allow(
@@ -1887,6 +1902,7 @@ async fn synchronize_pull_requests(
     pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
     only: Option<&HashSet<i64>>,
+    may_merge: bool,
 ) -> SynchronizedPullRequests {
     let is_triggering = !matches!(pull_request_runs, PullRequestRuns::None);
     let mut outcome = SynchronizedPullRequests::default();
@@ -2002,14 +2018,24 @@ async fn synchronize_pull_requests(
                         .await;
                     }
                 }
-                outcome.merged = evaluate_merges_for_head_commit(
-                    params.db,
-                    params.repo_root,
-                    target.repo_id,
-                    head_sha,
-                    &params.pipeline_ci(),
-                )
-                .await;
+                if may_merge {
+                    outcome.merged = evaluate_merges_for_head_commit(
+                        params.db,
+                        params.repo_root,
+                        target.repo_id,
+                        head_sha,
+                        &params.pipeline_ci(),
+                    )
+                    .await;
+                } else {
+                    tracing::warn!(
+                        repo_id = target.repo_id,
+                        branch = %branch_name,
+                        head_sha,
+                        "a chain of merges has reached its longest; what this head allows to be \
+                         merged is left to the next regular pass"
+                    );
+                }
             }
         }
         Err(error) => {
@@ -4440,6 +4466,7 @@ mod tests {
             None,
             PullRequestRuns::All,
             HeadMover::Pusher,
+            true,
         )
         .await;
         assert!(synchronized.merged.is_empty());
@@ -4866,9 +4893,15 @@ mod tests {
             git(&["push", "-q", bare.to_str().unwrap(), "main"], Some(work));
         };
         push("first");
-        let indexer = crate::search::code_indexer::CodeIndexer::new(lag.db.clone());
+        let indexer = CodeIndexer::new(lag.db.clone());
         let id = lag.target.repo_id;
-        assert_eq!(indexer.index_repository(id, bare, "main").await.unwrap(), 1);
+        assert_eq!(
+            indexer
+                .index_repository(id, CodeSource::at(bare), "main")
+                .await
+                .unwrap(),
+            1
+        );
         push("second");
 
         let server = lag.server();
@@ -4959,6 +4992,7 @@ mod tests {
                 PullRequestRuns::All,
                 HeadMover::Pusher,
                 None,
+                true,
             )
             .await;
         };
@@ -5004,6 +5038,7 @@ mod tests {
             PullRequestRuns::All,
             HeadMover::Pusher,
             None,
+            true,
         )
         .await;
         let tip = Some(lag.tip.clone());
@@ -5554,6 +5589,7 @@ mod tests {
             PullRequestRuns::All,
             HeadMover::Pusher,
             Some(&HashSet::from([left_behind.id])),
+            true,
         )
         .await;
 
@@ -5586,6 +5622,9 @@ mod tests {
             );
             // Each round mints a fresh commit, so the seen-set cannot stop it:
             // only the depth limit can.
+            if !may_merge_at(depth) {
+                continue;
+            }
             cascade.extend(
                 repo_id,
                 [moved("refs/heads/main", &format!("commit-{}", depth + 1))],

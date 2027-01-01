@@ -182,50 +182,54 @@ pub async fn reissue_codes(
 /// not only because the caller does not need to tell them apart: answering them
 /// differently would tell whoever is guessing that a code existed.
 ///
-/// A contention refusal is run again. The `UPDATE` reaches its row through the
-/// `user_id` index — the only one the table has — and on InnoDB that takes
-/// next-key locks in the same gaps [`reissue_codes`] for the account next door
-/// deletes and inserts in. The MySQL smoke has seen InnoDB pick this statement
-/// as the deadlock victim (1213, from the "another account's code" spend in
-/// `mfa_backup_code_single_use`, while the neighbouring-reissue test ran);
-/// the exact interleaving has not been reproduced on demand. The statement runs
-/// on its own, so a victim was rolled back whole and nothing was spent: running
-/// it again is what InnoDB asks for, and the alternative is a second factor
-/// that fails with a 500 because somebody else regenerated their codes.
+/// A contention refusal retries the whole transaction, including the outbox
+/// and remaining count. A delivery error leaves the code spent.
 pub async fn verify_and_consume(
     db: &DatabaseConnection,
     user_id: i64,
     code: &str,
 ) -> Result<bool, DbErr> {
     let hash = hash_code(code);
-    // The same time budget `retry_transaction` carries, not a count of tries:
-    // a count is spent in a fraction of a second whatever the writer ahead
-    // needs (card_8751c686a2da).
-    let mut budget = crate::contention::ContentionBudget::for_request_write();
-    loop {
-        let attempt = budget.begin_attempt();
-        match consume_once(db, user_id, &hash).await {
-            Err(error) if budget.may_retry() && crate::is_retryable_transaction_error(&error) => {
-                tokio::time::sleep(crate::contention::contention_backoff(attempt)).await;
-            }
-            outcome => return outcome,
+    crate::contention::retry_transaction("spend MFA backup code", || async {
+        let txn = db.begin().await?;
+        // Two different codes can both win. Serialize spends for one account
+        // so each notice reports the count after its own spend.
+        if crate::entities::user::Entity::find_by_id(user_id)
+            .select_only()
+            .column(crate::entities::user::Column::Id)
+            .lock_exclusive()
+            .into_tuple::<i64>()
+            .one(&txn)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
         }
-    }
-}
-
-async fn consume_once(db: &DatabaseConnection, user_id: i64, hash: &str) -> Result<bool, DbErr> {
-    let result = Entity::update_many()
-        .col_expr(mfa_backup_code::Column::Used, Expr::value(true))
-        .col_expr(
-            mfa_backup_code::Column::UsedAt,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(mfa_backup_code::Column::UserId.eq(user_id))
-        .filter(mfa_backup_code::Column::CodeHash.eq(hash))
-        .filter(mfa_backup_code::Column::Used.eq(false))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
+        let result = Entity::update_many()
+            .col_expr(mfa_backup_code::Column::Used, Expr::value(true))
+            .col_expr(
+                mfa_backup_code::Column::UsedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(mfa_backup_code::Column::UserId.eq(user_id))
+            .filter(mfa_backup_code::Column::CodeHash.eq(hash.as_str()))
+            .filter(mfa_backup_code::Column::Used.eq(false))
+            .exec(&txn)
+            .await?;
+        let spent = result.rows_affected > 0;
+        if spent {
+            super::notification_delivery_ops::enqueue_login_notice(
+                &txn,
+                user_id,
+                crate::notification::Event::BackupCodeUsed,
+            )
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(spent)
+    })
+    .await
+    .map_err(crate::notification::db_error)
 }
 
 /// List backup codes status for a user.
