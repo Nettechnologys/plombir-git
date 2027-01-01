@@ -327,11 +327,13 @@ mod tests {
 
         let check = async |when: &str| {
             for want in [&first.0, &first.1, &first.2] {
-                let checked = check_wants(&bare, &[want.clone()]).await;
+                let checked = check_wants(&bare, std::slice::from_ref(want)).await;
                 assert!(checked.is_ok(), "{when}: {checked:?}");
             }
             for want in [&queued.0, &queued.1, &queued.2] {
-                let refused = check_wants(&bare, &[want.clone()]).await.unwrap_err();
+                let refused = check_wants(&bare, std::slice::from_ref(want))
+                    .await
+                    .unwrap_err();
                 let refusal = super::super::client_refusal(&refused)
                     .unwrap_or_else(|| panic!("{when}: {refused:#}"));
                 assert!(refusal.reason().contains("not our ref"), "{when}");
