@@ -33,7 +33,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use super::pack_stream::drain_bounded;
 use super::receive_pack::InterruptOnDrop;
 use super::ClientRefusal;
-use crate::ref_advertisement::{collect_for_clients, EXCEPT_SERVER_PRIVATE};
+use crate::ref_advertisement::{collect_for_clients, EVERY_REF, EXCEPT_SERVER_PRIVATE};
 
 /// How long the wants of one request may take to check. A hundred thousand take
 /// about a second in a repository of a million objects; this is for a disk that
@@ -97,11 +97,12 @@ async fn hidden_want(repo_path: &Path, wants: &[String]) -> Result<Option<String
     // A blob or tree is what a partial clone asks for when it needs content its
     // filter left out: by id, never through an advertisement. Refusing every one
     // of them broke `--filter=blob:none` at its first checkout. What stays refused
-    // is content only the server-private refs reach. That is everything `--all`
+    // is content only the server-private refs reach. That is everything [`EVERY_REF`]
     // reaches, less what the advertised refs do: as much as the private refs have
     // diverged from the public history, however large the repository is.
     if !others.is_empty() {
-        let private = ["--objects", "--no-object-names", "--all"];
+        let mut private = vec!["--objects", "--no-object-names"];
+        private.extend(EVERY_REF);
         if let Some(want) = first_beyond_public(repo_path, &private, "", &others).await? {
             return Ok(Some(want));
         }
@@ -192,7 +193,7 @@ async fn first_beyond_public(
     args.extend(included);
     args.push("--not");
     args.extend(EXCEPT_SERVER_PRIVATE);
-    args.push("--all");
+    args.extend(EVERY_REF);
     // Killed when it is dropped, here and by whoever gives up on the answer.
     let mut git = crate::cli_gateway::global_gateway()
         .as_ref()
@@ -273,6 +274,75 @@ mod tests {
             Ok(LookedUp::Unknown(_))
         ));
         assert!(look_up(&repo_path, &wants, &AtomicBool::new(true)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_want_is_checked_while_a_job_of_ci_starts() {
+        wants_are_checked_beside(|bare, dir, _| {
+            crate::test_support::starting_working_tree(bare, dir);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_want_is_checked_while_a_job_of_ci_runs() {
+        wants_are_checked_beside(|bare, dir, queued| {
+            crate::test_support::working_tree(bare, dir, "running", queued);
+        })
+        .await;
+    }
+
+    /// The working tree that `start` makes for a job, of the commit of a merge group or
+    /// of `main`, changes nothing about the answers.
+    async fn wants_are_checked_beside(start: impl FnOnce(&Path, &Path, &str)) {
+        use crate::ref_advertisement::commit_visible_to_clients;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("repo.git");
+        let git = |args: &[&str]| {
+            let gateway = crate::cli_gateway::global_gateway().as_ref().unwrap();
+            let output = gateway.run(args, bare.exists().then_some(&*bare)).unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_string()
+        };
+        git(&["init", "-q", "--bare", bare.to_str().unwrap()]);
+        let content = dir.path().join("content");
+        let commit = |text: &str, parents: &[&str]| {
+            std::fs::write(&content, text).unwrap();
+            let blob = git(&["hash-object", "-w", content.to_str().unwrap()]);
+            git(&["read-tree", "--empty"]);
+            let entry = format!("100644,{blob},file");
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+            let tree = git(&["write-tree"]);
+            let mut args = vec!["-c", "user.name=test", "-c", "user.email=test@example.com"];
+            args.extend(["commit-tree", &tree, "-m", text]);
+            args.extend(parents.iter().flat_map(|parent| ["-p", *parent]));
+            (git(&args), tree, blob)
+        };
+        let first = commit("first", &[]);
+        let main = commit("second", &[&first.0]);
+        let queued = commit("queued", &[&main.0]);
+        git(&["update-ref", "refs/heads/main", &main.0]);
+        git(&["update-ref", "refs/merge-queue/1", &queued.0]);
+
+        let check = async |when: &str| {
+            for want in [&first.0, &first.1, &first.2] {
+                let checked = check_wants(&bare, &[want.clone()]).await;
+                assert!(checked.is_ok(), "{when}: {checked:?}");
+            }
+            for want in [&queued.0, &queued.1, &queued.2] {
+                let refused = check_wants(&bare, &[want.clone()]).await.unwrap_err();
+                let refusal = super::super::client_refusal(&refused)
+                    .unwrap_or_else(|| panic!("{when}: {refused:#}"));
+                assert!(refusal.reason().contains("not our ref"), "{when}");
+            }
+            let visible = |commit: &str| commit_visible_to_clients(&bare, commit).unwrap();
+            assert!(visible(&first.0), "{when}");
+            assert!(!visible(&queued.0), "{when}");
+        };
+        check("without a job").await;
+        start(&bare, dir.path(), &queued.0);
+        check("beside a job").await;
     }
 
     /// A git that fails has not found every want in order.

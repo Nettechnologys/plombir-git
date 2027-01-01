@@ -103,6 +103,8 @@ outlive account deletion.
   for up to five minutes before it reports the end of the job. It does not delete the
   workspace beside a container that may still be at work, and the server's own runner
   starts no other job of the pipeline there.
+- Opening a pull request, a push or a fetch no longer fails now and then because a CI job
+  of the same repository starts at that moment.
 - Turning on auto-merge for a pull request in the merge queue cancels the pipeline of
   its merge group and deletes the ref of the group, as taking it out of the queue does,
   and the timeline says so.

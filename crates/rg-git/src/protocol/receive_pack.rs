@@ -2376,18 +2376,13 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
     let env = [env, &[crate::kept_refs::SKIP_GONE_REFS]].concat();
+    let mut args = vec!["rev-list", "--objects", "--quiet", "--stdin", "--not"];
+    args.extend(crate::ref_advertisement::EVERY_REF);
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .run_with_input(
-            &[
-                "rev-list",
-                "--objects",
-                "--quiet",
-                "--stdin",
-                "--not",
-                "--all",
-            ],
+            &args,
             Some(repo_path),
             &env,
             (tips.join("\n") + "\n").as_bytes(),
@@ -6403,6 +6398,41 @@ mod push_policy_tests {
                 many.len()
             );
         }
+    }
+
+    /// A job of CI starts with a working tree whose `HEAD` names no commit yet. A push
+    /// lands meanwhile, and one that is incomplete still does not.
+    #[tokio::test]
+    async fn a_push_is_checked_while_a_job_of_ci_starts() {
+        let served = Served::new();
+        let next = commit(&served.work, "next.txt", "next\n");
+        served.deliver_objects(&next);
+        let hollow = write_object(
+            &served.bare,
+            "commit",
+            "tree 1111111111111111111111111111111111111111\n\
+             author a <a@example.invalid> 0 +0000\n\
+             committer a <a@example.invalid> 0 +0000\n\nhollow\n",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        crate::test_support::starting_working_tree(&served.bare, temp.path());
+
+        let updates = push(
+            &served.bare,
+            &[
+                (&served.base, &next, "refs/heads/main"),
+                (NULL_SHA1, &hollow, "refs/heads/hollow"),
+            ],
+            &PushPolicy::default(),
+        )
+        .await;
+
+        let main = outcome(&updates, "refs/heads/main");
+        assert_eq!(main.status, "ok", "{}", main.message);
+        assert_eq!(branch(&served.bare, "main"), Some(next));
+        let hollow = outcome(&updates, "refs/heads/hollow");
+        assert_eq!(hollow.message, super::INCOMPLETE_PUSH);
+        assert_eq!(branch(&served.bare, "hollow"), None);
     }
 
     /// The refs that are broken are still told from those that are not, and what
