@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 /// meanwhile, for this process and for those it starts, until this is dropped.
 ///
 /// Only Linux has such a path. Elsewhere it is the one that was opened, and so it is
-/// where `/proc` cannot be read. The log says so once.
+/// where `/proc` cannot be read. The log says so once. What is read there is of whatever
+/// has the name by then: see [`is_by_name`](Self::is_by_name).
 #[derive(Debug)]
 pub struct HeldDirectory {
     path: PathBuf,
@@ -68,7 +69,9 @@ impl HeldDirectory {
         &self.path
     }
 
-    /// Whether [`path`](Self::path) is the name the directory was opened by.
+    /// Whether [`path`](Self::path) is the name the directory was opened by. Whoever reads
+    /// a repository has `rg_core::repo::reading::is_still_its_own` to ask for its address
+    /// again, once everything is read.
     pub fn is_by_name(&self) -> bool {
         self.is_by_name
     }
